@@ -25,7 +25,8 @@ import pool from "../dbPool.js";
 import { readConfig } from "../config.js";
 import { generateTotp } from "../utils/totp.js";
 import {
-  captureStorageState,
+  captureYahooStorageState,
+  sanitizeYahooStorageState,
   StorageState,
 } from "../utils/storageState.js";
 
@@ -1978,8 +1979,21 @@ export class TaboolaHunter {
   private async loadStoredSession(): Promise<StorageState | undefined> {
     try {
       const contents = await fs.readFile(SESSION_FILE, "utf8");
-      console.log("Loaded stored Yahoo session");
-      return JSON.parse(contents) as StorageState;
+      const stored = JSON.parse(contents) as StorageState;
+      const session = sanitizeYahooStorageState(stored);
+      const storedCookieCount = Array.isArray(stored.cookies)
+        ? stored.cookies.length
+        : 0;
+
+      if (session.cookies.length !== storedCookieCount) {
+        console.log(
+          `Trimmed stored Yahoo session: ${storedCookieCount} -> ${session.cookies.length} cookies`
+        );
+      } else {
+        console.log("Loaded stored Yahoo session");
+      }
+
+      return session;
     } catch {
       console.log("No stored Yahoo session found, a sign-in will be needed");
       return undefined;
@@ -1989,12 +2003,14 @@ export class TaboolaHunter {
   private async saveSession(context: BrowserContext): Promise<void> {
     try {
       await fs.mkdir(path.dirname(SESSION_FILE), { recursive: true });
-      await fs.writeFile(
-        SESSION_FILE,
-        JSON.stringify(await captureStorageState(context)),
-        { mode: 0o600 }
+      const session = await captureYahooStorageState(context);
+
+      await fs.writeFile(SESSION_FILE, JSON.stringify(session), {
+        mode: 0o600,
+      });
+      console.log(
+        `Saved Yahoo session for future hunts (${session.cookies.length} cookies)`
       );
-      console.log("Saved Yahoo session for future hunts");
     } catch (error) {
       console.error(`Failed to save Yahoo session: ${error}`);
     }

@@ -17,7 +17,7 @@ import { Locator, Page } from "patchright";
 import { BrowserManagerService } from "../src/services/browserManagerService.js";
 import { readConfig } from "../src/config.js";
 import { generateTotp } from "../src/utils/totp.js";
-import { captureStorageState } from "../src/utils/storageState.js";
+import { captureYahooStorageState } from "../src/utils/storageState.js";
 import {
   parseProxy,
   spoofWindowsChrome,
@@ -367,11 +367,14 @@ async function main(): Promise<void> {
     console.log("TITLE:", await page.title().catch(() => "?"));
 
     await fs.mkdir(OUT_DIR, { recursive: true });
-    const storageState = await captureStorageState(context);
+    const storageState = await captureYahooStorageState(context);
     await fs.writeFile(SESSION_FILE, JSON.stringify(storageState), {
       mode: 0o600,
     });
-    console.log(`Saved Yahoo session to ${SESSION_FILE}`);
+    console.log(
+      `Saved minimal Yahoo session to ${SESSION_FILE} ` +
+        `(${storageState.cookies.length} cookies)`
+    );
     console.log("You can close the noVNC tab; the hunter will reuse this session.");
     // A timed-out storageState() call may still be pending; exit explicitly so
     // the login container does not hang after the session is saved.

@@ -6,16 +6,17 @@ import {
 } from "discord.js";
 import pool from "../dbPool.js";
 import {
-  EMOJI,
   formatTimeDifference,
   formatUrl,
 } from "../utils/discordFormatting.js";
 
 const ORIGINS = ["redirect_checker", "hunter", "other"] as const;
 const STATUSES = ["active", "expired", "archived", "not_found", "failed"] as const;
+const CHANNELS = ["netcraft", "web_risk"] as const;
 
 interface FollowupRow {
   id: number;
+  channel: string;
   status: string;
   origin: string;
   url: string;
@@ -38,6 +39,16 @@ interface FollowupRow {
   takedown_resolved_at: Date | null;
   takedown_link: string | null;
   incident_report_url: string | null;
+  operation_name: string | null;
+  operation_state: string | null;
+  operation_done: boolean | null;
+  operation_update_time: Date | null;
+  operation_completed_at: Date | null;
+  operation_threat_types: string[] | null;
+  listed_at: Date | null;
+  closed_at: Date | null;
+  closed_reason: string | null;
+  safe_browsing_flagged_at: Date | null;
 }
 
 interface SummaryRow {
@@ -49,12 +60,23 @@ interface SummaryRow {
   takedowns: number;
   resolved: number;
   median_seconds_to_flag: number | null;
+  webrisk_succeeded: number;
+  webrisk_closed: number;
+  webrisk_safe_browsing_flags: number;
+  webrisk_median_seconds: number | null;
 }
 
 export const reportFollowupsCommand: CommandDefinition = {
   command: new SlashCommandBuilder()
     .setName("report_followups")
-    .setDescription("Shows Netcraft report status, credit, and takedown follow-ups")
+    .setDescription("Shows report status, credit, and takedown follow-ups")
+    .addStringOption((option) =>
+      option
+        .setName("channel")
+        .setDescription("Filter by report channel")
+        .setRequired(false)
+        .addChoices(...CHANNELS.map((channel) => ({ name: channel, value: channel })))
+    )
     .addStringOption((option) =>
       option
         .setName("origin")
@@ -96,6 +118,7 @@ export const reportFollowupsCommand: CommandDefinition = {
   async execute(interaction: ChatInputCommandInteraction) {
     await interaction.deferReply({ flags: "Ephemeral" });
 
+    const channel = interaction.options.getString("channel");
     const origin = interaction.options.getString("origin");
     const status = interaction.options.getString("status");
     const url = interaction.options.getString("url");
@@ -106,25 +129,30 @@ export const reportFollowupsCommand: CommandDefinition = {
     try {
       const [rowsResult, summaryResult] = await Promise.all([
         pool.query<FollowupRow>(
-          `SELECT f.id, f.status, f.origin, f.url, f.reported_at, f.expires_at,
-                  f.last_checked_at, f.next_check_at, f.last_error,
+          `SELECT f.id, f.channel, f.status, f.origin, f.url, f.reported_at,
+                  f.expires_at, f.last_checked_at, f.next_check_at, f.last_error,
                   n.submission_uuid, n.submission_state, n.url_state,
                   n.first_suspicious_at, n.first_malicious_at,
                   n.already_flagged_at, n.credited, n.credited_at,
                   n.tag_names, n.takedown_state, n.first_takedown_seen_at,
                   n.takedown_resolved_at, n.takedown_link,
-                  n.incident_report_url
+                  n.incident_report_url,
+                  w.operation_name, w.operation_state, w.operation_done,
+                  w.operation_update_time, w.operation_completed_at,
+                  w.operation_threat_types, w.listed_at, w.closed_at,
+                  w.closed_reason, w.safe_browsing_flagged_at
            FROM report_followups f
            JOIN report_submissions rs ON rs.id = f.report_submission_id
            LEFT JOIN netcraft_report_followups n ON n.followup_id = f.id
-           WHERE f.channel = 'netcraft'
-             AND ($1::text IS NULL OR f.origin = $1)
-             AND ($2::text IS NULL OR f.status = $2)
-             AND ($3::text IS NULL OR f.url = $3)
-             AND f.reported_at > now() - make_interval(days => $4::int)
+           LEFT JOIN webrisk_report_followups w ON w.followup_id = f.id
+           WHERE ($1::text IS NULL OR f.channel = $1)
+             AND ($2::text IS NULL OR f.origin = $2)
+             AND ($3::text IS NULL OR f.status = $3)
+             AND ($4::text IS NULL OR f.url = $4)
+             AND f.reported_at > now() - make_interval(days => $5::int)
            ORDER BY f.reported_at DESC
-           LIMIT $5`,
-          [origin, status, url, days, limit]
+           LIMIT $6`,
+          [channel, origin, status, url, days, limit]
         ),
         pool.query<SummaryRow>(
           `SELECT count(*)::int AS total,
@@ -142,94 +170,50 @@ export const reportFollowupsCommand: CommandDefinition = {
                   ) FILTER (
                     WHERE n.first_malicious_at IS NOT NULL
                       AND n.first_malicious_at > f.reported_at
-                  ) AS median_seconds_to_flag
+                  ) AS median_seconds_to_flag,
+                  count(*) FILTER (WHERE w.operation_state = 'SUCCEEDED')::int AS webrisk_succeeded,
+                  count(*) FILTER (WHERE w.operation_state = 'CLOSED')::int AS webrisk_closed,
+                  count(*) FILTER (WHERE w.safe_browsing_flagged_at IS NOT NULL)::int AS webrisk_safe_browsing_flags,
+                  percentile_cont(0.5) WITHIN GROUP (
+                    ORDER BY EXTRACT(EPOCH FROM (w.operation_completed_at - f.reported_at))
+                  ) FILTER (
+                    WHERE w.operation_completed_at IS NOT NULL
+                  ) AS webrisk_median_seconds
            FROM report_followups f
            JOIN report_submissions rs ON rs.id = f.report_submission_id
            LEFT JOIN netcraft_report_followups n ON n.followup_id = f.id
-           WHERE f.channel = 'netcraft'
-             AND ($1::text IS NULL OR f.origin = $1)
-             AND ($2::text IS NULL OR f.status = $2)
-             AND ($3::text IS NULL OR f.url = $3)
-             AND f.reported_at > now() - make_interval(days => $4::int)`,
-          [origin, status, url, days]
+           LEFT JOIN webrisk_report_followups w ON w.followup_id = f.id
+           WHERE ($1::text IS NULL OR f.channel = $1)
+             AND ($2::text IS NULL OR f.origin = $2)
+             AND ($3::text IS NULL OR f.status = $3)
+             AND ($4::text IS NULL OR f.url = $4)
+             AND f.reported_at > now() - make_interval(days => $5::int)`,
+          [channel, origin, status, url, days]
         ),
       ]);
 
       const rows = rowsResult.rows;
       if (rows.length === 0) {
-        await interaction.editReply("No Netcraft report follow-ups found.");
+        await interaction.editReply("No report follow-ups found.");
         return;
       }
 
       const embed = new EmbedBuilder()
-        .setTitle(`${EMOJI.NETCRAFT} Netcraft Report Follow-ups`)
+        .setTitle("📬 Report Follow-ups")
         .setColor(0x3498db)
         .setTimestamp();
 
       for (const row of rows) {
         const display = formatUrl(row.url);
         const lines = [
+          `Channel: \`${row.channel}\``,
           `Submitted ${formatTimeDifference(row.reported_at, now)} ago`,
         ];
 
-        const netcraftState = row.url_state ?? row.submission_state;
-        if (netcraftState != null) {
-          lines.push(`Netcraft: \`${netcraftState}\``);
-        }
-        if (row.tag_names != null && row.tag_names.length > 0) {
-          lines.push(`Tags: ${row.tag_names.join(", ")}`);
-        }
-
-        if (row.already_flagged_at != null) {
-          lines.push(
-            `Already malicious ${formatTimeDifference(row.already_flagged_at, row.reported_at)} before report`
-          );
-        } else if (row.first_malicious_at != null) {
-          lines.push(
-            `Malicious after ${formatTimeDifference(row.reported_at, row.first_malicious_at)}`
-          );
-        } else if (row.first_suspicious_at != null) {
-          lines.push(
-            `Suspicious after ${formatTimeDifference(row.reported_at, row.first_suspicious_at)}`
-          );
-        }
-
-        const malicious = row.url_state?.toLowerCase() === "malicious";
-        if (row.credited) {
-          lines.push("🏆 Credited");
-        } else if (malicious) {
-          lines.push("Not credited");
+        if (row.channel === "web_risk") {
+          addWebRiskLines(row, lines);
         } else {
-          lines.push("Not credited yet");
-        }
-
-        if (row.takedown_state != null) {
-          const takedownLabel =
-            row.takedown_state.toLowerCase() === "not injected"
-              ? "no takedown"
-              : row.takedown_state;
-          lines.push(`Takedown: \`${takedownLabel}\``);
-          if (row.first_takedown_seen_at != null) {
-            lines.push(
-              `Takedown seen ${formatTimeDifference(row.reported_at, row.first_takedown_seen_at)} after report`
-            );
-          }
-        }
-
-        const links: string[] = [];
-        if (row.submission_uuid != null) {
-          links.push(
-            `[submission](https://report.netcraft.com/submission/${row.submission_uuid})`
-          );
-        }
-        if (row.takedown_link != null) {
-          links.push(`[takedown](${row.takedown_link})`);
-        }
-        if (row.incident_report_url != null) {
-          links.push(`[incident](${row.incident_report_url})`);
-        }
-        if (links.length > 0) {
-          lines.push(links.join(" · "));
+          addNetcraftLines(row, lines);
         }
 
         if (row.last_checked_at != null) {
@@ -258,16 +242,25 @@ export const reportFollowupsCommand: CommandDefinition = {
           `${summary.total} tracked`,
           `${summary.active} active`,
           `${summary.expired} expired`,
-          `${summary.malicious} malicious`,
-          `${summary.credited} credited`,
-          `${summary.takedowns} takedowns`,
         ];
-        if (summary.resolved > 0) {
-          parts.push(`${summary.resolved} resolved`);
+        if (summary.malicious > 0 || summary.credited > 0 || summary.takedowns > 0) {
+          parts.push(
+            `Netcraft: ${summary.malicious} malicious, ${summary.credited} credited, ${summary.takedowns} takedowns`
+          );
+        }
+        if (summary.webrisk_succeeded > 0 || summary.webrisk_closed > 0) {
+          parts.push(
+            `Web Risk: ${summary.webrisk_succeeded} listed, ${summary.webrisk_closed} closed, ${summary.webrisk_safe_browsing_flags} Safe Browsing flags`
+          );
         }
         if (summary.median_seconds_to_flag != null) {
           parts.push(
-            `median flag ${formatSeconds(Number(summary.median_seconds_to_flag))}`
+            `Netcraft median flag ${formatSeconds(Number(summary.median_seconds_to_flag))}`
+          );
+        }
+        if (summary.webrisk_median_seconds != null) {
+          parts.push(
+            `Web Risk median completion ${formatSeconds(Number(summary.webrisk_median_seconds))}`
           );
         }
         embed.setFooter({ text: parts.join(" · ").slice(0, 2048) });
@@ -280,6 +273,118 @@ export const reportFollowupsCommand: CommandDefinition = {
     }
   },
 };
+
+function addNetcraftLines(
+  row: FollowupRow,
+  lines: string[]
+): void {
+  const netcraftState = row.url_state ?? row.submission_state;
+  if (netcraftState != null) {
+    lines.push(`Netcraft: \`${netcraftState}\``);
+  }
+  if (row.tag_names != null && row.tag_names.length > 0) {
+    lines.push(`Tags: ${row.tag_names.join(", ")}`);
+  }
+
+  if (row.already_flagged_at != null) {
+    lines.push(
+      `Already malicious ${formatTimeDifference(row.already_flagged_at, row.reported_at)} before report`
+    );
+  } else if (row.first_malicious_at != null) {
+    lines.push(
+      `Malicious after ${formatTimeDifference(row.reported_at, row.first_malicious_at)}`
+    );
+  } else if (row.first_suspicious_at != null) {
+    lines.push(
+      `Suspicious after ${formatTimeDifference(row.reported_at, row.first_suspicious_at)}`
+    );
+  }
+
+  const malicious = row.url_state?.toLowerCase() === "malicious";
+  if (row.credited) {
+    lines.push("🏆 Credited");
+  } else if (malicious) {
+    lines.push("Not credited");
+  } else {
+    lines.push("Not credited yet");
+  }
+
+  if (row.takedown_state != null) {
+    const takedownLabel =
+      row.takedown_state.toLowerCase() === "not injected"
+        ? "no takedown"
+        : row.takedown_state;
+    lines.push(`Takedown: \`${takedownLabel}\``);
+    if (row.first_takedown_seen_at != null) {
+      lines.push(
+        `Takedown seen ${formatTimeDifference(row.reported_at, row.first_takedown_seen_at)} after report`
+      );
+    }
+  }
+
+  const links: string[] = [];
+  if (row.submission_uuid != null) {
+    links.push(
+      `[submission](https://report.netcraft.com/submission/${row.submission_uuid})`
+    );
+  }
+  if (row.takedown_link != null) {
+    links.push(`[takedown](${row.takedown_link})`);
+  }
+  if (row.incident_report_url != null) {
+    links.push(`[incident](${row.incident_report_url})`);
+  }
+  if (links.length > 0) {
+    lines.push(links.join(" · "));
+  }
+}
+
+function addWebRiskLines(
+  row: FollowupRow,
+  lines: string[]
+): void {
+  lines.push(`Web Risk: \`${row.operation_state ?? "unknown"}\``);
+
+  if (row.operation_completed_at != null) {
+    lines.push(
+      `Completed ${formatTimeDifference(row.reported_at, row.operation_completed_at)} after report`
+    );
+  }
+
+  if (row.operation_state === "SUCCEEDED") {
+    lines.push(
+      `Listed: ${row.operation_threat_types?.length ? row.operation_threat_types.join(", ") : "yes"}`
+    );
+  } else if (row.operation_state === "CLOSED") {
+    if (row.closed_at != null) {
+      lines.push(
+        `Closed ${formatTimeDifference(row.reported_at, row.closed_at)} after report — not listed`
+      );
+    } else {
+      lines.push("Closed — not listed");
+    }
+    if (row.closed_reason != null) {
+      lines.push(`Reason: \`${row.closed_reason}\``);
+    }
+  } else if (
+    row.operation_state === "FAILED" ||
+    row.operation_state === "CANCELLED"
+  ) {
+    lines.push("Operation did not complete successfully");
+  }
+
+  if (row.safe_browsing_flagged_at != null) {
+    lines.push(
+      `Safe Browsing: flagged after ${formatTimeDifference(row.reported_at, row.safe_browsing_flagged_at)}`
+    );
+  } else {
+    lines.push("Safe Browsing: not flagged yet");
+  }
+
+  if (row.operation_name != null) {
+    lines.push(`Operation: \`${truncate(row.operation_name, 100)}\``);
+  }
+}
 
 function truncate(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max - 3)}...` : value;

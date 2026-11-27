@@ -5,7 +5,6 @@ import { TextChannel, EmbedBuilder } from "discord.js";
 import { userAgentService } from "./userAgentService.js";
 import { browserReportService } from "./browserReportService.js";
 import pool from "../dbPool.js";
-import { WebRiskServiceClient } from '@google-cloud/web-risk';
 import { DetectedSignals } from './signalService.js';
 import { formatSignals, formatConfidence, SignalData } from '../utils/discordFormatting.js';
 import { isMicrosoftHosted } from '../utils/hostingDetection.js';
@@ -14,6 +13,8 @@ import { getMatchingXarfProvider, sendXarfReport } from './xarfReportService.js'
 import { redactIpFromUrl } from '../utils/urlUtils.js';
 import { reportToDiscourse } from './discourseReportService.js';
 import { createNetcraftFollowup } from './netcraftFollowupService.js';
+import { createWebRiskFollowup } from './webRiskFollowupService.js';
+import { getWebRiskClient } from './webRiskClientService.js';
 import {
   createReportEvidence,
   evidenceMetadataFromContext,
@@ -26,8 +27,6 @@ import {
   trackReport,
   truncateResponse,
 } from './reportLogService.js';
-
-let webRiskClient: WebRiskServiceClient|null = null; 
 
 async function readResponseSnippet(
   response: Awaited<ReturnType<typeof fetch>>
@@ -716,17 +715,6 @@ async function reportToCrdfLabs(
   );
 }
 
-export async function initializeGoogleWebRiskClient() {
-  try {
-    webRiskClient = new WebRiskServiceClient();
-    await webRiskClient.initialize();
-  }
-  catch (error) {
-    console.error(`There was an error trying to initialize google web risk client ${error}`);
-    webRiskClient = null;
-  }
-}
-
 // this is just the enterprise version of the google safe browsing api
 // they have a fully documented reporting api, that automatically classifies and flags much faster
 // than the undocumented api
@@ -735,6 +723,7 @@ async function reportToGoogleWebRisk(
   site: string,
   context?: ReportContext
 ): Promise<ReportOutcome> {
+  const webRiskClient = getWebRiskClient();
   return trackReport(
     reportInput("web_risk", "threat_intel", site, context),
     async () => {
@@ -853,6 +842,23 @@ async function reportToGoogleWebRisk(
         // Always release the client
         client.release();
       }
+    },
+    {
+      onFinished: async (id, outcome) => {
+        if (
+          id == null ||
+          outcome.status !== "submitted" ||
+          outcome.externalId == null
+        ) {
+          return;
+        }
+
+        await createWebRiskFollowup({
+          reportSubmissionId: id,
+          operationName: outcome.externalId,
+          url: site,
+        });
+      },
     }
   );
 }

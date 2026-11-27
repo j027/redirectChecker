@@ -78,7 +78,7 @@ For production: `yarn build && yarn start`
 | `/redirectlogs` | View redirect checker logs (filterable by event/source) |
 | `/report_log [channel] [status] [url] [count]` | View recent outbound report submissions and responses |
 | `/report_stats [days]` | View report delivery rates and report-to-action timing |
-| `/report_followups [origin] [status] [url] [days] [limit]` | Track Netcraft report status, credit, and takedowns over time |
+| `/report_followups [channel] [origin] [status] [url] [days] [limit]` | Track Netcraft and Web Risk report outcomes over time |
 | `/report_issue_review [id] [action] [limit]` | Review and approve/reject Netcraft misclassification issue candidates |
 
 ### Report follow-ups
@@ -92,6 +92,11 @@ Netcraft misclassification candidates are surfaced through
 `/report_issue_review` for manual approval. Nothing is submitted to Netcraft
 automatically. Screenshot evidence is retained only for redirect-checker
 reports.
+
+Web Risk submissions are tracked by their long-running operation. `SUCCEEDED`
+means the URL was added to a Safe Browsing blocklist; `CLOSED` means no action
+was taken. The follow-up also records whether Safe Browsing later flagged the
+destination and how long it took.
 
 ## Testing
 

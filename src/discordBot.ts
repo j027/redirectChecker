@@ -28,7 +28,7 @@ import { browserRedirectService} from "./services/browserRedirectService.js";
 import { aiClassifierService } from "./services/aiClassifierService.js";
 import { hunterService } from "./services/hunterService.js";
 import { BrowserManagerService } from "./services/browserManagerService.js";
-import { initializeGoogleWebRiskClient } from "./services/reportService.js";
+import { initializeGoogleWebRiskClient } from "./services/webRiskClientService.js";
 import { initSafeBrowsingV5 } from "./services/safeBrowsingV5Service.js";
 import { getLatestChromeVersion } from "./services/chromeUserAgentService.js";
 import { sendSystemAlert } from "./services/alertService.js";

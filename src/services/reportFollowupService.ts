@@ -5,6 +5,11 @@ import {
   type NetcraftPollResult,
   type ReportFollowupRow,
 } from "./netcraftFollowupService.js";
+import {
+  nextWebRiskCheckDelayMs,
+  pollWebRiskFollowup,
+  type WebRiskPollResult,
+} from "./webRiskFollowupService.js";
 
 const DEFAULT_BACKFILL_DAYS = 7;
 const DUE_BATCH_SIZE = 25;
@@ -106,16 +111,86 @@ export async function backfillNetcraftFollowups(
   }
 }
 
+type FollowupPollResult = NetcraftPollResult | WebRiskPollResult;
+
+/**
+ * Backfills Web Risk submissions. Recent reports get the full 48-hour window;
+ * older reports get a one-shot check so we can still record their operation
+ * state without keeping them active indefinitely.
+ */
+export async function backfillWebRiskFollowups(
+  lookbackDays: number = DEFAULT_BACKFILL_DAYS
+): Promise<number> {
+  try {
+    const parentResult = await pool.query(
+      `WITH inserted AS (
+         INSERT INTO report_followups
+           (report_submission_id, channel, origin, url, reported_at,
+            expires_at, next_check_at)
+         SELECT rs.id,
+                rs.channel,
+                CASE
+                  WHEN rs.redirect_destination_id IS NOT NULL THEN 'redirect_checker'
+                  WHEN rs.ad_id IS NOT NULL THEN 'hunter'
+                  ELSE 'other'
+                END,
+                rs.url,
+                COALESCE(rs.completed_at, rs.submitted_at),
+                GREATEST(
+                  COALESCE(rs.completed_at, rs.submitted_at) + interval '48 hours',
+                  now() + interval '1 hour'
+                ),
+                now() + (random() * interval '5 minutes')
+         FROM report_submissions rs
+         WHERE rs.channel = 'web_risk'
+           AND rs.status = 'submitted'
+           AND rs.external_id IS NOT NULL
+           AND COALESCE(rs.completed_at, rs.submitted_at)
+               > now() - make_interval(days => $1::int)
+           AND NOT EXISTS (
+             SELECT 1 FROM report_followups f
+             WHERE f.report_submission_id = rs.id
+           )
+         ON CONFLICT (report_submission_id) DO NOTHING
+         RETURNING id, report_submission_id
+       )
+       INSERT INTO webrisk_report_followups (followup_id, operation_name)
+       SELECT inserted.id, rs.external_id
+       FROM inserted
+       JOIN report_submissions rs ON rs.id = inserted.report_submission_id
+       ON CONFLICT (operation_name) DO NOTHING`,
+      [lookbackDays]
+    );
+
+    await pool.query(
+      `INSERT INTO webrisk_report_followups (followup_id, operation_name)
+       SELECT f.id, rs.external_id
+       FROM report_followups f
+       JOIN report_submissions rs ON rs.id = f.report_submission_id
+       LEFT JOIN webrisk_report_followups w ON w.followup_id = f.id
+       WHERE f.channel = 'web_risk'
+         AND rs.external_id IS NOT NULL
+         AND w.followup_id IS NULL
+       ON CONFLICT (operation_name) DO NOTHING`
+    );
+
+    return parentResult.rowCount ?? 0;
+  } catch (error) {
+    console.error(`Failed to backfill Web Risk follow-ups: ${error}`);
+    return 0;
+  }
+}
+
 function computeNextCheckAt(
   row: DueFollowupRow,
   now: Date,
-  result: NetcraftPollResult
+  result: FollowupPollResult
 ): Date {
-  const baseDelay = nextNetcraftCheckDelayMs(
-    row.reported_at,
-    now,
-    row.consecutive_errors + (result.ok ? 0 : 1)
-  );
+  const errors = row.consecutive_errors + (result.ok ? 0 : 1);
+  const baseDelay =
+    row.channel === "web_risk"
+      ? nextWebRiskCheckDelayMs(row.reported_at, now, errors)
+      : nextNetcraftCheckDelayMs(row.reported_at, now, errors);
   const delay = Math.max(baseDelay, result.retryAfterMs ?? 0);
   const next = new Date(now.getTime() + delay);
   return next > row.expires_at ? row.expires_at : next;
@@ -124,7 +199,7 @@ function computeNextCheckAt(
 function computeStatus(
   row: DueFollowupRow,
   now: Date,
-  result: NetcraftPollResult
+  result: FollowupPollResult
 ): string {
   if (result.archived === true) {
     return "archived";
@@ -146,7 +221,7 @@ function computeStatus(
 
 async function updateFollowupAfterPoll(
   row: DueFollowupRow,
-  result: NetcraftPollResult,
+  result: FollowupPollResult,
   now: Date
 ): Promise<void> {
   const status = computeStatus(row, now, result);
@@ -190,10 +265,12 @@ async function pollOne(followup: DueFollowupRow): Promise<void> {
     return;
   }
 
-  let result: NetcraftPollResult;
+  let result: FollowupPollResult;
   try {
     if (followup.channel === "netcraft") {
       result = await pollNetcraftFollowup(followup);
+    } else if (followup.channel === "web_risk") {
+      result = await pollWebRiskFollowup(followup);
     } else {
       result = {
         ok: false,

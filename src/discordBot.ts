@@ -18,8 +18,6 @@ import {
   stopRedirectPruner,
   startEventLogPruner,
   stopEventLogPruner,
-  startUrlscanHunter,
-  stopUrlscanHunter,
   startHashListSync,
   stopHashListSync,
   startMsrcRetrySweep,
@@ -116,16 +114,10 @@ async function initializeServices() {
   startEventLogPruner();
   startHashListSync();
   startMsrcRetrySweep();
-
-  // Start URLScan hunter if enabled in config
-  if (config.urlscanHunterEnabled) {
-    startUrlscanHunter();
-  }
 }
 
 async function shutdownServices() {
   stopAdHunter();
-  stopUrlscanHunter();
   stopRedirectChecker();
   stopTakedownMonitor();
   stopReportFollowupMonitor();

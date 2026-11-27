@@ -7,7 +7,6 @@ import { browserReportService } from "./browserReportService.js";
 import { logHunterEvent, pruneHunterEvents, HunterType } from "./hunterEventLogger.js";
 import { pruneRedirectEvents } from "./redirectEventLogger.js";
 import { logProxyEvent, pruneProxyEvents } from "./proxyEventLogger.js";
-import { urlscanHunter } from "./urlscanHunter.js";
 import { syncHashLists } from "./safeBrowsingV5Service.js";
 import { retryFailedMsrcReports } from "./msrcReportService.js";
 import { abandonStaleReports } from "./reportLogService.js";
@@ -24,7 +23,6 @@ let takedownInterval: NodeJS.Timeout | null = null;
 let adHunterInterval: NodeJS.Timeout | null = null;
 let pruningInterval: NodeJS.Timeout | null = null;
 let reportFollowupInterval: NodeJS.Timeout | null = null;
-let urlscanInterval: NodeJS.Timeout | null = null;
 let hashListSyncInterval: NodeJS.Timeout | null = null;
 let eventLogPrunerTimeout: NodeJS.Timeout | null = null;
 let msrcRetryTimeout: NodeJS.Timeout | null = null;
@@ -39,7 +37,6 @@ let isRunning = {
   adHunter: false,
   redirectPruner: false,
   reportFollowups: false,
-  urlscanHunter: false,
   hashListSync: false,
   msrcRetrySweep: false,
 };
@@ -620,37 +617,6 @@ export function stopRedirectPruner(): void {
     clearTimeout(pruningInterval);
     pruningInterval = null;
   }
-}
-
-export function startUrlscanHunter(): void {
-  if (isRunning.urlscanHunter) return;
-  isRunning.urlscanHunter = true;
-  console.log("Starting URLScan hunter service");
-
-  async function runUrlscanCycle() {
-    if (!isRunning.urlscanHunter) return;
-
-    try {
-      await urlscanHunter.runCycle();
-    } catch (error) {
-      console.error("[urlscan-hunter] Scheduler error:", error);
-    }
-
-    if (isRunning.urlscanHunter) {
-      urlscanInterval = setTimeout(runUrlscanCycle, 5 * 1000);
-    }
-  }
-
-  runUrlscanCycle();
-}
-
-export function stopUrlscanHunter(): void {
-  isRunning.urlscanHunter = false;
-  if (urlscanInterval) {
-    clearTimeout(urlscanInterval);
-    urlscanInterval = null;
-  }
-  console.log("URLScan hunter service stopped");
 }
 
 export function startHashListSync(): void {

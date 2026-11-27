@@ -11,7 +11,6 @@ import { adsCommand } from "./ads.js";
 import { redirectLogsCommand } from "./redirectLogs.js";
 import { scamStatsDailyCommand } from "./scamStatsDaily.js";
 import { scamStatsMonthlyCommand } from "./scamStatsMonthly.js";
-import { urlscanStatsCommand } from "./urlscanStats.js";
 import { abuseReportsCommand } from "./abuseReports.js";
 import { reportLogCommand } from "./reportLog.js";
 import { reportStatsCommand } from "./reportStats.js";
@@ -35,7 +34,6 @@ export const commands: CommandDefinition[] = [
   redirectLogsCommand,
   scamStatsDailyCommand,
   scamStatsMonthlyCommand,
-  urlscanStatsCommand,
   abuseReportsCommand,
   reportLogCommand,
   reportStatsCommand,

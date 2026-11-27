@@ -294,36 +294,6 @@ CREATE TABLE IF NOT EXISTS safebrowsing_hash_cache (
 CREATE INDEX IF NOT EXISTS idx_safebrowsing_hash_cache_prefix ON safebrowsing_hash_cache (hash_prefix);
 CREATE INDEX IF NOT EXISTS idx_safebrowsing_hash_cache_expires ON safebrowsing_hash_cache (expires_at);
 
--- URLScan hunter: individual report log
-CREATE TABLE IF NOT EXISTS urlscan_reports (
-    id                      SERIAL PRIMARY KEY,
-    urlscan_uuid            TEXT NOT NULL UNIQUE,              -- urlscan result UUID (dedup key)
-    url                     TEXT NOT NULL,                     -- the scam URL
-    classifier_confidence   FLOAT NOT NULL,                   -- classifier score from browser verification
-    reported_to_netcraft    BOOLEAN DEFAULT FALSE,            -- did netcraft report succeed?
-    classifier_is_scam      BOOLEAN,                          -- did classifier flag as scam?
-    has_weighted_signal     BOOLEAN,                          -- did any weighted signal fire?
-    signal_fullscreen       BOOLEAN DEFAULT FALSE,
-    signal_keyboard_lock    BOOLEAN DEFAULT FALSE,
-    signal_pointer_lock     BOOLEAN DEFAULT FALSE,
-    signal_third_party_hosting BOOLEAN DEFAULT FALSE,
-    signal_ip_address       BOOLEAN DEFAULT FALSE,
-    signal_page_frozen      BOOLEAN DEFAULT FALSE,
-    signal_worker_bomb      BOOLEAN DEFAULT FALSE,
-    created_at              TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_urlscan_reports_created ON urlscan_reports (created_at);
-CREATE INDEX IF NOT EXISTS idx_urlscan_reports_url ON urlscan_reports (url);
-
--- URLScan hunter: daily scan statistics (one row per day, upserted)
-CREATE TABLE IF NOT EXISTS urlscan_scan_stats (
-    date                  DATE PRIMARY KEY DEFAULT CURRENT_DATE,
-    urls_scanned          INTEGER NOT NULL DEFAULT 0,         -- total results processed from feed
-    urls_classified_scam  INTEGER NOT NULL DEFAULT 0,         -- classifier >= 0.90 (before signal check)
-    urls_reported         INTEGER NOT NULL DEFAULT 0          -- successfully reported to Netcraft
-);
-
 -- Abuse reports audit log - tracks MSRC and XARF reports sent to hosting providers (never pruned)
 CREATE TABLE IF NOT EXISTS abuse_reports (
     id              SERIAL PRIMARY KEY,

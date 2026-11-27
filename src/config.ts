@@ -82,8 +82,6 @@ export type Config = {
   openRouterApiKey?: string;
   /** Optional advisory decision-model settings. */
   decisionModel?: DecisionModelConfig;
-  /** Enable the URLScan firehose hunter (default false if absent) */
-  urlscanHunterEnabled?: boolean;
   /**
    * Per-hunter enable flags for the ad hunter cycle. Absent hunters default
    * to enabled, so omitting this object preserves the original behavior.

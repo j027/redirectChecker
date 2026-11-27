@@ -85,6 +85,8 @@ export function formatHostProvider(provider: string | null): string {
       return "Bunny CDN";
     case "azurefd":
       return "Azure FD";
+    case "azurestaticapps":
+      return "Azure Static Web Apps";
     default:
       return provider != null && provider.length > 0 ? provider : "Provider";
   }

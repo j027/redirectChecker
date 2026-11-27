@@ -75,6 +75,14 @@ const HOST_STATUS_PROVIDERS: HostStatusProvider[] = [
     suspensionHosts: [],
     statusCodes: [404],
   },
+  {
+    suffix: "azurestaticapps.net",
+    provider: "azurestaticapps",
+    kind: "gone",
+    reason: "http_404",
+    suspensionHosts: [],
+    statusCodes: [404],
+  },
 ];
 
 export function matchHostStatusProvider(url: string): HostStatusProvider | null {

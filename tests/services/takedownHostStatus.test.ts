@@ -152,4 +152,69 @@ describe("takedown host status", () => {
       "HTTP 404, ambiguous"
     );
   });
+
+  it("matches Azure Static Web Apps destinations", () => {
+    expect(
+      matchHostStatusProvider(
+        "https://example-app.azurestaticapps.net/"
+      )?.provider
+    ).toBe("azurestaticapps");
+    expect(
+      matchHostStatusProvider("https://foo.azurestaticapps.net/path")?.provider
+    ).toBe("azurestaticapps");
+  });
+
+  it("classifies Azure Static Web Apps 404 as gone", () => {
+    const provider = matchHostStatusProvider(
+      "https://example-app.azurestaticapps.net/"
+    );
+    expect(provider).not.toBeNull();
+
+    const result = classifyHostStatusResponse(
+      provider!,
+      404,
+      "https://example-app.azurestaticapps.net/",
+      ""
+    );
+
+    expect(result).toMatchObject({
+      kind: "gone",
+      provider: "azurestaticapps",
+      reason: "http_404",
+    });
+  });
+
+  it("only treats 404 as gone for Azure Static Web Apps", () => {
+    const provider = matchHostStatusProvider(
+      "https://example-app.azurestaticapps.net/"
+    );
+    expect(provider).not.toBeNull();
+
+    expect(
+      classifyHostStatusResponse(
+        provider!,
+        410,
+        "https://example-app.azurestaticapps.net/",
+        ""
+      )
+    ).toBeNull();
+    expect(
+      classifyHostStatusResponse(
+        provider!,
+        200,
+        "https://example-app.azurestaticapps.net/",
+        ""
+      )
+    ).toBeNull();
+  });
+
+  it("labels Azure Static Web Apps 404 as ambiguous gone", () => {
+    expect(formatHostStatusIndicator("gone", "azurestaticapps")).toEqual({
+      emoji: "🛑",
+      label: "Azure Static Web Apps gone",
+    });
+    expect(formatHostStatusReason("gone", "http_404")).toBe(
+      "HTTP 404, ambiguous"
+    );
+  });
 });

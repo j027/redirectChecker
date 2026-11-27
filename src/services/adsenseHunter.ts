@@ -590,7 +590,17 @@ export class AdsenseHunter {
       };
     }
 
-    await aiClassifierService.saveData(finalUrl, screenshot, html, rawIsScam, confidenceScore);
+    await aiClassifierService.saveData(
+      finalUrl,
+      screenshot,
+      html,
+      rawIsScam,
+      confidenceScore,
+      {
+        sourceType: "adsense",
+        onnxEffectiveIsScam: isScam,
+      }
+    );
 
     let isNewDestination = false;
     let isStatusChange = false;

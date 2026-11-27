@@ -2,6 +2,7 @@ import { Browser } from "patchright";
 import { hunterService } from "./hunterService.js";
 import crypto from "crypto";
 import { aiClassifierService } from "./aiClassifierService.js";
+import { decisionModelService } from "./decisionModelService.js";
 import pool from "../dbPool.js";
 import { sendAlert, sendCloakerAddedAlert } from "./alertService.js";
 import { BrowserManagerService } from "./browserManagerService.js";
@@ -204,16 +205,35 @@ export class TyposquatHunter {
     });
 
     let isNewDestination = false;
+    let persistedAdId: string | null = null;
 
     try {
       // Save the classified data to AI service (use raw values for training)
-      await aiClassifierService.saveData(
+      const savedDecisionModel = await aiClassifierService.saveData(
         finalUrl,
         screenshot,
         html,
         rawIsScam,
-        confidenceScore
+        confidenceScore,
+        {
+          sourceType: "typosquat",
+          sourceId: typosquat,
+          signals,
+          onnxEffectiveIsScam: isScam,
+        }
       );
+      const finalIsScam =
+        savedDecisionModel?.finalIsScam ?? isScam;
+      const finalDecisionReason =
+        savedDecisionModel?.applied
+          ? savedDecisionModel.action === "rescue"
+            ? "drex_rescue"
+            : savedDecisionModel.action === "affiliate_suppression"
+              ? "affiliate_veto"
+              : savedDecisionModel.action === "veto"
+                ? "drex_veto"
+                : decision.reason
+          : decision.reason;
 
       const client = await pool.connect();
 
@@ -231,6 +251,7 @@ export class TyposquatHunter {
         if (isNewDestination) {
           // New destination we haven't seen before
           const adId = crypto.randomUUID();
+          persistedAdId = adId;
 
           await client.query(
             `INSERT INTO ads
@@ -245,7 +266,7 @@ export class TyposquatHunter {
               hunterService.pgArray(redirectionPath),
               rawIsScam,
               confidenceScore,
-              isScam,
+              finalIsScam,
               signals.fullscreenRequested,
               signals.keyboardLockRequested,
               signals.pointerLockRequested,
@@ -257,15 +278,39 @@ export class TyposquatHunter {
           );
 
           console.log(`New typosquat record: ${typosquat} -> ${finalUrl}`);
-          await logHunterEvent("typosquat", "ad_processed", `New typosquat: ${isScam ? "SCAM" : "clean"}`, {
-            domain: typosquat, final_url: finalUrl, is_scam: isScam, confidence: confidenceScore
+          await logHunterEvent("typosquat", "ad_processed", `New typosquat: ${finalIsScam ? "SCAM" : "clean"}`, {
+            domain: typosquat, final_url: finalUrl, is_scam: finalIsScam, confidence: confidenceScore
           });
         } else {
-          // We've seen this destination before, just update last_seen timestamp
+          // We've seen this destination before, update the latest decision.
+          persistedAdId = existingDestId;
           await client.query(
-            `UPDATE ads SET last_seen = CURRENT_TIMESTAMP 
+            `UPDATE ads SET
+               last_seen = CURRENT_TIMESTAMP,
+               classifier_is_scam = $2,
+               confidence_score = $3,
+               is_scam = $4,
+               signal_fullscreen = $5,
+               signal_keyboard_lock = $6,
+               signal_pointer_lock = $7,
+               signal_third_party_hosting = $8,
+               signal_ip_address = $9,
+               signal_page_frozen = $10,
+               signal_worker_bomb = $11
              WHERE id = $1`,
-            [existingDestId]
+            [
+              existingDestId,
+              classifierResult.isScam,
+              confidenceScore,
+              finalIsScam,
+              signals.fullscreenRequested,
+              signals.keyboardLockRequested,
+              signals.pointerLockRequested,
+              signals.isThirdPartyHosting,
+              signals.isIpAddress,
+              signals.pageLoadFrozen,
+              signals.workerBombDetected,
+            ]
           );
 
           console.log(
@@ -283,9 +328,16 @@ export class TyposquatHunter {
         client.release();
       }
 
+      if (persistedAdId != null) {
+        await decisionModelService.updateAdSummary(
+          persistedAdId,
+          savedDecisionModel
+        );
+      }
+
       // Alerting and adding happen outside the transaction: adding involves
       // browser work that can take minutes and must not hold database locks.
-      if (isScam) {
+      if (finalIsScam) {
         const cloakerCandidate = hunterService.findCloakerCandidate(
           redirectionPath,
           finalUrl
@@ -300,7 +352,8 @@ export class TyposquatHunter {
             confidenceScore,
             redirectionPath,
             cloakerCandidate,
-            decisionReason: decision.reason,
+            decisionReason: finalDecisionReason,
+            decisionModel: savedDecisionModel ?? undefined,
           });
           console.log(`Sent alert for new scam destination: ${finalUrl}`);
           await logHunterEvent("typosquat", "scam_detected", `New scam: ${finalUrl}`, {

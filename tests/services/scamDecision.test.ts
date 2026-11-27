@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   CONFIDENCE_THRESHOLD,
   SIGNAL_BACKED_CONFIDENCE_THRESHOLD,
+  assessDecisionModel,
   countActiveSignals,
   decideScam,
   hasStrongScamSignals,
@@ -135,5 +136,83 @@ describe("signal helpers", () => {
         signals({ isThirdPartyHosting: true, keyboardLockRequested: true })
       )
     ).toBe(true);
+  });
+});
+
+describe("assessDecisionModel", () => {
+  const baseClean = decideScam(false, 0.99, createEmptySignals());
+  const baseScam = decideScam(
+    true,
+    0.99,
+    signals({ fullscreenRequested: true })
+  );
+  const policy = {
+    mode: "advisory" as const,
+    strongThreshold: 0.9,
+    reviewThreshold: 0.5,
+    negativeThreshold: 0.1,
+    actions: { rescue: true, affiliateVeto: true, blanketVeto: false },
+  };
+
+  it("keeps the base decision in advisory mode but proposes a rescue", () => {
+    const assessment = assessDecisionModel(
+      baseClean,
+      { targetProbability: 0.99, affiliateProbability: 0.001 },
+      policy
+    );
+
+    expect(assessment.action).toBe("rescue");
+    expect(assessment.wouldChange).toBe(true);
+    expect(assessment.applied).toBe(false);
+    expect(assessment.isScam).toBe(false);
+  });
+
+  it("applies a rescue in active mode", () => {
+    const assessment = assessDecisionModel(
+      baseClean,
+      { targetProbability: 0.99, affiliateProbability: 0.001 },
+      { ...policy, mode: "active" }
+    );
+
+    expect(assessment.action).toBe("rescue");
+    expect(assessment.applied).toBe(true);
+    expect(assessment.isScam).toBe(true);
+    expect(assessment.reason).toBe("drex_rescue");
+  });
+
+  it("does not blanket-veto unless enabled", () => {
+    const model = {
+      targetProbability: 0.001,
+      affiliateProbability: 0.001,
+    };
+    const advisory = assessDecisionModel(baseScam, model, {
+      ...policy,
+      mode: "active",
+    });
+    expect(advisory.action).toBe("veto");
+    expect(advisory.applied).toBe(false);
+    expect(advisory.isScam).toBe(true);
+
+    const vetoed = assessDecisionModel(baseScam, model, {
+      ...policy,
+      mode: "active",
+      actions: { ...policy.actions, blanketVeto: true },
+    });
+    expect(vetoed.applied).toBe(true);
+    expect(vetoed.isScam).toBe(false);
+    expect(vetoed.reason).toBe("drex_veto");
+  });
+
+  it("suppresses affiliate scareware without a blanket veto", () => {
+    const assessment = assessDecisionModel(
+      baseScam,
+      { targetProbability: 0.001, affiliateProbability: 0.999 },
+      { ...policy, mode: "active" }
+    );
+
+    expect(assessment.action).toBe("affiliate_suppression");
+    expect(assessment.applied).toBe(true);
+    expect(assessment.isScam).toBe(false);
+    expect(assessment.reason).toBe("affiliate_veto");
   });
 });

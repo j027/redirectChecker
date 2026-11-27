@@ -136,7 +136,17 @@ async function processRedirectEntry(
     const confidenceScore = classificationResult.confidenceScore;
     const signals = classificationResult.signals;
     const decision = decideScam(classifierIsScam, confidenceScore, signals);
-    const isScam = decision.isScam;
+    const isScam =
+      classificationResult.decisionModel?.finalIsScam ?? decision.isScam;
+    const decisionReason = classificationResult.decisionModel?.applied
+      ? classificationResult.decisionModel.action === "rescue"
+        ? "drex_rescue"
+        : classificationResult.decisionModel.action === "affiliate_suppression"
+          ? "affiliate_veto"
+          : classificationResult.decisionModel.action === "veto"
+            ? "drex_veto"
+            : decision.reason
+      : decision.reason;
 
     await logRedirectEvent("classification", `Classified ${redirectDestination}: ${isScam ? "SCAM" : "clean"}`, sourceUrl, {
       destination: redirectDestination,
@@ -145,10 +155,14 @@ async function processRedirectEntry(
       has_signal: decision.hasSignal,
       has_strong_signals: decision.hasStrongSignals,
       active_signal_count: decision.activeSignalCount,
-      decision_reason: decision.reason,
+      decision_reason: decisionReason,
       effective_is_scam: isScam,
       decision_model_target_probability:
         classificationResult.decisionModel?.targetProbability ?? null,
+      decision_model_affiliate_probability:
+        classificationResult.decisionModel?.affiliateProbability ?? null,
+      decision_model_action: classificationResult.decisionModel?.action ?? null,
+      decision_model_applied: classificationResult.decisionModel?.applied ?? null,
       decision_model_model: classificationResult.decisionModel?.model ?? null,
       decision_model_error: classificationResult.decisionModel?.error ?? null
     });

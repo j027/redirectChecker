@@ -15,6 +15,7 @@ import { BrowserManagerService } from "./browserManagerService.js";
 import { decideScam } from "./scamDecision.js";
 import { logHunterEvent } from "./hunterEventLogger.js";
 import { aiClassifierService } from "./aiClassifierService.js";
+import { decisionModelService } from "./decisionModelService.js";
 import {
   hunterService,
   ProcessAdResult,
@@ -1189,7 +1190,8 @@ export class TaboolaHunter {
       classifierResult.confidenceScore,
       result.signals
     );
-    const isScam = decision.isScam;
+    let isScam = decision.isScam;
+    let decisionReason = decision.reason;
 
     await logHunterEvent("taboola", "classification", `Classified ${finalUrl}`, {
       url: destination.url,
@@ -1214,16 +1216,37 @@ export class TaboolaHunter {
       return true;
     }
 
-    await aiClassifierService.saveData(
+    const savedDecisionModel = await aiClassifierService.saveData(
       finalUrl,
       result.screenshot,
       result.html,
       classifierResult.isScam,
-      classifierResult.confidenceScore
+      classifierResult.confidenceScore,
+      {
+        sourceType: "taboola",
+        sourceId: bid.creativeId ?? bid.bidId,
+        signals: result.signals,
+        onnxEffectiveIsScam: decision.isScam,
+      }
     );
+
+    if (savedDecisionModel?.finalIsScam != null) {
+      isScam = savedDecisionModel.finalIsScam;
+    }
+    if (savedDecisionModel?.applied) {
+      decisionReason =
+        savedDecisionModel.action === "rescue"
+          ? "drex_rescue"
+          : savedDecisionModel.action === "affiliate_suppression"
+            ? "affiliate_veto"
+            : savedDecisionModel.action === "veto"
+              ? "drex_veto"
+              : decisionReason;
+    }
 
     let isNewDestination = false;
     let isStatusChange = false;
+    let persistedAdId: string | null = null;
 
     const client = await pool.connect();
     try {
@@ -1244,6 +1267,7 @@ export class TaboolaHunter {
         [advertiserDomain, creativeId]
       );
       const existingAd = existingResult.rows[0];
+      persistedAdId = existingAd?.id ?? null;
 
       if (existingAd) {
         await client.query(
@@ -1343,6 +1367,7 @@ export class TaboolaHunter {
       } else {
         isNewDestination = true;
         const adId = crypto.randomUUID();
+        persistedAdId = adId;
 
         await client.query(
           `INSERT INTO ads
@@ -1408,6 +1433,13 @@ export class TaboolaHunter {
       client.release();
     }
 
+    if (persistedAdId != null) {
+      await decisionModelService.updateAdSummary(
+        persistedAdId,
+        savedDecisionModel
+      );
+    }
+
     if (isNewDestination) {
       await logHunterEvent(
         "taboola",
@@ -1461,7 +1493,8 @@ export class TaboolaHunter {
           confidenceScore: classifierResult.confidenceScore,
           redirectionPath: result.redirectionPath,
           cloakerCandidate,
-          decisionReason: decision.reason,
+          decisionReason,
+          decisionModel: savedDecisionModel ?? undefined,
         });
       }
 

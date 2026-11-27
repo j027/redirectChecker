@@ -12,11 +12,21 @@ export const HUNTER_NAMES = [
 
 export type HunterName = (typeof HUNTER_NAMES)[number];
 
-export type DecisionModelMode = "advisory" | "signal";
+export type DecisionModelMode = "advisory" | "active";
+
+export interface DecisionModelActions {
+  /** Allow a strong target verdict to rescue a non-scam page. */
+  rescue?: boolean;
+  /** Allow an affiliate-scary page to veto an ONNX scam verdict. */
+  affiliateVeto?: boolean;
+  /** Allow a strong negative target verdict to veto any ONNX scam verdict. */
+  blanketVeto?: boolean;
+}
 
 export interface DecisionModelConfig {
   enabled: boolean;
   mode: DecisionModelMode;
+  actions?: DecisionModelActions;
   model: string;
   strongThreshold: number;
   reviewThreshold: number;
@@ -208,8 +218,18 @@ export async function readConfig(): Promise<Config> {
         "config.json decisionModel.negativeThreshold must be a number below reviewThreshold."
       );
     }
-    if (decisionModel.mode !== "advisory" && decisionModel.mode !== "signal") {
-      throw new Error('config.json decisionModel.mode must be "advisory" or "signal".');
+    if (decisionModel.mode !== "advisory" && decisionModel.mode !== "active") {
+      throw new Error('config.json decisionModel.mode must be "advisory" or "active".');
+    }
+    if (decisionModel.actions !== undefined) {
+      for (const key of ["rescue", "affiliateVeto", "blanketVeto"] as const) {
+        const value = decisionModel.actions[key];
+        if (value !== undefined && typeof value !== "boolean") {
+          throw new Error(
+            `config.json decisionModel.actions.${key} must be a boolean.`
+          );
+        }
+      }
     }
     if (typeof decisionModel.timeoutMs !== "number" || decisionModel.timeoutMs <= 0) {
       throw new Error("config.json decisionModel.timeoutMs must be a positive number.");

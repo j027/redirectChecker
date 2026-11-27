@@ -161,7 +161,11 @@ export class PornhubAdHunter {
         screenshot,
         html,
         rawIsScam,
-        confidenceScore
+        confidenceScore,
+        {
+          sourceType: "pornhub",
+          onnxEffectiveIsScam: isScam,
+        }
       );
 
       // Get a client from the pool for transaction support

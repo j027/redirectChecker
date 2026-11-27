@@ -342,7 +342,11 @@ export class SearchAdHunter {
         screenshot,
         html,
         rawIsScam,
-        confidenceScore
+        confidenceScore,
+        {
+          sourceType: "search",
+          onnxEffectiveIsScam: isScam,
+        }
       );
 
       // Get a client from the pool for transaction support

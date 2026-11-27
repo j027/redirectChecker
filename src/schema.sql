@@ -45,14 +45,19 @@ CREATE TABLE IF NOT EXISTS redirect_destinations
     signal_worker_bomb         BOOLEAN DEFAULT FALSE,         -- Many web workers spawned (scam tactic)
     -- Advisory decision-model result (latest)
     decision_model_target_probability FLOAT,
+    decision_model_affiliate_probability FLOAT,
     decision_model_is_target          BOOLEAN,
+    decision_model_affiliate_is_scareware BOOLEAN,
     decision_model_threshold          FLOAT,
     decision_model_model              TEXT,
     decision_model_prompt_version     TEXT,
     decision_model_checked_at         TIMESTAMPTZ,
     decision_model_latency_ms         INTEGER,
     decision_model_cost               NUMERIC(12, 8),
-    decision_model_error              TEXT
+    decision_model_error              TEXT,
+    decision_model_action             TEXT,
+    decision_model_applied            BOOLEAN DEFAULT FALSE,
+    decision_model_mode               TEXT
 );
 
 -- Table for tracking takendown status of redirect destinations over time
@@ -144,14 +149,19 @@ CREATE TABLE IF NOT EXISTS ads
     signal_worker_bomb         BOOLEAN DEFAULT FALSE,         -- Many web workers spawned (scam tactic)
     -- Advisory decision-model result (latest)
     decision_model_target_probability FLOAT,
+    decision_model_affiliate_probability FLOAT,
     decision_model_is_target          BOOLEAN,
+    decision_model_affiliate_is_scareware BOOLEAN,
     decision_model_threshold          FLOAT,
     decision_model_model              TEXT,
     decision_model_prompt_version     TEXT,
     decision_model_checked_at         TIMESTAMPTZ,
     decision_model_latency_ms         INTEGER,
     decision_model_cost               NUMERIC(12, 8),
-    decision_model_error              TEXT
+    decision_model_error              TEXT,
+    decision_model_action             TEXT,
+    decision_model_applied            BOOLEAN DEFAULT FALSE,
+    decision_model_mode               TEXT
 );
 
 -- Search ad specific attributes
@@ -495,13 +505,18 @@ CREATE TABLE IF NOT EXISTS decision_model_checks (
     onnx_verdict                      TEXT,
 
     decision_model_target_probability FLOAT,
+    decision_model_affiliate_probability FLOAT,
     decision_model_threshold          FLOAT,
     decision_model_is_target          BOOLEAN,
+    decision_model_affiliate_is_scareware BOOLEAN,
     decision_model_model              TEXT,
     decision_model_prompt_version     TEXT,
     decision_model_latency_ms         INTEGER,
     decision_model_cost               NUMERIC(12, 8),
     decision_model_error              TEXT,
+    decision_model_action             TEXT,
+    decision_model_applied            BOOLEAN DEFAULT FALSE,
+    decision_model_mode               TEXT,
 
     verdict_diff                      BOOLEAN,
     review_reason                     TEXT,
@@ -522,3 +537,5 @@ CREATE INDEX IF NOT EXISTS idx_decision_model_checks_diff
     ON decision_model_checks (verdict_diff) WHERE verdict_diff IS TRUE;
 CREATE INDEX IF NOT EXISTS idx_decision_model_checks_review
     ON decision_model_checks (review_reason) WHERE review_reason IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_decision_model_checks_action
+    ON decision_model_checks (decision_model_action, created_at DESC);

@@ -287,20 +287,21 @@ export class AiClassifierService {
       // Advisory target model runs after the page has been disarmed. It is
       // log-only for now; callers can consume the probability without changing
       // the existing scam decision.
-      const effectiveOnnxIsScam = decideScam(
-        isScam,
-        confidenceScore,
-        signals
-      ).isScam;
-      const decisionModel = await decisionModelService.classifyTarget(screenshot);
+      const baseDecision = decideScam(isScam, confidenceScore, signals);
+      let decisionModel = await decisionModelService.classifyTarget(screenshot);
       if (decisionModel) {
+        const policyResult = await decisionModelService.applyPolicy(
+          baseDecision,
+          decisionModel
+        );
+        decisionModel = policyResult.result;
         await decisionModelService.recordAudit({
           screenshot,
           screenshotHash: hashScreenshot(screenshot),
           url: currentUrl,
           sourceType: "classifier",
           onnxIsScam: isScam,
-          onnxEffectiveIsScam: effectiveOnnxIsScam,
+          onnxEffectiveIsScam: baseDecision.isScam,
           onnxConfidence: confidenceScore,
           result: decisionModel,
         });
@@ -580,6 +581,7 @@ export class AiClassifierService {
       sourceId?: string;
       adId?: string;
       redirectDestinationId?: number;
+      signals?: DetectedSignals;
       onnxEffectiveIsScam?: boolean;
       skipDecisionModel?: boolean;
     }
@@ -588,10 +590,21 @@ export class AiClassifierService {
     // low-confidence training samples. The audit row is written even when the
     // image itself is not retained. classifyUrl skips this path and runs the
     // model after the bomb check instead.
-    const decisionModel = auditContext?.skipDecisionModel
+    let decisionModel = auditContext?.skipDecisionModel
       ? null
       : await decisionModelService.classifyTarget(screenshot);
+    const baseDecision = auditContext?.signals
+      ? decideScam(isScam, confidenceScore, auditContext.signals)
+      : null;
+
     if (decisionModel) {
+      if (baseDecision) {
+        const policyResult = await decisionModelService.applyPolicy(
+          baseDecision,
+          decisionModel
+        );
+        decisionModel = policyResult.result;
+      }
       await decisionModelService.recordAudit({
         screenshot,
         screenshotHash: hashScreenshot(screenshot),
@@ -601,7 +614,8 @@ export class AiClassifierService {
         adId: auditContext?.adId,
         redirectDestinationId: auditContext?.redirectDestinationId,
         onnxIsScam: isScam,
-        onnxEffectiveIsScam: auditContext?.onnxEffectiveIsScam,
+        onnxEffectiveIsScam:
+          auditContext?.onnxEffectiveIsScam ?? baseDecision?.isScam,
         onnxConfidence: confidenceScore,
         result: decisionModel,
       });

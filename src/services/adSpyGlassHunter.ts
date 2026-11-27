@@ -299,7 +299,11 @@ export class AdSpyGlassHunter {
         screenshot,
         html,
         rawIsScam,
-        confidenceScore
+        confidenceScore,
+        {
+          sourceType: "adspyglass",
+          onnxEffectiveIsScam: isScam,
+        }
       );
 
       const client = await pool.connect();

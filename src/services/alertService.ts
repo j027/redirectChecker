@@ -1,6 +1,7 @@
 import { EmbedBuilder, TextChannel } from "discord.js";
 import { readConfig } from "../config.js";
 import { discordClient } from "../discordClient.js";
+import type { DecisionModelResult } from "./decisionModelService.js";
 
 // Add pornhubAd and adspyglass as new alert types
 export type AlertType =
@@ -20,7 +21,14 @@ export interface AlertPayload {
   confidenceScore: number;
   redirectionPath: string[] | null;
   cloakerCandidate?: string | null;
-  decisionReason?: "classifier" | "signal_override" | null;
+  decisionReason?:
+    | "classifier"
+    | "signal_override"
+    | "drex_rescue"
+    | "affiliate_veto"
+    | "drex_veto"
+    | null;
+  decisionModel?: DecisionModelResult;
 }
 
 // Discord embed limits
@@ -189,6 +197,39 @@ export async function sendAlert(payload: AlertPayload): Promise<void> {
       embed.addFields({
         name: "Detection Path",
         value: "Signal-backed override (lower confidence, strong browser signals)",
+        inline: false,
+      });
+    }
+
+    if (payload.decisionModel) {
+      const model = payload.decisionModel;
+      const target =
+        model.targetProbability != null
+          ? model.targetProbability.toFixed(4)
+          : "n/a";
+      const affiliate =
+        model.affiliateProbability != null
+          ? model.affiliateProbability.toFixed(4)
+          : "n/a";
+      const action = model.action ?? "none";
+      const mode = model.mode ?? "advisory";
+      const actionLabel =
+        payload.decisionReason === "drex_rescue"
+          ? "RESCUE"
+          : payload.decisionReason === "affiliate_veto"
+            ? "SUPPRESSED (affiliate)"
+            : payload.decisionReason === "drex_veto"
+              ? "VETO"
+              : action === "agree"
+                ? "AGREES"
+                : action;
+
+      embed.addFields({
+        name: "Decision Model",
+        value: truncate(
+          `Target: ${target}\nAffiliate: ${affiliate}\nAction: ${actionLabel} (${mode})`,
+          EMBED_FIELD_VALUE_LIMIT
+        ),
         inline: false,
       });
     }

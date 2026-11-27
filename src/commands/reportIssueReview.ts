@@ -1,9 +1,12 @@
+import { promises as fs } from "fs";
+import path from "path";
 import { CommandDefinition } from "./commands.js";
 import {
   SlashCommandBuilder,
   EmbedBuilder,
   ChatInputCommandInteraction,
   PermissionFlagsBits,
+  AttachmentBuilder,
 } from "discord.js";
 import pool from "../dbPool.js";
 import {
@@ -11,6 +14,8 @@ import {
   submitNetcraftIssue,
 } from "../services/netcraftIssueService.js";
 import { formatUrl } from "../utils/discordFormatting.js";
+
+const MAX_INLINE_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 
 interface CandidateRow {
   id: number;
@@ -110,7 +115,58 @@ export const reportIssueReviewCommand: CommandDefinition = {
 
       const rows = result.rows;
       if (rows.length === 0) {
-        await interaction.editReply("No pending issue candidates.");
+        await interaction.editReply(
+          id != null
+            ? `Candidate ${id} not found.`
+            : "No pending issue candidates."
+        );
+        return;
+      }
+
+      if (id != null) {
+        const row = rows[0];
+        const embed = new EmbedBuilder()
+          .setTitle(`🧾 Netcraft Issue Candidate #${row.id}`)
+          .setColor(0xe67e22)
+          .setTimestamp()
+          .addFields(
+            {
+              name: "URL",
+              value: truncate(row.url, 1024),
+              inline: false,
+            },
+            {
+              name: "Evidence",
+              value: truncate(buildCandidateLines(row).join("\n"), 1024),
+              inline: false,
+            }
+          );
+
+        const additionalInfo = row.payload?.additional_info;
+        if (typeof additionalInfo === "string" && additionalInfo.length > 0) {
+          embed.addFields({
+            name: "Proposed issue text",
+            value: truncate(additionalInfo, 1024),
+            inline: false,
+          });
+        }
+
+        const files: AttachmentBuilder[] = [];
+        const imageUrl = await attachCandidateScreenshot(row, files);
+        if (imageUrl != null) {
+          embed.setImage(imageUrl);
+        } else {
+          embed.addFields({
+            name: "Screenshot",
+            value: "No screenshot available for this candidate.",
+            inline: false,
+          });
+        }
+
+        embed.setFooter({
+          text: "Approve with /report_issue_review id:<id> action:approve",
+        });
+        await interaction.editReply({ embeds: [embed], files });
         return;
       }
 
@@ -120,55 +176,16 @@ export const reportIssueReviewCommand: CommandDefinition = {
         .setTimestamp();
 
       for (const row of rows) {
-        const evidence = asRecord(row.evidence);
-        const links = asRecord(evidence.links);
-        const classifier = asRecord(evidence.classifier);
-        const decisionModel = asRecord(evidence.decision_model);
-        const signals = asRecord(evidence.signals);
-        const netcraft = asRecord(evidence.netcraft);
         const display = formatUrl(row.url);
-
-        const signalNames = Object.entries(signals)
-          .filter(([, value]) => value === true)
-          .map(([name]) => name.replaceAll("_", " "));
-
-        const lines = [
-          `Status: \`${row.status}\``,
-          `Netcraft: \`${row.netcraft_url_state ?? String(netcraft.url_state ?? "unknown")}\``,
-          `Origin: \`${row.origin}\``,
-          `Reason: \`${row.reason ?? "unknown"}\``,
-          `Classifier: ${formatPercent(classifier.confidence)}`,
-          `Decision model: ${formatPercent(decisionModel.target_probability)} target` +
-            (decisionModel.action != null
-              ? ` · ${String(decisionModel.action)}`
-              : ""),
-          `Signals: ${signalNames.length > 0 ? signalNames.join(", ") : "none"}`,
-        ];
-
-        if (typeof links.urlscan === "string") {
-          lines.push(`[URLScan](${links.urlscan})`);
-        }
-        if (typeof links.cloudflare === "string") {
-          lines.push(`[Cloudflare](${links.cloudflare})`);
-        }
-        if (typeof links.submission === "string") {
-          lines.push(`[Netcraft submission](${links.submission})`);
-        }
-        if (row.screenshot_path != null) {
-          lines.push(`Screenshot: \`${row.screenshot_path}\``);
-        }
-
         embed.addFields({
           name: truncate(`#${row.id} · ${display.display}`, 256),
-          value: truncate(lines.join("\n"), 1024),
+          value: truncate(buildCandidateLines(row).join("\n"), 1024),
           inline: false,
         });
       }
 
       embed.setFooter({
-        text: id == null
-          ? "Approve with /report_issue_review id:<id> action:approve"
-          : "No action selected; showing candidate detail.",
+        text: "Approve with /report_issue_review id:<id> action:approve",
       });
 
       await interaction.editReply({ embeds: [embed] });
@@ -178,6 +195,115 @@ export const reportIssueReviewCommand: CommandDefinition = {
     }
   },
 };
+
+function buildCandidateLines(row: CandidateRow): string[] {
+  const evidence = asRecord(row.evidence);
+  const links = asRecord(evidence.links);
+  const classifier = asRecord(evidence.classifier);
+  const decisionModel = asRecord(evidence.decision_model);
+  const signals = asRecord(evidence.signals);
+  const netcraft = asRecord(evidence.netcraft);
+
+  const signalNames = Object.entries(signals)
+    .filter(([, value]) => value === true)
+    .map(([name]) => name.replaceAll("_", " "));
+
+  const lines = [
+    `Status: \`${row.status}\``,
+    `Netcraft: \`${row.netcraft_url_state ?? String(netcraft.url_state ?? "unknown")}\``,
+    `Origin: \`${row.origin}\``,
+    `Reason: \`${row.reason ?? "unknown"}\``,
+    `Classifier: ${formatPercent(classifier.confidence)}`,
+    `Decision model: ${formatPercent(decisionModel.target_probability)} target` +
+      (decisionModel.action != null
+        ? ` · ${String(decisionModel.action)}`
+        : ""),
+    `Signals: ${signalNames.length > 0 ? signalNames.join(", ") : "none"}`,
+  ];
+
+  if (typeof links.urlscan === "string") {
+    lines.push(`[URLScan](${links.urlscan})`);
+  }
+  if (typeof links.cloudflare === "string") {
+    lines.push(`[Cloudflare](${links.cloudflare})`);
+  }
+  if (typeof links.submission === "string") {
+    lines.push(`[Netcraft submission](${links.submission})`);
+  }
+
+  const screenshotState = candidateScreenshotState(row);
+  lines.push(
+    `Screenshot: ${
+      screenshotState === "stored"
+        ? "stored"
+        : screenshotState === "urlscan"
+          ? "URLScan fallback"
+          : "none"
+    }`
+  );
+
+  return lines;
+}
+
+function candidateScreenshotState(
+  row: CandidateRow
+): "stored" | "urlscan" | "none" {
+  if (row.screenshot_path != null) {
+    return "stored";
+  }
+  return urlscanScreenshotUrl(asRecord(asRecord(row.evidence).links)) != null
+    ? "urlscan"
+    : "none";
+}
+
+async function attachCandidateScreenshot(
+  row: CandidateRow,
+  files: AttachmentBuilder[]
+): Promise<string | null> {
+  if (row.screenshot_path != null) {
+    try {
+      const evidenceRoot = path.join(process.cwd(), "data", "evidence");
+      const absolutePath = path.resolve(process.cwd(), row.screenshot_path);
+      const relativeToRoot = path.relative(evidenceRoot, absolutePath);
+      if (
+        !relativeToRoot.startsWith("..") &&
+        !path.isAbsolute(relativeToRoot)
+      ) {
+        const stats = await fs.stat(absolutePath);
+        if (stats.size <= MAX_INLINE_SCREENSHOT_BYTES) {
+          const filename = `candidate-${row.id}.png`;
+          files.push(
+            new AttachmentBuilder(absolutePath, {
+              name: filename,
+              description: `Screenshot for ${row.url}`,
+            })
+          );
+          return `attachment://${filename}`;
+        }
+      }
+    } catch (error) {
+      console.error(
+        `Could not attach screenshot for candidate ${row.id}: ${error}`
+      );
+    }
+  }
+
+  return urlscanScreenshotUrl(asRecord(asRecord(row.evidence).links));
+}
+
+function urlscanScreenshotUrl(
+  links: Record<string, unknown>
+): string | null {
+  const result = links.urlscan;
+  if (typeof result !== "string") {
+    return null;
+  }
+
+  const match = result.match(/\/result\/([^/?#]+)/);
+  return match != null
+    ? `https://urlscan.io/screenshots/${match[1]}.png`
+    : null;
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value)

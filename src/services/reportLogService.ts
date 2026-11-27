@@ -68,6 +68,17 @@ export interface ReportOutcome {
   metadata?: Record<string, unknown>;
 }
 
+export interface ReportTrackingOptions {
+  /**
+   * Runs after the attempt has been persisted. Hook failures are logged and
+   * never change the reporter outcome.
+   */
+  onFinished?: (
+    id: number | null,
+    outcome: ReportOutcome
+  ) => Promise<void> | void;
+}
+
 const MAX_RESPONSE_SNIPPET = 4000;
 const MAX_ERROR_MESSAGE = 2000;
 
@@ -195,13 +206,15 @@ export async function finishReport(
  */
 export async function trackReport(
   input: ReportLogInput,
-  run: () => Promise<ReportOutcome>
+  run: () => Promise<ReportOutcome>,
+  options: ReportTrackingOptions = {}
 ): Promise<ReportOutcome> {
   const id = await startReport(input, { startedAt: new Date() });
 
   try {
     const outcome = await run();
     await finishReport(id, outcome);
+    await runFinishedHook(options, id, outcome);
     return outcome;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -211,7 +224,24 @@ export async function trackReport(
       errorMessage: message,
     };
     await finishReport(id, outcome);
+    await runFinishedHook(options, id, outcome);
     return outcome;
+  }
+}
+
+async function runFinishedHook(
+  options: ReportTrackingOptions,
+  id: number | null,
+  outcome: ReportOutcome
+): Promise<void> {
+  if (options.onFinished == null) {
+    return;
+  }
+
+  try {
+    await options.onFinished(id, outcome);
+  } catch (error) {
+    console.error(`Failed to run report finished hook: ${error}`);
   }
 }
 
@@ -296,23 +326,6 @@ export async function abandonStaleReports(
     return result.rowCount ?? 0;
   } catch (error) {
     console.error(`Failed to abandon stale reports: ${error}`);
-    return 0;
-  }
-}
-
-export async function pruneReportSubmissions(
-  daysToKeep: number = 365
-): Promise<number> {
-  try {
-    const result = await pool.query(
-      `DELETE FROM report_submissions
-       WHERE completed_at IS NOT NULL
-         AND submitted_at < now() - make_interval(days => $1::int)`,
-      [daysToKeep]
-    );
-    return result.rowCount ?? 0;
-  } catch (error) {
-    console.error(`Failed to prune report submissions: ${error}`);
     return 0;
   }
 }

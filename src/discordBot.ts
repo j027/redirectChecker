@@ -10,6 +10,8 @@ import {
   stopRedirectChecker,
   startTakedownMonitor,
   stopTakedownMonitor,
+  startReportFollowupMonitor,
+  stopReportFollowupMonitor,
   startAdHunter,
   stopAdHunter,
   startRedirectPruner,
@@ -108,6 +110,7 @@ async function initializeServices() {
   
   startRedirectChecker();
   startTakedownMonitor();
+  startReportFollowupMonitor();
   startAdHunter(enabledHunters);
   startRedirectPruner();
   startEventLogPruner();
@@ -125,6 +128,7 @@ async function shutdownServices() {
   stopUrlscanHunter();
   stopRedirectChecker();
   stopTakedownMonitor();
+  stopReportFollowupMonitor();
   stopRedirectPruner();
   stopEventLogPruner();
   stopHashListSync();

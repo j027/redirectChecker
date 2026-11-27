@@ -15,6 +15,8 @@ import { urlscanStatsCommand } from "./urlscanStats.js";
 import { abuseReportsCommand } from "./abuseReports.js";
 import { reportLogCommand } from "./reportLog.js";
 import { reportStatsCommand } from "./reportStats.js";
+import { reportFollowupsCommand } from "./reportFollowups.js";
+import { reportIssueReviewCommand } from "./reportIssueReview.js";
 import { proxyCommand } from "./proxy.js";
 import { drexCommand } from "./drex.js";
 
@@ -37,6 +39,8 @@ export const commands: CommandDefinition[] = [
   abuseReportsCommand,
   reportLogCommand,
   reportStatsCommand,
+  reportFollowupsCommand,
+  reportIssueReviewCommand,
   proxyCommand,
   drexCommand
 ];

@@ -13,6 +13,12 @@ import { reportToMsrc } from './msrcReportService.js';
 import { getMatchingXarfProvider, sendXarfReport } from './xarfReportService.js';
 import { redactIpFromUrl } from '../utils/urlUtils.js';
 import { reportToDiscourse } from './discourseReportService.js';
+import { createNetcraftFollowup } from './netcraftFollowupService.js';
+import {
+  createReportEvidence,
+  evidenceMetadataFromContext,
+  storeReportScreenshot,
+} from './reportEvidenceService.js';
 import {
   ReportContext,
   ReportOutcome,
@@ -141,9 +147,35 @@ export async function reportToNetcraft(
         status: "success",
         httpStatus: response.status,
         externalId: data.uuid,
+        externalUrl: `https://report.netcraft.com/submission/${data.uuid}`,
         responseSnippet: text,
         metadata: { message: data.message },
       };
+    },
+    {
+      onFinished: async (id, outcome) => {
+        if (
+          id == null ||
+          outcome.status !== "success" ||
+          outcome.externalId == null
+        ) {
+          return;
+        }
+
+        await createNetcraftFollowup({
+          reportSubmissionId: id,
+          submissionUuid: outcome.externalId,
+          url: site,
+        });
+
+        const evidence = evidenceMetadataFromContext(context?.metadata);
+        if (evidence != null) {
+          await createReportEvidence(id, evidence, {
+            url: site,
+            source_url: context?.sourceUrl ?? null,
+          });
+        }
+      },
     }
   );
 }
@@ -879,6 +911,13 @@ export async function reportSite(
   site = redactIpFromUrl(site);
   redirect = redactIpFromUrl(redirect);
 
+  // Retain evidence only for redirect-checker reports. Hunter paths keep their
+  // existing behavior and do not write to the evidence store.
+  const screenshotEvidence =
+    options?.redirectDestinationId != null && screenshot != null
+      ? await storeReportScreenshot(screenshot)
+      : null;
+
   const context: ReportContext = {
     sourceUrl: redirect,
     redirectDestinationId: options?.redirectDestinationId ?? null,
@@ -886,6 +925,14 @@ export async function reportSite(
     metadata: {
       ...(options?.confidenceScore !== undefined
         ? { confidence_score: options.confidenceScore }
+        : {}),
+      ...(screenshotEvidence != null
+        ? {
+            screenshot_sha256: screenshotEvidence.sha256,
+            screenshot_path: screenshotEvidence.path,
+            screenshot_bytes: screenshotEvidence.bytes,
+            screenshot_captured_at: screenshotEvidence.capturedAt,
+          }
         : {}),
     },
   };

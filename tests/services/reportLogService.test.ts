@@ -11,7 +11,6 @@ import {
   abandonStaleReports,
   finishReport,
   logSkippedReport,
-  pruneReportSubmissions,
   reportInput,
   startReport,
   trackReport,
@@ -155,16 +154,41 @@ describe("reportLogService", () => {
     expect(params).toEqual([15, "safe_browsing_web_form"]);
   });
 
-  it("prunes completed reports older than the retention window", async () => {
-    mockQuery.mockResolvedValueOnce({ rowCount: 12 } as any);
+  it("runs the finished hook after persisting a successful report", async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: "7" }] } as any)
+      .mockResolvedValueOnce({ rowCount: 1 } as any);
+    const onFinished = vi.fn();
 
-    const count = await pruneReportSubmissions(365);
+    const outcome = await trackReport(
+      reportInput("netcraft", "threat_intel", "https://scam.example"),
+      async () => ({ status: "success", externalId: "uuid-1" }),
+      { onFinished }
+    );
 
-    expect(count).toBe(12);
-    const [sql, params] = mockQuery.mock.calls[0];
-    expect(String(sql)).toContain("DELETE FROM report_submissions");
-    expect(String(sql)).toContain("completed_at IS NOT NULL");
-    expect(params).toEqual([365]);
+    expect(outcome.status).toBe("success");
+    expect(onFinished).toHaveBeenCalledWith(7, expect.objectContaining({
+      status: "success",
+      externalId: "uuid-1",
+    }));
+  });
+
+  it("does not let a finished hook failure change the outcome", async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: "8" }] } as any)
+      .mockResolvedValueOnce({ rowCount: 1 } as any);
+
+    const outcome = await trackReport(
+      reportInput("netcraft", "threat_intel", "https://scam.example"),
+      async () => ({ status: "success", externalId: "uuid-2" }),
+      {
+        onFinished: () => {
+          throw new Error("hook failed");
+        },
+      }
+    );
+
+    expect(outcome.status).toBe("success");
   });
 
   it("truncates long response snippets", () => {

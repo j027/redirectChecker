@@ -10,7 +10,11 @@ import { logProxyEvent, pruneProxyEvents } from "./proxyEventLogger.js";
 import { urlscanHunter } from "./urlscanHunter.js";
 import { syncHashLists } from "./safeBrowsingV5Service.js";
 import { retryFailedMsrcReports } from "./msrcReportService.js";
-import { abandonStaleReports, pruneReportSubmissions } from "./reportLogService.js";
+import { abandonStaleReports } from "./reportLogService.js";
+import {
+  backfillNetcraftFollowups,
+  pollDueReportFollowups,
+} from "./reportFollowupService.js";
 import { readConfig, HUNTER_NAMES, HunterName } from "../config.js";
 import { runHuntWithTimeout } from "../utils/huntLifecycle.js";
 import { fetch, ProxyAgent } from "undici";
@@ -19,6 +23,7 @@ let checkInterval: NodeJS.Timeout | null = null;
 let takedownInterval: NodeJS.Timeout | null = null;
 let adHunterInterval: NodeJS.Timeout | null = null;
 let pruningInterval: NodeJS.Timeout | null = null;
+let reportFollowupInterval: NodeJS.Timeout | null = null;
 let urlscanInterval: NodeJS.Timeout | null = null;
 let hashListSyncInterval: NodeJS.Timeout | null = null;
 let eventLogPrunerTimeout: NodeJS.Timeout | null = null;
@@ -33,6 +38,7 @@ let isRunning = {
   takedownMonitor: false,
   adHunter: false,
   redirectPruner: false,
+  reportFollowups: false,
   urlscanHunter: false,
   hashListSync: false,
   msrcRetrySweep: false,
@@ -261,6 +267,44 @@ export function stopTakedownMonitor(): void {
   if (takedownMonitorAbortController) {
     takedownMonitorAbortController.abort();
     takedownMonitorAbortController = null;
+  }
+}
+
+export function startReportFollowupMonitor(): void {
+  if (isRunning.reportFollowups) return;
+  isRunning.reportFollowups = true;
+  let backfilled = false;
+
+  async function runReportFollowupMonitor() {
+    if (!isRunning.reportFollowups) return;
+
+    try {
+      if (!backfilled) {
+        const count = await backfillNetcraftFollowups(7);
+        if (count > 0) {
+          console.log(`[report-followup] Backfilled ${count} Netcraft follow-up(s)`);
+        }
+        backfilled = true;
+      }
+
+      await pollDueReportFollowups();
+    } catch (error) {
+      console.error("[report-followup] Scheduler error:", error);
+    }
+
+    if (isRunning.reportFollowups) {
+      reportFollowupInterval = setTimeout(runReportFollowupMonitor, 60 * 1000);
+    }
+  }
+
+  runReportFollowupMonitor();
+}
+
+export function stopReportFollowupMonitor(): void {
+  isRunning.reportFollowups = false;
+  if (reportFollowupInterval) {
+    clearTimeout(reportFollowupInterval);
+    reportFollowupInterval = null;
   }
 }
 
@@ -540,19 +584,16 @@ export function startEventLogPruner(): void {
       const hunterPruned = await pruneHunterEvents(7);
       const redirectPruned = await pruneRedirectEvents(7);
       const proxyPruned = await pruneProxyEvents(365);
-      const reportsPruned = await pruneReportSubmissions(365);
       const reportsAbandoned = await abandonStaleReports(60);
       if (
         hunterPruned > 0 ||
         redirectPruned > 0 ||
         proxyPruned > 0 ||
-        reportsPruned > 0 ||
         reportsAbandoned > 0
       ) {
         console.log(
           `Pruned ${hunterPruned} hunter events, ${redirectPruned} redirect events, ` +
-          `${proxyPruned} proxy events, and ${reportsPruned} report submissions; ` +
-          `abandoned ${reportsAbandoned} stale report submissions`
+          `and ${proxyPruned} proxy events; abandoned ${reportsAbandoned} stale report submissions`
         );
       }
     } catch (error) {

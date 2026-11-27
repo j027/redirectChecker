@@ -78,6 +78,20 @@ For production: `yarn build && yarn start`
 | `/redirectlogs` | View redirect checker logs (filterable by event/source) |
 | `/report_log [channel] [status] [url] [count]` | View recent outbound report submissions and responses |
 | `/report_stats [days]` | View report delivery rates and report-to-action timing |
+| `/report_followups [origin] [status] [url] [days] [limit]` | Track Netcraft report status, credit, and takedowns over time |
+| `/report_issue_review [id] [action] [limit]` | Review and approve/reject Netcraft misclassification issue candidates |
+
+### Report follow-ups
+
+Successful Netcraft reports are tracked by their submission UUID. The follow-up
+poller records classification changes, the `credited` tag, and Netcraft's
+takedown state. Credit is only ever taken from Netcraft's explicit `credited`
+tag; the system does not infer credit from timing or ordering.
+
+Netcraft misclassification candidates are surfaced through
+`/report_issue_review` for manual approval. Nothing is submitted to Netcraft
+automatically. Screenshot evidence is retained only for redirect-checker
+reports.
 
 ## Testing
 

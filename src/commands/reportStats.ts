@@ -52,15 +52,52 @@ export const reportStatsCommand: CommandDefinition = {
           [days]
         ),
         pool.query(
-          `SELECT channel_group,
+          `WITH first_report AS (
+             SELECT redirect_destination_id,
+                    channel,
+                    MIN(completed_at) FILTER (
+                      WHERE status IN ('success', 'submitted')
+                    ) AS first_success_at
+             FROM report_submissions
+             WHERE redirect_destination_id IS NOT NULL
+               AND submitted_at > now() - make_interval(days => $1::int)
+             GROUP BY redirect_destination_id, channel
+           ),
+           actions AS (
+             SELECT
+               CASE
+                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+                   THEN 'safe_browsing'
+                 ELSE fr.channel
+               END AS channel_group,
+               CASE
+                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+                   THEN 'safebrowsing_flag'
+                 WHEN fr.channel = 'netcraft' THEN 'netcraft_flag'
+                 WHEN fr.channel = 'smartscreen' THEN 'smartscreen_flag'
+                 WHEN fr.channel = 'xarf' THEN 'host_suspension'
+               END AS action_kind,
+               CASE
+                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+                   THEN ts.safebrowsing_flagged_at
+                 WHEN fr.channel = 'netcraft' THEN ts.netcraft_flagged_at
+                 WHEN fr.channel = 'smartscreen' THEN ts.smartscreen_flagged_at
+                 WHEN fr.channel = 'xarf'
+                   THEN CASE WHEN ts.host_status_provider = 'forge' THEN ts.host_status_at END
+               END AS action_at,
+               fr.first_success_at
+             FROM first_report fr
+             JOIN redirect_destinations rd ON rd.id = fr.redirect_destination_id
+             JOIN takedown_status ts ON ts.redirect_destination_id = fr.redirect_destination_id
+             WHERE fr.first_success_at IS NOT NULL
+           )
+           SELECT channel_group,
                   action_kind,
                   COUNT(*) FILTER (WHERE action_at >= first_success_at)::int AS acted,
                   percentile_cont(0.5) WITHIN GROUP (
                     ORDER BY EXTRACT(EPOCH FROM (action_at - first_success_at))::double precision
                   ) FILTER (WHERE action_at >= first_success_at) AS median_seconds
-           FROM report_action_times
-           WHERE first_success_at IS NOT NULL
-             AND first_success_at > now() - make_interval(days => $1::int)
+           FROM actions
            GROUP BY channel_group, action_kind
            ORDER BY channel_group, action_kind`,
           [days]

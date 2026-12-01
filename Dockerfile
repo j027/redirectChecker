@@ -18,12 +18,20 @@ RUN apt-get update && \
       libasound2 libgbm1 libatspi2.0-0 fonts-liberation tzdata && \
     rm -rf /var/lib/apt/lists/*
 
-# Google Chrome (rolling stable) for the image architecture.
-# The .deb name follows the target architecture so the same
-# Dockerfile builds on ARM and x86 machines.
+# Google Chrome stable, pinned for reproducible builds and verified by checksum.
+ARG CHROME_VERSION=158.0.8127.88-1
+ARG CHROME_SHA256_AMD64=a656b2db00a8cb7f13a1d754f6aad91f84014906452c6dfb7f3ead93035da03b
+ARG CHROME_SHA256_ARM64=6c7439981240ba7fb05c3534b4aa3ea3104ce388f300c2bbdf66884f8c554098
+
 RUN ARCH=$(dpkg --print-architecture) && \
-    if [ "$ARCH" = "arm64" ]; then CHROME_DEB="google-chrome-stable_current_arm64.deb"; else CHROME_DEB="google-chrome-stable_current_amd64.deb"; fi && \
-    curl -fsSLO "https://dl.google.com/linux/direct/${CHROME_DEB}" && \
+    case "$ARCH" in \
+      amd64) CHROME_ARCH=amd64; CHROME_SHA256="$CHROME_SHA256_AMD64" ;; \
+      arm64) CHROME_ARCH=arm64; CHROME_SHA256="$CHROME_SHA256_ARM64" ;; \
+      *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;; \
+    esac && \
+    CHROME_DEB="google-chrome-stable_${CHROME_VERSION}_${CHROME_ARCH}.deb" && \
+    curl -fsSLO "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/${CHROME_DEB}" && \
+    echo "${CHROME_SHA256}  ${CHROME_DEB}" | sha256sum -c - && \
     apt-get update && \
     apt-get install -y --no-install-recommends "./${CHROME_DEB}" && \
     rm -f "./${CHROME_DEB}" && \

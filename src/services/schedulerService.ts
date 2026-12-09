@@ -14,8 +14,13 @@ import {
   backfillAllReportFollowups,
   pollDueReportFollowups,
 } from "./reportFollowupService.js";
-import { readConfig, HUNTER_NAMES, HunterName } from "../config.js";
+import { readConfig, HUNTER_NAMES, HunterName, type HunterPacingConfig } from "../config.js";
 import { runHuntWithTimeout } from "../utils/huntLifecycle.js";
+import {
+  computeNextHunterDelay,
+  getHunterPacingWindow,
+  type HunterPacingMode,
+} from "../utils/hunterSchedule.js";
 import { fetch, ProxyAgent } from "undici";
 
 let checkInterval: NodeJS.Timeout | null = null;
@@ -40,6 +45,34 @@ let isRunning = {
   hashListSync: false,
   msrcRetrySweep: false,
 };
+
+export interface AdHunterPacingStatus {
+  running: boolean;
+  mode: HunterPacingMode;
+  timeZone: string;
+  minDelaySec: number;
+  maxDelaySec: number;
+  lastDelaySec: number | null;
+  nextRunAt: Date | null;
+}
+
+let lastHunterPacingConfig: HunterPacingConfig | undefined;
+let lastHunterPacingMode: HunterPacingMode | null = null;
+let lastAdHunterDelaySec: number | null = null;
+let nextAdHunterRunAt: Date | null = null;
+
+export function getAdHunterPacingStatus(now: Date = new Date()): AdHunterPacingStatus {
+  const window = getHunterPacingWindow(lastHunterPacingConfig, now);
+  return {
+    running: isRunning.adHunter,
+    mode: window.mode,
+    timeZone: window.timeZone,
+    minDelaySec: window.minDelaySec,
+    maxDelaySec: window.maxDelaySec,
+    lastDelaySec: lastAdHunterDelaySec,
+    nextRunAt: isRunning.adHunter ? nextAdHunterRunAt : null,
+  };
+}
 
 /** Returns a random delay between min and max milliseconds */
 function randomDelay(minMs: number, maxMs: number): Promise<void> {
@@ -439,8 +472,20 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
 
     try {
       adHunterAbortController?.signal.throwIfAborted();
+      nextAdHunterRunAt = null;
 
-      await logHunterEvent("scheduler", "cycle_start", "Starting hunting cycle", { enabled_hunters: enabledHunters });
+      try {
+        const cfg = await readConfig();
+        lastHunterPacingConfig = cfg.hunterPacing;
+      } catch (error) {
+        console.warn("Could not read hunterPacing config before cycle, using previous/defaults:", error);
+      }
+
+      const cycleWindow = getHunterPacingWindow(lastHunterPacingConfig);
+      await logHunterEvent("scheduler", "cycle_start", "Starting hunting cycle", {
+        enabled_hunters: enabledHunters,
+        pacing_mode: cycleWindow.mode,
+      });
 
       console.log("Starting hunting cycle...");
 
@@ -528,9 +573,38 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
       if (isRunning.adHunter) {
         await restartEnabledHunterBrowsers();
         await rotateHunterProxyIp("ad hunter cycle complete");
-        console.log("Scheduling next ad hunter run in 60 seconds");
-        adHunterInterval = setTimeout(runAdHunter, 60 * 1000);
+        try {
+          const cfg = await readConfig();
+          lastHunterPacingConfig = cfg.hunterPacing;
+        } catch (error) {
+          console.warn("Could not read hunterPacing config after cycle, using previous/defaults:", error);
+        }
+
+        const next = computeNextHunterDelay(lastHunterPacingConfig);
+        lastAdHunterDelaySec = next.delaySec;
+        nextAdHunterRunAt = new Date(Date.now() + next.delayMs);
+
+        if (lastHunterPacingMode !== null && lastHunterPacingMode !== next.window.mode) {
+          await logHunterEvent(
+            "scheduler",
+            "status_changed",
+            `Ad hunter pacing switched to ${next.window.mode}`,
+            {
+              previous_mode: lastHunterPacingMode,
+              pacing_mode: next.window.mode,
+              delay_sec: next.delaySec,
+            }
+          );
+        }
+        lastHunterPacingMode = next.window.mode;
+
+        console.log(
+          `Scheduling next ad hunter run in ${next.delaySec}s ` +
+          `(${next.window.mode}${next.clampedToPeakOpen ? ", clamped to peak open" : ""})`
+        );
+        adHunterInterval = setTimeout(runAdHunter, next.delayMs);
       } else {
+        nextAdHunterRunAt = null;
         console.log("Ad hunter marked as stopped, not scheduling next run");
       }
     }
@@ -543,6 +617,7 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
 
 export function stopAdHunter() {
     isRunning.adHunter = false;
+    nextAdHunterRunAt = null;
 
     // Abort current operations immediately
     if (adHunterAbortController) {

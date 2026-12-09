@@ -1,0 +1,167 @@
+import { describe, expect, it } from "vitest";
+import {
+  computeNextHunterDelay,
+  DEFAULT_HUNTER_PACING,
+  getHunterPacingWindow,
+  validateHunterPacingConfig,
+} from "../../src/utils/hunterSchedule.js";
+
+describe("hunterSchedule", () => {
+  describe("getHunterPacingWindow", () => {
+    it("identifies weekday peak hours in ET (EST)", () => {
+      // Tue 2026-12-08 09:00:00 EST = 14:00:00Z -> peak
+      const peakStart = getHunterPacingWindow(
+        undefined,
+        new Date("2026-12-08T14:00:00Z")
+      );
+      expect(peakStart.isPeak).toBe(true);
+      expect(peakStart.mode).toBe("peak");
+      expect(peakStart.hour).toBe(9);
+      expect(peakStart.isodow).toBe(2);
+      expect(peakStart.minDelaySec).toBe(DEFAULT_HUNTER_PACING.peakMinDelaySec);
+      expect(peakStart.maxDelaySec).toBe(DEFAULT_HUNTER_PACING.peakMaxDelaySec);
+
+      // Tue 2026-12-08 16:59:59 EST = 21:59:59Z -> still peak
+      const peakEndMinusOne = getHunterPacingWindow(
+        undefined,
+        new Date("2026-12-08T21:59:59Z")
+      );
+      expect(peakEndMinusOne.isPeak).toBe(true);
+      expect(peakEndMinusOne.hour).toBe(16);
+
+      // Tue 2026-12-08 17:00:00 EST = 22:00:00Z -> off-peak
+      const afterPeak = getHunterPacingWindow(
+        undefined,
+        new Date("2026-12-08T22:00:00Z")
+      );
+      expect(afterPeak.isPeak).toBe(false);
+      expect(afterPeak.mode).toBe("off_peak");
+      expect(afterPeak.hour).toBe(17);
+
+      // Tue 2026-12-08 08:59:59 EST = 13:59:59Z -> off-peak
+      const beforePeak = getHunterPacingWindow(
+        undefined,
+        new Date("2026-12-08T13:59:59Z")
+      );
+      expect(beforePeak.isPeak).toBe(false);
+      expect(beforePeak.hour).toBe(8);
+    });
+
+    it("handles EDT (DST) correctly", () => {
+      // Wed 2026-07-15 09:00:00 EDT = 13:00:00Z -> peak
+      const edtPeak = getHunterPacingWindow(
+        undefined,
+        new Date("2026-07-15T13:00:00Z")
+      );
+      expect(edtPeak.isPeak).toBe(true);
+      expect(edtPeak.hour).toBe(9);
+
+      // Wed 2026-07-15 08:59:00 EDT = 12:59:00Z -> off-peak
+      const edtOffPeak = getHunterPacingWindow(
+        undefined,
+        new Date("2026-07-15T12:59:00Z")
+      );
+      expect(edtOffPeak.isPeak).toBe(false);
+      expect(edtOffPeak.hour).toBe(8);
+    });
+
+    it("treats weekends as off-peak even during 9am-5pm ET", () => {
+      // Sat 2026-12-12 12:00:00 EST = 17:00:00Z
+      const saturdayNoon = getHunterPacingWindow(
+        undefined,
+        new Date("2026-12-12T17:00:00Z")
+      );
+      expect(saturdayNoon.isPeak).toBe(false);
+      expect(saturdayNoon.isodow).toBe(6);
+
+      // Sun 2026-12-13 12:00:00 EST = 17:00:00Z
+      const sundayNoon = getHunterPacingWindow(
+        undefined,
+        new Date("2026-12-13T17:00:00Z")
+      );
+      expect(sundayNoon.isPeak).toBe(false);
+      expect(sundayNoon.isodow).toBe(7);
+    });
+  });
+
+  describe("computeNextHunterDelay", () => {
+    it("samples peak delays within [peakMinDelaySec, peakMaxDelaySec]", () => {
+      const peakNow = new Date("2026-12-08T15:00:00Z"); // 10:00 EST Tue
+      const low = computeNextHunterDelay(undefined, peakNow, () => 0);
+      const high = computeNextHunterDelay(undefined, peakNow, () => 0.9999);
+
+      expect(low.window.mode).toBe("peak");
+      expect(low.delaySec).toBe(120);
+      expect(low.delayMs).toBe(120_000);
+      expect(low.clampedToPeakOpen).toBe(false);
+
+      expect(high.delaySec).toBe(240);
+      expect(high.delayMs).toBe(240_000);
+    });
+
+    it("samples off-peak delays within [offPeakMinDelaySec, offPeakMaxDelaySec]", () => {
+      const offPeakNow = new Date("2026-12-08T05:00:00Z"); // 00:00 EST Tue
+      const low = computeNextHunterDelay(undefined, offPeakNow, () => 0);
+      const high = computeNextHunterDelay(undefined, offPeakNow, () => 0.9999);
+
+      expect(low.window.mode).toBe("off_peak");
+      expect(low.delaySec).toBe(1200);
+      expect(low.clampedToPeakOpen).toBe(false);
+
+      expect(high.delaySec).toBe(1800);
+      expect(high.clampedToPeakOpen).toBe(false);
+    });
+
+    it("clamps an off-peak sleep that would overshoot the peak opening", () => {
+      // Tue 2026-12-08 08:50:00 EST = 13:50:00Z (600s before 09:00 EST peak open)
+      const beforeOpen = new Date("2026-12-08T13:50:00Z");
+
+      // First random() -> base delay 1800s (09:20 EST); second random() -> 0s open jitter
+      let calls = 0;
+      const result = computeNextHunterDelay(undefined, beforeOpen, () => {
+        calls += 1;
+        return calls === 1 ? 0.9999 : 0;
+      });
+
+      expect(result.window.mode).toBe("off_peak");
+      expect(result.clampedToPeakOpen).toBe(true);
+      expect(result.delaySec).toBe(600);
+      expect(result.delayMs).toBe(600_000);
+    });
+  });
+
+  describe("validateHunterPacingConfig", () => {
+    it("accepts valid custom configuration", () => {
+      expect(() =>
+        validateHunterPacingConfig({
+          timeZone: "America/Chicago",
+          peakDays: [1, 2, 3, 4, 5],
+          peakStartHour: 8,
+          peakEndHour: 18,
+          peakMinDelaySec: 90,
+          peakMaxDelaySec: 180,
+          offPeakMinDelaySec: 900,
+          offPeakMaxDelaySec: 1800,
+        })
+      ).not.toThrow();
+    });
+
+    it("rejects invalid timezone, hours, days, and inverted delay bounds", () => {
+      expect(() =>
+        validateHunterPacingConfig({ timeZone: "Mars/Olympus" })
+      ).toThrow(/IANA timezone/);
+      expect(() =>
+        validateHunterPacingConfig({ peakDays: [0, 8] })
+      ).toThrow(/peakDays/);
+      expect(() =>
+        validateHunterPacingConfig({ peakStartHour: 17, peakEndHour: 9 })
+      ).toThrow(/peakStartHour/);
+      expect(() =>
+        validateHunterPacingConfig({ peakMinDelaySec: 300, peakMaxDelaySec: 120 })
+      ).toThrow(/peakMaxDelaySec/);
+      expect(() =>
+        validateHunterPacingConfig({ offPeakMinDelaySec: 0 })
+      ).toThrow(/offPeakMinDelaySec/);
+    });
+  });
+});

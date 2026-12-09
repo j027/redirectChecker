@@ -76,6 +76,7 @@ For production: `yarn build && yarn start`
 | `/hunterlogs` | View hunter event logs (filterable by hunter/event type) |
 | `/ads` | Browse detected ads with scam/clean filtering |
 | `/redirectlogs` | View redirect checker logs (filterable by event/source) |
+| `/proxy [days]` | View hunter proxy IP, `/24` pool health & saturation, pacing status, and recent events |
 | `/report_log [channel] [status] [url] [count]` | View recent outbound report submissions and responses |
 | `/report_stats [days]` | View report delivery rates and report-to-action timing |
 | `/report_followups [channel] [origin] [status] [url] [days] [limit]` | Track Netcraft, Web Risk, CRDF Labs, URLScan, and Cloudflare URL Scanner report outcomes over time |
@@ -108,6 +109,15 @@ URLScan (`GET /api/v1/result/{uuid}/`) and Cloudflare URL Scanner
 (`GET .../urlscanner/v2/result/{uuid}`) follow-ups poll until the scan finishes,
 recording the final malicious verdict, score, categories, and brands, and then
 transition immediately to `completed`.
+
+### Hunter pacing & proxy isolation
+
+To reduce mobile proxy IP-pool burnout, the ad hunter scheduler uses
+time-aware pacing with randomized jitter (configurable via `hunterPacing` in
+`config.json`, defaulting to **2–4 min** delays Mon–Fri 9:00–17:00 ET and a
+**20–30 min** off-peak trickle nights/weekends, clamping off-peak sleeps so
+peak hours open promptly). Background Netcraft and SmartScreen takedown checks
+route through `classifierProxy` rather than `hunterProxy`.
 
 ## Testing
 

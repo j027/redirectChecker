@@ -1,5 +1,11 @@
 import "dotenv/config";
 import {promises as fs} from "fs";
+import {
+  type HunterPacingConfig,
+  validateHunterPacingConfig,
+} from "./utils/hunterSchedule.js";
+
+export type { HunterPacingConfig };
 
 export const HUNTER_NAMES = [
   "search",
@@ -87,6 +93,11 @@ export type Config = {
    * to enabled, so omitting this object preserves the original behavior.
    */
   hunters?: Partial<Record<HunterName, boolean>>;
+  /**
+   * Optional peak/off-peak pacing schedule for the ad hunter cycle.
+   * Defaults to Mon-Fri 9am-5pm ET (2-4 min peak, 20-30 min off-peak).
+   */
+  hunterPacing?: HunterPacingConfig;
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -238,6 +249,10 @@ export async function readConfig(): Promise<Config> {
     ) {
       throw new Error("config.json decisionModel.maxRetries must be a non-negative integer.");
     }
+  }
+
+  if (config.hunterPacing !== undefined) {
+    validateHunterPacingConfig(config.hunterPacing);
   }
 
   return config;

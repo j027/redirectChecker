@@ -476,8 +476,8 @@ export async function isNetcraftFlagged(url: string): Promise<boolean> {
           return;
         }
 
-        const { hunterProxy } = await readConfig();
-        const proxyAgent = new ProxyAgent(hunterProxy);
+        const { classifierProxy } = await readConfig();
+        const proxyAgent = new ProxyAgent(classifierProxy);
 
         const urlObj = new URL(url);
         const baseUrl = `${urlObj.protocol}//${urlObj.host}`;
@@ -562,8 +562,8 @@ export async function isSmartScreenFlagged(url: string): Promise<{
       throw new Error("Failed to get user agent");
     }
 
-    const { hunterProxy } = await readConfig();
-    const proxyAgent = new ProxyAgent(hunterProxy);
+    const { classifierProxy } = await readConfig();
+    const proxyAgent = new ProxyAgent(classifierProxy);
 
     const payload: SmartScreenRequest = {
       correlationId: uuidv4(),

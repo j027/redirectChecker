@@ -14,6 +14,13 @@ vi.mock("../../src/dbPool.js", () => ({
       rows: [{ id: "1" }],
       rowCount: 1,
     }),
+    connect: vi.fn().mockResolvedValue({
+      query: vi.fn().mockResolvedValue({
+        rows: [{ id: "1" }],
+        rowCount: 1,
+      }),
+      release: vi.fn(),
+    }),
   },
 }));
 

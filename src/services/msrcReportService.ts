@@ -88,6 +88,31 @@ function isTimeout(err: unknown): boolean {
   return name === "TimeoutError" || name === "AbortError";
 }
 
+const MSRC_GUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Extracts the MSRC ticket GUID from a successful Abuse API v3.0 response
+ * (typically `{ "code": "OK", "message": "<guid>" }`).
+ */
+export function parseMsrcTicketId(responseBody: string): string | null {
+  try {
+    const parsed = JSON.parse(responseBody) as {
+      code?: unknown;
+      message?: unknown;
+    };
+    if (typeof parsed?.message === "string") {
+      const trimmed = parsed.message.trim();
+      if (MSRC_GUID_PATTERN.test(trimmed)) {
+        return trimmed;
+      }
+    }
+  } catch {
+    // Non-JSON body; fall through.
+  }
+  return null;
+}
+
 // 504s and timeouts are held for review: MSRC may have accepted the report before the timeout.
 function isRetryable(status: string): boolean {
   if (status === "error") return true;
@@ -226,10 +251,14 @@ async function sendReport(
     }
 
     if (status === "success") {
-      console.info(`Successfully reported to MSRC: ${scamUrl}`);
+      const ticketId = parseMsrcTicketId(responseBody);
+      console.info(
+        `Successfully reported to MSRC: ${scamUrl}${ticketId ? ` (ticket: ${ticketId})` : ""}`
+      );
       return {
         status: "success",
         httpStatus,
+        externalId: ticketId,
         abuseReportId,
         responseSnippet: responseBody,
         metadata: { trigger },

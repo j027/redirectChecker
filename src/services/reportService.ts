@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { readConfig } from "../config.js";
 import { fetch } from "undici";
 import { discordClient } from "../discordClient.js";
@@ -14,6 +15,14 @@ import { redactIpFromUrl } from '../utils/urlUtils.js';
 import { reportToDiscourse } from './discourseReportService.js';
 import { createNetcraftFollowup } from './netcraftFollowupService.js';
 import { createWebRiskFollowup } from './webRiskFollowupService.js';
+import {
+  CRDF_V2_SUBMISSIONS_URL,
+  createCrdfFollowup,
+  noteCrdfCooldown,
+  reserveCrdfSubmitSlot,
+} from './crdfFollowupService.js';
+import { createScannerFollowup } from './scannerFollowupService.js';
+import { parseRetryAfterMs } from './followupHelpers.js';
 import { getWebRiskClient } from './webRiskClientService.js';
 import {
   createReportEvidence,
@@ -236,6 +245,24 @@ async function reportToUrlscan(
         responseSnippet: text,
         metadata: { message: data.message, visibility: data.visibility },
       };
+    },
+    {
+      onFinished: async (id, outcome) => {
+        if (
+          id == null ||
+          outcome.status !== "submitted" ||
+          outcome.externalId == null
+        ) {
+          return;
+        }
+
+        await createScannerFollowup({
+          reportSubmissionId: id,
+          channel: "urlscan",
+          scanId: outcome.externalId,
+          resultUrl: outcome.externalUrl ?? null,
+        });
+      },
     }
   );
 }
@@ -619,6 +646,29 @@ export async function reportToCloudflareUrlScanner(
           message: data.message,
         },
       };
+    },
+    {
+      onFinished: async (id, outcome) => {
+        if (
+          id == null ||
+          outcome.status !== "submitted" ||
+          outcome.externalId == null
+        ) {
+          return;
+        }
+
+        const apiUrl =
+          typeof outcome.metadata?.api_url === "string"
+            ? outcome.metadata.api_url
+            : null;
+        await createScannerFollowup({
+          reportSubmissionId: id,
+          channel: "cloudflare_urlscan",
+          scanId: outcome.externalId,
+          resultUrl: outcome.externalUrl ?? null,
+          apiUrl,
+        });
+      },
     }
   );
 }
@@ -631,15 +681,16 @@ interface CrdfLabsResponse {
     msg: string;
     ref: string;
     report_url?: string;
+    idempotent_replay?: boolean;
   } | null;
 }
 
-async function reportToCrdfLabs(
+export async function reportToCrdfLabs(
   site: string,
   context?: ReportContext
 ): Promise<ReportOutcome> {
   return trackReport(
-    reportInput("crdf", "scan", site, context),
+    reportInput("crdf", "threat_intel", site, context),
     async () => {
       const { crdfLabsApiKey } = await readConfig();
 
@@ -647,29 +698,52 @@ async function reportToCrdfLabs(
         return { status: "skipped", metadata: { reason: "not_configured" } };
       }
 
-      const response = await fetch(
-        "https://threatcenter.crdf.fr/api/v1/submit_url.json",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${crdfLabsApiKey}`,
-          },
-          body: JSON.stringify({
-            method: "submit_url",
-            urls: [site],
-          }),
+      const slotReserved = await reserveCrdfSubmitSlot();
+      if (!slotReserved) {
+        console.warn(`CRDF Labs in rate-limit cooldown, skipping report for ${site}`);
+        return {
+          status: "skipped",
+          metadata: { reason: "rate_limit_cooldown", api_version: "v2" },
+        };
+      }
+
+      const idempotencyKey = `rc-${crypto.randomUUID()}`;
+      const response = await fetch(CRDF_V2_SUBMISSIONS_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: `Bearer ${crdfLabsApiKey}`,
+          "Idempotency-Key": idempotencyKey,
         },
-      );
+        body: JSON.stringify({
+          urls: [site],
+        }),
+      });
       const text = await readResponseSnippet(response);
       const data = parseJson<CrdfLabsResponse>(text);
+
+      if (response.status === 429 || response.status === 503) {
+        const retryAfterMs =
+          parseRetryAfterMs(response.headers?.get?.("retry-after")) ??
+          (data?.error_code === "IPBlacklisted" ||
+          data?.error_code === "KeyBlacklisted"
+            ? 5 * 60 * 1000
+            : 65_000);
+        noteCrdfCooldown(retryAfterMs);
+      }
 
       if (!response.ok) {
         return {
           status: "error",
           httpStatus: response.status,
           responseSnippet: text,
-          errorMessage: `HTTP ${response.status}`,
+          errorMessage:
+            data?.message ?? data?.error_code ?? `HTTP ${response.status}`,
+          metadata: {
+            api_version: "v2",
+            error_code: data?.error_code ?? null,
+          },
         };
       }
 
@@ -679,17 +753,20 @@ async function reportToCrdfLabs(
           httpStatus: response.status,
           responseSnippet: text,
           errorMessage: "CRDF response was not JSON",
+          metadata: { api_version: "v2" },
         };
       }
 
       if (data.error) {
-        console.error(`CRDF Labs report error: code=${data.error_code}, message=${data.message}`);
+        console.error(
+          `CRDF Labs report error: code=${data.error_code}, message=${data.message}`
+        );
         return {
           status: "error",
           httpStatus: response.status,
           responseSnippet: text,
           errorMessage: data.message ?? data.error_code ?? "CRDF report error",
-          metadata: { error_code: data.error_code },
+          metadata: { api_version: "v2", error_code: data.error_code },
         };
       }
 
@@ -699,18 +776,45 @@ async function reportToCrdfLabs(
           httpStatus: response.status,
           responseSnippet: text,
           errorMessage: "CRDF response missing ref",
+          metadata: { api_version: "v2" },
         };
       }
 
-      console.info(`CRDF Labs report: message=${data.data.msg}, reference=${data.data.ref}`);
+      const location = response.headers?.get?.("location") ?? null;
+      console.info(
+        `CRDF Labs v2 report: message=${data.data.msg}, reference=${data.data.ref}`
+      );
       return {
         status: "submitted",
         httpStatus: response.status,
         externalId: data.data.ref,
         externalUrl: data.data.report_url ?? null,
         responseSnippet: text,
-        metadata: { message: data.data.msg },
+        metadata: {
+          api_version: "v2",
+          message: data.data.msg,
+          idempotent_replay: data.data.idempotent_replay ?? false,
+          ...(location ? { location } : {}),
+        },
       };
+    },
+    {
+      onFinished: async (id, outcome) => {
+        if (
+          id == null ||
+          outcome.status !== "submitted" ||
+          outcome.externalId == null
+        ) {
+          return;
+        }
+
+        await createCrdfFollowup({
+          reportSubmissionId: id,
+          submissionRef: outcome.externalId,
+          apiVersion: "v2",
+          reportUrl: outcome.externalUrl ?? null,
+        });
+      },
     }
   );
 }

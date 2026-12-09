@@ -78,7 +78,7 @@ For production: `yarn build && yarn start`
 | `/redirectlogs` | View redirect checker logs (filterable by event/source) |
 | `/report_log [channel] [status] [url] [count]` | View recent outbound report submissions and responses |
 | `/report_stats [days]` | View report delivery rates and report-to-action timing |
-| `/report_followups [channel] [origin] [status] [url] [days] [limit]` | Track Netcraft and Web Risk report outcomes over time |
+| `/report_followups [channel] [origin] [status] [url] [days] [limit]` | Track Netcraft, Web Risk, CRDF Labs, URLScan, and Cloudflare URL Scanner report outcomes over time |
 | `/report_issue_review [id] [action] [limit]` | Review and approve/reject Netcraft misclassification issue candidates |
 
 ### Report follow-ups
@@ -97,6 +97,17 @@ Web Risk submissions are tracked by their long-running operation. `SUCCEEDED`
 means the URL was added to a Safe Browsing blocklist; `CLOSED` means no action
 was taken. The follow-up also records whether Safe Browsing later flagged the
 destination and how long it took.
+
+CRDF Labs submissions use the v2 API (`POST /api/v2/submissions`) and are
+tracked via `GET /api/v2/submissions/{ref}` under a shared rate limiter (to stay
+within the default 2 req/min and 200 req/day quotas), recording URL state
+(`accepted`, `rejected`, `pending`, `error`), verdict, and whether the URL was
+newly added to CRDF's database.
+
+URLScan (`GET /api/v1/result/{uuid}/`) and Cloudflare URL Scanner
+(`GET .../urlscanner/v2/result/{uuid}`) follow-ups poll until the scan finishes,
+recording the final malicious verdict, score, categories, and brands, and then
+transition immediately to `completed`.
 
 ## Testing
 

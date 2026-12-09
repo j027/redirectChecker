@@ -1,22 +1,45 @@
 import pool from "../dbPool.js";
+import type {
+  FollowupPollResult,
+  ReportFollowupRow,
+} from "./followupHelpers.js";
 import {
   nextNetcraftCheckDelayMs,
   pollNetcraftFollowup,
-  type NetcraftPollResult,
-  type ReportFollowupRow,
 } from "./netcraftFollowupService.js";
 import {
   nextWebRiskCheckDelayMs,
   pollWebRiskFollowup,
-  type WebRiskPollResult,
 } from "./webRiskFollowupService.js";
+import {
+  backfillCrdfFollowups,
+  nextCrdfCheckDelayMs,
+  pollCrdfFollowup,
+} from "./crdfFollowupService.js";
+import {
+  backfillScannerFollowups,
+  nextScannerCheckDelayMs,
+  pollCloudflareScannerFollowup,
+  pollUrlscanFollowup,
+} from "./scannerFollowupService.js";
 
 const DEFAULT_BACKFILL_DAYS = 7;
-const DUE_BATCH_SIZE = 25;
+const PER_CHANNEL_BATCH_SIZE = 10;
+const DUE_BATCH_SIZE = 40;
 const POLL_CONCURRENCY = 3;
 
 interface DueFollowupRow extends ReportFollowupRow {
   status: string;
+}
+
+export interface FollowupChannelAdapter {
+  channel: string;
+  poll(
+    followup: ReportFollowupRow,
+    signal?: AbortSignal
+  ): Promise<FollowupPollResult>;
+  nextDelayMs(reportedAt: Date, now: Date, consecutiveErrors: number): number;
+  backfill(lookbackDays: number): Promise<number>;
 }
 
 /**
@@ -111,8 +134,6 @@ export async function backfillNetcraftFollowups(
   }
 }
 
-type FollowupPollResult = NetcraftPollResult | WebRiskPollResult;
-
 /**
  * Backfills Web Risk submissions. Recent reports get the full 48-hour window;
  * older reports get a one-shot check so we can still record their operation
@@ -181,26 +202,85 @@ export async function backfillWebRiskFollowups(
   }
 }
 
-function computeNextCheckAt(
-  row: DueFollowupRow,
+const ADAPTERS: Record<string, FollowupChannelAdapter> = {
+  netcraft: {
+    channel: "netcraft",
+    poll: (followup, signal) => pollNetcraftFollowup(followup, signal),
+    nextDelayMs: nextNetcraftCheckDelayMs,
+    backfill: backfillNetcraftFollowups,
+  },
+  web_risk: {
+    channel: "web_risk",
+    poll: (followup) => pollWebRiskFollowup(followup),
+    nextDelayMs: nextWebRiskCheckDelayMs,
+    backfill: backfillWebRiskFollowups,
+  },
+  crdf: {
+    channel: "crdf",
+    poll: (followup, signal) => pollCrdfFollowup(followup, signal),
+    nextDelayMs: nextCrdfCheckDelayMs,
+    backfill: backfillCrdfFollowups,
+  },
+  urlscan: {
+    channel: "urlscan",
+    poll: (followup, signal) => pollUrlscanFollowup(followup, signal),
+    nextDelayMs: nextScannerCheckDelayMs,
+    backfill: (days) => backfillScannerFollowups("urlscan", days),
+  },
+  cloudflare_urlscan: {
+    channel: "cloudflare_urlscan",
+    poll: (followup, signal) => pollCloudflareScannerFollowup(followup, signal),
+    nextDelayMs: nextScannerCheckDelayMs,
+    backfill: (days) => backfillScannerFollowups("cloudflare_urlscan", days),
+  },
+};
+
+export function getFollowupAdapter(
+  channel: string
+): FollowupChannelAdapter | null {
+  return ADAPTERS[channel] ?? null;
+}
+
+export async function backfillAllReportFollowups(
+  lookbackDays: number = DEFAULT_BACKFILL_DAYS
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const adapter of Object.values(ADAPTERS)) {
+    counts[adapter.channel] = await adapter.backfill(lookbackDays);
+  }
+  return counts;
+}
+
+export function computeFollowupNextCheckAt(
+  row: Pick<ReportFollowupRow, "channel" | "reported_at" | "expires_at" | "consecutive_errors">,
   now: Date,
   result: FollowupPollResult
 ): Date {
+  if (result.deferred === true) {
+    const delay = Math.max(1_000, result.retryAfterMs ?? 60_000);
+    const next = new Date(now.getTime() + delay);
+    return next > row.expires_at ? row.expires_at : next;
+  }
+
   const errors = row.consecutive_errors + (result.ok ? 0 : 1);
+  const adapter = getFollowupAdapter(row.channel);
   const baseDelay =
-    row.channel === "web_risk"
-      ? nextWebRiskCheckDelayMs(row.reported_at, now, errors)
+    adapter != null
+      ? adapter.nextDelayMs(row.reported_at, now, errors)
       : nextNetcraftCheckDelayMs(row.reported_at, now, errors);
   const delay = Math.max(baseDelay, result.retryAfterMs ?? 0);
   const next = new Date(now.getTime() + delay);
   return next > row.expires_at ? row.expires_at : next;
 }
 
-function computeStatus(
-  row: DueFollowupRow,
+export function computeFollowupStatus(
+  row: Pick<ReportFollowupRow, "reported_at" | "expires_at">,
   now: Date,
   result: FollowupPollResult
 ): string {
+  if (result.completed === true) {
+    return "completed";
+  }
   if (result.archived === true) {
     return "archived";
   }
@@ -224,9 +304,28 @@ async function updateFollowupAfterPoll(
   result: FollowupPollResult,
   now: Date
 ): Promise<void> {
-  const status = computeStatus(row, now, result);
+  if (result.deferred === true) {
+    const status = now >= row.expires_at ? "expired" : "active";
+    const nextCheckAt =
+      status === "active"
+        ? computeFollowupNextCheckAt(row, now, result)
+        : row.expires_at;
+    await pool.query(
+      `UPDATE report_followups
+       SET next_check_at = $2,
+           status = $3,
+           updated_at = now()
+       WHERE id = $1`,
+      [row.id, nextCheckAt, status]
+    );
+    return;
+  }
+
+  const status = computeFollowupStatus(row, now, result);
   const nextCheckAt =
-    status === "active" ? computeNextCheckAt(row, now, result) : row.expires_at;
+    status === "active"
+      ? computeFollowupNextCheckAt(row, now, result)
+      : row.expires_at;
 
   await pool.query(
     `UPDATE report_followups
@@ -265,12 +364,11 @@ async function pollOne(followup: DueFollowupRow): Promise<void> {
     return;
   }
 
+  const adapter = getFollowupAdapter(followup.channel);
   let result: FollowupPollResult;
   try {
-    if (followup.channel === "netcraft") {
-      result = await pollNetcraftFollowup(followup);
-    } else if (followup.channel === "web_risk") {
-      result = await pollWebRiskFollowup(followup);
+    if (adapter != null) {
+      result = await adapter.poll(followup);
     } else {
       result = {
         ok: false,
@@ -293,20 +391,32 @@ async function pollOne(followup: DueFollowupRow): Promise<void> {
 }
 
 /**
- * Polls one batch of due follow-ups. The scheduler calls this every minute and
- * schedules the next tick only after the batch completes.
+ * Polls one fair batch of due follow-ups across all channels. The scheduler
+ * calls this every minute and schedules the next tick only after the batch
+ * completes.
  */
 export async function pollDueReportFollowups(): Promise<number> {
   const due = await pool.query<DueFollowupRow>(
-    `SELECT id, report_submission_id, channel, origin, url, status,
+    `WITH ranked AS (
+       SELECT id, report_submission_id, channel, origin, url, status,
+              reported_at, expires_at, next_check_at, check_count,
+              consecutive_errors,
+              ROW_NUMBER() OVER (
+                PARTITION BY channel
+                ORDER BY next_check_at
+              ) AS channel_rank
+       FROM report_followups
+       WHERE status = 'active'
+         AND next_check_at <= now()
+     )
+     SELECT id, report_submission_id, channel, origin, url, status,
             reported_at, expires_at, next_check_at, check_count,
             consecutive_errors
-     FROM report_followups
-     WHERE status = 'active'
-       AND next_check_at <= now()
+     FROM ranked
+     WHERE channel_rank <= $1
      ORDER BY next_check_at
-     LIMIT $1`,
-    [DUE_BATCH_SIZE]
+     LIMIT $2`,
+    [PER_CHANNEL_BATCH_SIZE, DUE_BATCH_SIZE]
   );
 
   const rows = due.rows;

@@ -404,13 +404,15 @@ SELECT
         WHEN 'smartscreen' THEN ts.smartscreen_flagged_at
         WHEN 'xarf' THEN
             CASE WHEN ts.host_status_provider = 'forge' THEN ts.host_status_at END
+        WHEN 'msrc' THEN
+            CASE WHEN ts.host_status_provider IN ('azurefd', 'azurestaticapps') THEN ts.host_status_at END
     END AS action_at,
     CASE
         WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
             THEN 'safebrowsing_flag'
         WHEN fr.channel = 'netcraft' THEN 'netcraft_flag'
         WHEN fr.channel = 'smartscreen' THEN 'smartscreen_flag'
-        WHEN fr.channel = 'xarf' THEN 'host_suspension'
+        WHEN fr.channel IN ('xarf', 'msrc') THEN 'host_suspension'
     END AS action_kind,
     ts.host_status_provider
 FROM first_report fr
@@ -444,13 +446,17 @@ CREATE TABLE IF NOT EXISTS report_followups
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
 
     CONSTRAINT report_followups_status_check
-        CHECK (status IN ('active', 'expired', 'archived', 'not_found', 'failed')),
+        CHECK (status IN ('active', 'completed', 'expired', 'archived', 'not_found', 'failed')),
     CONSTRAINT report_followups_origin_check
         CHECK (origin IN ('redirect_checker', 'hunter', 'other'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_report_followups_due
     ON report_followups (next_check_at)
+    WHERE status = 'active';
+
+CREATE INDEX IF NOT EXISTS idx_report_followups_channel_due
+    ON report_followups (channel, next_check_at)
     WHERE status = 'active';
 
 CREATE INDEX IF NOT EXISTS idx_report_followups_channel_time
@@ -524,6 +530,53 @@ CREATE INDEX IF NOT EXISTS idx_webrisk_followups_threat_types
 CREATE INDEX IF NOT EXISTS idx_webrisk_followups_safe_browsing
     ON webrisk_report_followups (safe_browsing_flagged_at)
     WHERE safe_browsing_flagged_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS crdf_report_followups
+(
+    followup_id           BIGINT PRIMARY KEY
+        REFERENCES report_followups (id) ON DELETE CASCADE,
+    submission_ref        TEXT        NOT NULL UNIQUE,
+    api_version           TEXT        NOT NULL DEFAULT 'v2',
+    report_url            TEXT,
+    submission_state      TEXT,
+    url_state             TEXT,
+    verdict               TEXT,
+    added_to_database     BOOLEAN     NOT NULL DEFAULT FALSE,
+    urls_accepted         INTEGER,
+    urls_rejected         INTEGER,
+    urls_error            INTEGER,
+    urls_total            INTEGER,
+    provider_submitted_at TIMESTAMPTZ,
+    first_flagged_at      TIMESTAMPTZ,
+    completed_at          TIMESTAMPTZ,
+    last_payload          JSONB
+);
+
+CREATE INDEX IF NOT EXISTS idx_crdf_followups_verdict
+    ON crdf_report_followups (verdict)
+    WHERE verdict IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS scanner_report_followups
+(
+    followup_id      BIGINT PRIMARY KEY
+        REFERENCES report_followups (id) ON DELETE CASCADE,
+    scan_id          TEXT        NOT NULL,
+    result_url       TEXT,
+    api_url          TEXT,
+    scan_status      TEXT,
+    malicious        BOOLEAN,
+    score            INTEGER,
+    verdict_label    TEXT,
+    categories       TEXT[]      NOT NULL DEFAULT '{}',
+    brands           TEXT[]      NOT NULL DEFAULT '{}',
+    tags             TEXT[]      NOT NULL DEFAULT '{}',
+    http_status      INTEGER,
+    scan_finished_at TIMESTAMPTZ,
+    last_payload     JSONB
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_scanner_followups_scan_id
+    ON scanner_report_followups (scan_id);
 
 CREATE TABLE IF NOT EXISTS report_followup_events
 (

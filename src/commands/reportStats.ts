@@ -20,6 +20,14 @@ interface ActionRow {
   median_seconds: number | null;
 }
 
+interface FollowupSummaryRow {
+  channel: string;
+  total: number;
+  completed: number;
+  flagged: number;
+  median_seconds: number | null;
+}
+
 export const reportStatsCommand: CommandDefinition = {
   command: new SlashCommandBuilder()
     .setName("report_stats")
@@ -39,7 +47,7 @@ export const reportStatsCommand: CommandDefinition = {
     const days = interaction.options.getInteger("days") ?? 7;
 
     try {
-      const [deliveryResult, actionResult] = await Promise.all([
+      const [deliveryResult, actionResult, followupResult] = await Promise.all([
         pool.query(
           `SELECT channel,
                   COUNT(*)::int AS total,
@@ -75,7 +83,7 @@ export const reportStatsCommand: CommandDefinition = {
                    THEN 'safebrowsing_flag'
                  WHEN fr.channel = 'netcraft' THEN 'netcraft_flag'
                  WHEN fr.channel = 'smartscreen' THEN 'smartscreen_flag'
-                 WHEN fr.channel = 'xarf' THEN 'host_suspension'
+                 WHEN fr.channel IN ('xarf', 'msrc') THEN 'host_suspension'
                END AS action_kind,
                CASE
                  WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
@@ -84,6 +92,8 @@ export const reportStatsCommand: CommandDefinition = {
                  WHEN fr.channel = 'smartscreen' THEN ts.smartscreen_flagged_at
                  WHEN fr.channel = 'xarf'
                    THEN CASE WHEN ts.host_status_provider = 'forge' THEN ts.host_status_at END
+                 WHEN fr.channel = 'msrc'
+                   THEN CASE WHEN ts.host_status_provider IN ('azurefd', 'azurestaticapps') THEN ts.host_status_at END
                END AS action_at,
                fr.first_success_at
              FROM first_report fr
@@ -98,16 +108,35 @@ export const reportStatsCommand: CommandDefinition = {
                     ORDER BY EXTRACT(EPOCH FROM (action_at - first_success_at))::double precision
                   ) FILTER (WHERE action_at >= first_success_at) AS median_seconds
            FROM actions
+           WHERE action_kind IS NOT NULL
            GROUP BY channel_group, action_kind
            ORDER BY channel_group, action_kind`,
+          [days]
+        ),
+        pool.query(
+          `SELECT channel,
+                  COUNT(*)::int AS total,
+                  COUNT(*) FILTER (WHERE status = 'completed')::int AS completed,
+                  COUNT(*) FILTER (WHERE first_flagged_at IS NOT NULL)::int AS flagged,
+                  percentile_cont(0.5) WITHIN GROUP (
+                    ORDER BY EXTRACT(EPOCH FROM (first_flagged_at - reported_at))::double precision
+                  ) FILTER (
+                    WHERE first_flagged_at IS NOT NULL
+                      AND first_flagged_at >= reported_at
+                  ) AS median_seconds
+           FROM report_followups
+           WHERE reported_at > now() - make_interval(days => $1::int)
+           GROUP BY channel
+           ORDER BY total DESC`,
           [days]
         ),
       ]);
 
       const delivery = deliveryResult.rows as DeliveryRow[];
       const actions = actionResult.rows as ActionRow[];
+      const followups = followupResult.rows as FollowupSummaryRow[];
 
-      if (delivery.length === 0 && actions.length === 0) {
+      if (delivery.length === 0 && actions.length === 0 && followups.length === 0) {
         await interaction.editReply(`No report activity in the last ${days} day(s).`);
         return;
       }
@@ -136,6 +165,18 @@ export const reportStatsCommand: CommandDefinition = {
         });
         embed.addFields({
           name: "Report → action",
+          value: lines.join("\n").slice(0, 1024),
+          inline: false,
+        });
+      }
+
+      if (followups.length > 0) {
+        const lines = followups.map((row) => {
+          const median = formatSeconds(row.median_seconds);
+          return `**${row.channel}** — ${row.total} tracked, ${row.flagged} flagged/malicious (median ${median})`;
+        });
+        embed.addFields({
+          name: "Follow-up outcomes",
           value: lines.join("\n").slice(0, 1024),
           inline: false,
         });

@@ -11,8 +11,8 @@ import {
 } from "../utils/discordFormatting.js";
 
 const ORIGINS = ["redirect_checker", "hunter", "other"] as const;
-const STATUSES = ["active", "expired", "archived", "not_found", "failed"] as const;
-const CHANNELS = ["netcraft", "web_risk"] as const;
+const STATUSES = ["active", "completed", "expired", "archived", "not_found", "failed"] as const;
+const CHANNELS = ["netcraft", "web_risk", "crdf", "urlscan", "cloudflare_urlscan"] as const;
 
 interface FollowupRow {
   id: number;
@@ -49,11 +49,31 @@ interface FollowupRow {
   closed_at: Date | null;
   closed_reason: string | null;
   safe_browsing_flagged_at: Date | null;
+  crdf_ref: string | null;
+  crdf_report_url: string | null;
+  crdf_submission_state: string | null;
+  crdf_url_state: string | null;
+  crdf_verdict: string | null;
+  crdf_added: boolean | null;
+  crdf_flagged_at: Date | null;
+  crdf_completed_at: Date | null;
+  scan_id: string | null;
+  scanner_result_url: string | null;
+  scan_status: string | null;
+  scanner_malicious: boolean | null;
+  scanner_score: number | null;
+  scanner_verdict_label: string | null;
+  scanner_categories: string[] | null;
+  scanner_brands: string[] | null;
+  scanner_tags: string[] | null;
+  scanner_http_status: number | null;
+  scan_finished_at: Date | null;
 }
 
 interface SummaryRow {
   total: number;
   active: number;
+  completed: number;
   expired: number;
   malicious: number;
   credited: number;
@@ -64,6 +84,13 @@ interface SummaryRow {
   webrisk_closed: number;
   webrisk_safe_browsing_flags: number;
   webrisk_median_seconds: number | null;
+  crdf_total: number;
+  crdf_accepted: number;
+  crdf_malicious: number;
+  crdf_rejected: number;
+  scanner_total: number;
+  scanner_completed: number;
+  scanner_malicious: number;
 }
 
 export const reportFollowupsCommand: CommandDefinition = {
@@ -140,11 +167,32 @@ export const reportFollowupsCommand: CommandDefinition = {
                   w.operation_name, w.operation_state, w.operation_done,
                   w.operation_update_time, w.operation_completed_at,
                   w.operation_threat_types, w.listed_at, w.closed_at,
-                  w.closed_reason, w.safe_browsing_flagged_at
+                  w.closed_reason, w.safe_browsing_flagged_at,
+                  c.submission_ref AS crdf_ref,
+                  c.report_url AS crdf_report_url,
+                  c.submission_state AS crdf_submission_state,
+                  c.url_state AS crdf_url_state,
+                  c.verdict AS crdf_verdict,
+                  c.added_to_database AS crdf_added,
+                  c.first_flagged_at AS crdf_flagged_at,
+                  c.completed_at AS crdf_completed_at,
+                  s.scan_id,
+                  s.result_url AS scanner_result_url,
+                  s.scan_status,
+                  s.malicious AS scanner_malicious,
+                  s.score AS scanner_score,
+                  s.verdict_label AS scanner_verdict_label,
+                  s.categories AS scanner_categories,
+                  s.brands AS scanner_brands,
+                  s.tags AS scanner_tags,
+                  s.http_status AS scanner_http_status,
+                  s.scan_finished_at
            FROM report_followups f
            JOIN report_submissions rs ON rs.id = f.report_submission_id
            LEFT JOIN netcraft_report_followups n ON n.followup_id = f.id
            LEFT JOIN webrisk_report_followups w ON w.followup_id = f.id
+           LEFT JOIN crdf_report_followups c ON c.followup_id = f.id
+           LEFT JOIN scanner_report_followups s ON s.followup_id = f.id
            WHERE ($1::text IS NULL OR f.channel = $1)
              AND ($2::text IS NULL OR f.origin = $2)
              AND ($3::text IS NULL OR f.status = $3)
@@ -157,6 +205,7 @@ export const reportFollowupsCommand: CommandDefinition = {
         pool.query<SummaryRow>(
           `SELECT count(*)::int AS total,
                   count(*) FILTER (WHERE f.status = 'active')::int AS active,
+                  count(*) FILTER (WHERE f.status = 'completed')::int AS completed,
                   count(*) FILTER (WHERE f.status = 'expired')::int AS expired,
                   count(*) FILTER (WHERE n.url_state = 'malicious')::int AS malicious,
                   count(*) FILTER (WHERE n.credited)::int AS credited,
@@ -178,11 +227,22 @@ export const reportFollowupsCommand: CommandDefinition = {
                     ORDER BY EXTRACT(EPOCH FROM (w.operation_completed_at - f.reported_at))
                   ) FILTER (
                     WHERE w.operation_completed_at IS NOT NULL
-                  ) AS webrisk_median_seconds
+                  ) AS webrisk_median_seconds,
+                  count(*) FILTER (WHERE f.channel = 'crdf')::int AS crdf_total,
+                  count(*) FILTER (WHERE c.url_state = 'accepted')::int AS crdf_accepted,
+                  count(*) FILTER (WHERE c.verdict = 'malicious')::int AS crdf_malicious,
+                  count(*) FILTER (WHERE c.url_state = 'rejected')::int AS crdf_rejected,
+                  count(*) FILTER (
+                    WHERE f.channel IN ('urlscan', 'cloudflare_urlscan')
+                  )::int AS scanner_total,
+                  count(*) FILTER (WHERE s.scan_status = 'completed')::int AS scanner_completed,
+                  count(*) FILTER (WHERE s.malicious IS TRUE)::int AS scanner_malicious
            FROM report_followups f
            JOIN report_submissions rs ON rs.id = f.report_submission_id
            LEFT JOIN netcraft_report_followups n ON n.followup_id = f.id
            LEFT JOIN webrisk_report_followups w ON w.followup_id = f.id
+           LEFT JOIN crdf_report_followups c ON c.followup_id = f.id
+           LEFT JOIN scanner_report_followups s ON s.followup_id = f.id
            WHERE ($1::text IS NULL OR f.channel = $1)
              AND ($2::text IS NULL OR f.origin = $2)
              AND ($3::text IS NULL OR f.status = $3)
@@ -206,12 +266,19 @@ export const reportFollowupsCommand: CommandDefinition = {
       for (const row of rows) {
         const display = formatUrl(row.url);
         const lines = [
-          `Channel: \`${row.channel}\``,
+          `Channel: \`${row.channel}\` · Status: \`${row.status}\``,
           `Submitted ${formatTimeDifference(row.reported_at, now)} ago`,
         ];
 
         if (row.channel === "web_risk") {
           addWebRiskLines(row, lines);
+        } else if (row.channel === "crdf") {
+          addCrdfLines(row, lines);
+        } else if (
+          row.channel === "urlscan" ||
+          row.channel === "cloudflare_urlscan"
+        ) {
+          addScannerLines(row, lines);
         } else {
           addNetcraftLines(row, lines);
         }
@@ -241,6 +308,7 @@ export const reportFollowupsCommand: CommandDefinition = {
         const parts = [
           `${summary.total} tracked`,
           `${summary.active} active`,
+          `${summary.completed} completed`,
           `${summary.expired} expired`,
         ];
         if (summary.malicious > 0 || summary.credited > 0 || summary.takedowns > 0) {
@@ -251,6 +319,16 @@ export const reportFollowupsCommand: CommandDefinition = {
         if (summary.webrisk_succeeded > 0 || summary.webrisk_closed > 0) {
           parts.push(
             `Web Risk: ${summary.webrisk_succeeded} listed, ${summary.webrisk_closed} closed, ${summary.webrisk_safe_browsing_flags} Safe Browsing flags`
+          );
+        }
+        if (summary.crdf_total > 0) {
+          parts.push(
+            `CRDF: ${summary.crdf_accepted} accepted, ${summary.crdf_malicious} malicious, ${summary.crdf_rejected} rejected`
+          );
+        }
+        if (summary.scanner_total > 0) {
+          parts.push(
+            `Scanners: ${summary.scanner_completed} finished, ${summary.scanner_malicious} malicious`
           );
         }
         if (summary.median_seconds_to_flag != null) {
@@ -383,6 +461,80 @@ function addWebRiskLines(
 
   if (row.operation_name != null) {
     lines.push(`Operation: \`${truncate(row.operation_name, 100)}\``);
+  }
+}
+
+function addCrdfLines(
+  row: FollowupRow,
+  lines: string[]
+): void {
+  const statusParts: string[] = [];
+  if (row.crdf_submission_state != null) {
+    statusParts.push(`submission: \`${row.crdf_submission_state}\``);
+  }
+  if (row.crdf_url_state != null) {
+    statusParts.push(`url: \`${row.crdf_url_state}\``);
+  }
+  if (row.crdf_verdict != null) {
+    statusParts.push(`verdict: \`${row.crdf_verdict}\``);
+  }
+  lines.push(
+    statusParts.length > 0 ? `CRDF: ${statusParts.join(" · ")}` : "CRDF: `pending`"
+  );
+
+  if (row.crdf_added) {
+    lines.push("✅ Added to CRDF database");
+  }
+
+  if (row.crdf_flagged_at != null) {
+    lines.push(
+      `Flagged after ${formatTimeDifference(row.reported_at, row.crdf_flagged_at)}`
+    );
+  } else if (row.crdf_completed_at != null) {
+    lines.push(
+      `Completed ${formatTimeDifference(row.reported_at, row.crdf_completed_at)} after report`
+    );
+  }
+
+  if (row.crdf_report_url != null) {
+    lines.push(`[CRDF report](${row.crdf_report_url})`);
+  } else if (row.crdf_ref != null) {
+    lines.push(`Ref: \`${row.crdf_ref}\``);
+  }
+}
+
+function addScannerLines(
+  row: FollowupRow,
+  lines: string[]
+): void {
+  const label = row.channel === "urlscan" ? "URLScan" : "Cloudflare Scanner";
+  const verdict = row.scanner_verdict_label ?? row.scan_status ?? "pending";
+  const scorePart =
+    row.scanner_score != null ? ` (score ${row.scanner_score})` : "";
+  const httpPart =
+    row.scanner_http_status != null ? ` · HTTP ${row.scanner_http_status}` : "";
+  lines.push(`${label}: \`${verdict}\`${scorePart}${httpPart}`);
+
+  if (row.scanner_categories != null && row.scanner_categories.length > 0) {
+    lines.push(`Categories: ${row.scanner_categories.join(", ")}`);
+  }
+  if (row.scanner_brands != null && row.scanner_brands.length > 0) {
+    lines.push(`Brands: ${row.scanner_brands.join(", ")}`);
+  }
+  if (row.scanner_tags != null && row.scanner_tags.length > 0) {
+    lines.push(`Tags: ${row.scanner_tags.join(", ")}`);
+  }
+
+  if (row.scan_finished_at != null) {
+    lines.push(
+      `Finished ${formatTimeDifference(row.reported_at, row.scan_finished_at)} after report`
+    );
+  }
+
+  if (row.scanner_result_url != null) {
+    lines.push(`[result](${row.scanner_result_url})`);
+  } else if (row.scan_id != null) {
+    lines.push(`Scan ID: \`${row.scan_id}\``);
   }
 }
 

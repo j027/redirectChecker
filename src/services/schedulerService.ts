@@ -11,8 +11,7 @@ import { syncHashLists } from "./safeBrowsingV5Service.js";
 import { retryFailedMsrcReports } from "./msrcReportService.js";
 import { abandonStaleReports } from "./reportLogService.js";
 import {
-  backfillNetcraftFollowups,
-  backfillWebRiskFollowups,
+  backfillAllReportFollowups,
   pollDueReportFollowups,
 } from "./reportFollowupService.js";
 import { readConfig, HUNTER_NAMES, HunterName } from "../config.js";
@@ -278,13 +277,13 @@ export function startReportFollowupMonitor(): void {
 
     try {
       if (!backfilled) {
-        const netcraftCount = await backfillNetcraftFollowups(7);
-        if (netcraftCount > 0) {
-          console.log(`[report-followup] Backfilled ${netcraftCount} Netcraft follow-up(s)`);
-        }
-        const webRiskCount = await backfillWebRiskFollowups(7);
-        if (webRiskCount > 0) {
-          console.log(`[report-followup] Backfilled ${webRiskCount} Web Risk follow-up(s)`);
+        const counts = await backfillAllReportFollowups(7);
+        for (const [channel, count] of Object.entries(counts)) {
+          if (count > 0) {
+            console.log(
+              `[report-followup] Backfilled ${count} ${channel} follow-up(s)`
+            );
+          }
         }
         backfilled = true;
       }

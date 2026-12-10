@@ -1,126 +1,99 @@
 # Tech Support Scam Hunter
 
-An automated system that hunts tech support scams by following malicious ad redirects across the web. It monitors scam campaigns, classifies fraudulent sites with AI, reports them to security services, and tracks their takedown status.
+An automated system that finds tech support scams across online ad networks and typosquatted domains, monitors scam redirect chains as they rotate, reports confirmed scams to security services and hosting providers, and tracks when they get blocked or taken down.
 
 ## Content Warning
 
-**This software loads NSFW content.** It monitors ads on adult sites (including Pornhub) as part of scam detection. Browser instances will display explicit content, and screenshots of adult sites are captured for AI analysis. Users must be of legal age in their jurisdiction.
+**This software loads NSFW content.** Some hunters monitor ads on adult websites (including Pornhub) to catch tech support scams, and screenshots are captured for AI classification. Users must be of legal age in their jurisdiction.
 
 ## How It Works
 
-1. **Hunters** crawl ads from search engines, adult sites, and typosquatted domains
-2. **Browser automation** follows redirect chains using stealth techniques (Patchright, proxy rotation, fingerprint spoofing)
-3. **AI classifier** (ResNet18 ONNX model) analyzes screenshots to detect scam pages
-4. **Signal detection** identifies suspicious behaviors (fullscreen requests, keyboard/pointer lock, worker bombs)
-5. **Scam decision** requires: classifier confidence ≥ 90% AND at least one weighted signal
-6. **Reporting** submits confirmed scams to Google SafeBrowsing, Netcraft, and SmartScreen
-7. **Takedown monitoring** tracks when security services flag the URLs
-8. **Discord bot** provides management, alerts, and debugging via slash commands
+The system runs three continuous loops managed through a Discord bot:
 
-### Hunters
+1. **Discover** — Automated hunters visit ad placements and typosquatted domains, follow redirect chains in a stealth browser, and identify scam redirectors (cloakers).
+2. **Monitor** — The redirect checker watches discovered redirectors so that when scammers swap in a new landing page, it is caught and classified automatically.
+3. **Detect, Report & Track** — Screenshots and suspicious browser behaviors (such as fullscreen traps, keyboard/pointer locks, or browser-freezing loops) are evaluated by a local AI classifier (with an optional second-stage vision model). Confirmed scams are reported to browser blocklists, threat-intelligence feeds, and hosting abuse contacts, then monitored for takedowns.
 
-| Hunter | Source | Method |
-|--------|--------|--------|
-| Search Ad | Syndicated search ad networks | Scrapes iframe ads from search result pages |
-| Pornhub Ad | Pornhub ad API | Fetches and follows ad redirect URLs |
-| AdSpyGlass | Adult sites using AdSpyGlass | Triggers popunder ads by clicking video players |
-| Typosquat | Typosquatted domains | Visits domains from `typosquats.json` and follows redirects |
-| AdSense | 123greetings GPT/AdPushup ad slots | Scans filled ad iframes, unwraps Google click URLs, and opens raw trackers when a destination cannot be unwrapped |
-| Taboola | Yahoo Mail top-right/top-rail ad auctions | Logs in with the configured Yahoo account, intercepts Taboola OpenRTB responses, extracts destinations, and follows direct or click destinations |
+For full technical details on classification signals, proxy isolation, pacing schedules, reporting channels, and follow-up tracking, see [docs/architecture.md](docs/architecture.md).
 
-## Tech Stack
+## Hunters
 
-- **Runtime**: Node.js 24 + TypeScript
-- **Database**: PostgreSQL
-- **Browser**: Patchright (stealth Playwright fork)
-- **AI/ML**: ONNX Runtime (model trained with Ultralytics YOLO)
-- **Bot**: Discord.js
-- **Testing**: Vitest
+Each hunter can be individually enabled or disabled in `config.json`:
 
-## Prerequisites
+| Hunter | Source | What it does |
+|--------|--------|--------------|
+| **Search Ad** | Search ad networks | Follows sponsored links from search ad widgets |
+| **Typosquat** | `typosquats.json` | Visits misspelled popular domains and prioritizes active rotating redirectors |
+| **Pornhub Ad** | Pornhub | Fetches and follows adult ad redirects |
+| **AdSpyGlass** | Adult sites | Triggers popunder ads on video players and follows the destination |
+| **AdSense** | Greeting card sites | Scans ad slots and follows embedded ad redirects |
+| **Taboola** | Yahoo Mail | Signs into a configured mailbox and follows native ad placements |
 
-- Node.js 24 with Yarn
-- PostgreSQL
-- Discord bot token
-- Mobile proxy (unlimited data) for hunters + rotating residential proxy for the redirect checker
-- Google Web Risk API credentials (for reporting)
-- Chromium (installed via Playwright)
+## Tech Stack & Prerequisites
 
-## Setup
+- **Stack:** Node.js 24, TypeScript, PostgreSQL 18, Patchright (Chrome), ONNX Runtime, Discord.js, Vitest
+- **Prerequisites:** Docker + Docker Compose (recommended) or Node.js 24 with Yarn, PostgreSQL, a Discord bot token, proxies for hunting/redirect checking/classification, and API keys for the reporting services you want enabled
+
+## Quick Start
+
+### Docker Compose (Recommended)
+
+1. Clone the repository and create `config.json` (see `src/config.ts` for all fields) and `.env` (Postgres password and API keys).
+2. Start the stack and apply database migrations:
 
 ```bash
 git clone https://github.com/j027/redirectChecker.git
 cd redirectChecker
-corepack enable
-yarn install
+docker compose up -d --build
+docker compose exec app yarn migrate:dev
 ```
 
-Create `config.json` following the structure in `src/config.ts`, and a `.env` with Postgres/API credentials.
+Google Chrome is pinned with SHA-256 verification in `Dockerfile`.
+
+### Local Development
 
 ```bash
-yarn init-db:dev      # Initialize database
-yarn deploy:dev       # Register Discord commands
-yarn start:dev        # Start in dev mode
+corepack enable
+yarn install
+yarn init-db:dev      # Initialize schema on a fresh database
+yarn migrate:dev      # Apply incremental migrations
+yarn start:dev        # Build/run in dev mode
 ```
 
-For production: `yarn build && yarn start`
+For production builds outside Docker: `yarn build && yarn start`.
 
 ## Discord Commands
 
+### Monitoring & Redirects
+
 | Command | Description |
 |---------|-------------|
-| `/add <url> <type>` | Add a redirect to monitor |
-| `/remove <id>` | Remove a redirect |
-| `/status` | View all redirects and their current status |
-| `/takedown_status [count]` | View recent takedowns and timing |
-| `/hunterlogs` | View hunter event logs (filterable by hunter/event type) |
-| `/ads` | Browse detected ads with scam/clean filtering |
-| `/redirectlogs` | View redirect checker logs (filterable by event/source) |
-| `/proxy [days]` | View hunter proxy IP, `/24` pool health & saturation, pacing status, and recent events |
-| `/report_log [channel] [status] [url] [count]` | View recent outbound report submissions and responses |
-| `/report_stats [days]` | View report delivery rates and report-to-action timing |
-| `/report_followups [channel] [origin] [status] [url] [days] [limit]` | Track Netcraft, Web Risk, CRDF Labs, URLScan, and Cloudflare URL Scanner report outcomes over time |
-| `/report_issue_review [id] [action] [limit]` | Review and approve/reject Netcraft misclassification issue candidates |
+| `/status` | View all active monitored redirects, recent destinations, and redirect checker pacing |
+| `/add` | Add a redirect URL to monitor |
+| `/remove` | Retire a monitored redirect |
+| `/takedown_status` | View recent takedown timings across blocklists, DNS, and hosting probes |
+| `/ads` | Browse recent ads captured by hunters (filterable by scam/clean) |
 
-### Report follow-ups
+### Reporting & Review
 
-Successful Netcraft reports are tracked by their submission UUID. The follow-up
-poller records classification changes, the `credited` tag, and Netcraft's
-takedown state. Credit is only ever taken from Netcraft's explicit `credited`
-tag; the system does not infer credit from timing or ordering.
+| Command | Description |
+|---------|-------------|
+| `/report_log` | View recent outbound report submissions and responses |
+| `/report_stats` | View report delivery rates, follow-up outcomes, and report-to-action timing |
+| `/report_followups` | Check provider-tracked report status (Netcraft, Web Risk, CRDF Labs, URLScan, Cloudflare) |
+| `/report_issue_review` | Review and approve/reject Netcraft misclassification issue candidates |
+| `/abuse-reports` | View recent MSRC and XARF hosting abuse reports |
+| `/drex` | Review and label candidates evaluated by the optional decision model |
 
-Netcraft misclassification candidates are surfaced through
-`/report_issue_review` for manual approval. Nothing is submitted to Netcraft
-automatically. Screenshot evidence is retained only for redirect-checker
-reports.
+### Stats & Diagnostics
 
-Web Risk submissions are tracked by their long-running operation. `SUCCEEDED`
-means the URL was added to a Safe Browsing blocklist; `CLOSED` means no action
-was taken. The follow-up also records whether Safe Browsing later flagged the
-destination and how long it took.
-
-CRDF Labs submissions use the v2 API (`POST /api/v2/submissions`) and are
-tracked via `GET /api/v2/submissions/{ref}` under a shared rate limiter (to stay
-within the default 2 req/min and 200 req/day quotas), recording URL state
-(`accepted`, `rejected`, `pending`, `error`), verdict, and whether the URL was
-newly added to CRDF's database.
-
-URLScan (`GET /api/v1/result/{uuid}/`) and Cloudflare URL Scanner
-(`GET .../urlscanner/v2/result/{uuid}`) follow-ups poll until the scan finishes,
-recording the final malicious verdict, score, categories, and brands, and then
-transition immediately to `completed`.
-
-### Hunter pacing & proxy isolation
-
-To reduce mobile proxy IP-pool burnout, the ad hunter scheduler uses
-time-aware pacing with randomized jitter (configurable via `hunterPacing` in
-`config.json`, defaulting to **2–4 min** delays Mon–Fri 9:00–17:00 ET and a
-**20–30 min** off-peak trickle nights/weekends, clamping off-peak sleeps so
-peak hours open promptly). The redirect checker uses the same scheduler
-(configurable via `redirectPacing`, defaulting to **60–90s** delays Mon–Fri
-8:00–20:00 ET and **25–35 min** off-peak) to save paid residential proxy
-bandwidth overnight and on weekends. Background Netcraft and SmartScreen
-takedown checks route through `classifierProxy` rather than `hunterProxy`.
+| Command | Description |
+|---------|-------------|
+| `/scam-stats-daily` | Unique scams reported per day over the last 7 days |
+| `/scam-stats-monthly` | Unique scams reported per month |
+| `/proxy` | View hunter proxy IP, `/24` pool health & saturation, pacing status, and recent events |
+| `/hunterlogs` | Inspect recent hunter event logs |
+| `/redirectlogs` | Inspect recent redirect checker event logs |
 
 ## Testing
 
@@ -128,7 +101,7 @@ takedown checks route through `classifierProxy` rather than `hunterProxy`.
 yarn test
 ```
 
-Some tests require a display for non-headless browser instances.
+Browser integration tests require a display (or `xvfb-run`).
 
 ## License
 
@@ -136,4 +109,4 @@ See [LICENSE](LICENSE).
 
 ## Disclaimer
 
-This tool is for cybersecurity research to combat online scams. Users must comply with applicable laws. Some takedown status checks use undocumented APIs where no public alternatives exist.
+This tool is intended for cybersecurity research to combat online scams. Users must comply with applicable laws. Some takedown status checks use undocumented APIs where no public alternatives exist.

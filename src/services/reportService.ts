@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { protos } from "@google-cloud/web-risk";
 import { readConfig } from "../config.js";
 import { fetch } from "undici";
 import { discordClient } from "../discordClient.js";
@@ -822,10 +823,66 @@ export async function reportToCrdfLabs(
 // this is just the enterprise version of the google safe browsing api
 // they have a fully documented reporting api, that automatically classifies and flags much faster
 // than the undocumented api
+export interface WebRiskSubmitDetails {
+  urlscanUuid?: string | null;
+  signals?: DetectedSignals;
+  confidenceScore?: number;
+}
+
+export function buildWebRiskSubmitUriRequest(
+  parent: string,
+  site: string,
+  details?: WebRiskSubmitDetails
+): protos.google.cloud.webrisk.v1.ISubmitUriRequest {
+  const rawScore = details?.confidenceScore;
+  const hasValidScore =
+    typeof rawScore === "number" && Number.isFinite(rawScore);
+  const clampedScore = hasValidScore
+    ? Number(Math.min(1, Math.max(0, rawScore)).toFixed(4))
+    : undefined;
+
+  const comment = buildSafeBrowsingReportDetails(
+    details?.urlscanUuid ?? null,
+    details?.signals,
+    hasValidScore ? clampedScore : undefined
+  );
+
+  return {
+    parent,
+    submission: {
+      uri: site,
+    },
+    threatInfo: {
+      abuseType:
+        protos.google.cloud.webrisk.v1.ThreatInfo.AbuseType.SOCIAL_ENGINEERING,
+      threatConfidence:
+        clampedScore !== undefined
+          ? { score: clampedScore }
+          : {
+              level:
+                protos.google.cloud.webrisk.v1.ThreatInfo.Confidence
+                  .ConfidenceLevel.HIGH,
+            },
+      threatJustification: {
+        labels: [
+          protos.google.cloud.webrisk.v1.ThreatInfo.ThreatJustification
+            .JustificationLabel.AUTOMATED_REPORT,
+        ],
+        comments: [comment],
+      },
+    },
+    threatDiscovery: {
+      platform: protos.google.cloud.webrisk.v1.ThreatDiscovery.Platform.WINDOWS,
+      regionCodes: ["US"],
+    },
+  };
+}
+
 // the api is limited to 100 free reports per month though
 async function reportToGoogleWebRisk(
   site: string,
-  context?: ReportContext
+  context?: ReportContext,
+  details?: WebRiskSubmitDetails
 ): Promise<ReportOutcome> {
   const webRiskClient = getWebRiskClient();
   return trackReport(
@@ -894,24 +951,23 @@ async function reportToGoogleWebRisk(
         
         // We're under the limit, proceed with report
         try {
-          // Create submission request
-          const createSubmissionRequest = {
-            parent: googleWebRiskApiProjectName,
-            submission: {
-              uri: site
-            }
-          };
-          
+          // Create enriched submission request with threatInfo & threatDiscovery
+          const createSubmissionRequest = buildWebRiskSubmitUriRequest(
+            googleWebRiskApiProjectName,
+            site,
+            details
+          );
+
           // Submit to Web Risk API
           const [operation] = await webRiskClient.submitUri(createSubmissionRequest);
-          
+
           console.info(`Reported to Google Web Risk API: ${site} (${reportCount}/100 monthly reports)`);
           console.log("Web Risk operation tracking details:", {
             name: operation.name,
             done: operation.done,
             metadata: operation.metadata,
           });
-          
+
           // Commit transaction to finalize count update
           await client.query('COMMIT');
           return {
@@ -921,6 +977,12 @@ async function reportToGoogleWebRisk(
               report_count: reportCount,
               operation_name: operation.name ?? null,
               operation_done: operation.done ?? null,
+              abuse_type: "SOCIAL_ENGINEERING",
+              platform: "WINDOWS",
+              region_codes: ["US"],
+              ...(createSubmissionRequest.threatInfo?.threatConfidence?.score !== undefined
+                ? { confidence_score: createSubmissionRequest.threatInfo.threatConfidence.score }
+                : { confidence_level: "HIGH" }),
             },
           };
         } catch (apiError) {
@@ -1087,7 +1149,13 @@ export async function reportSite(
   reports.push(reportToCrdfLabs(site, enrichedContext));
 
   // google web risk api (needs special permission to get access)
-  reports.push(reportToGoogleWebRisk(site, enrichedContext));
+  reports.push(
+    reportToGoogleWebRisk(site, enrichedContext, {
+      urlscanUuid,
+      signals: options?.signals,
+      confidenceScore: options?.confidenceScore,
+    })
+  );
 
   // send a message in the discord server with a link to the popup
   reports.push(sendMessageToDiscord(site, redirect, options?.signals, options?.confidenceScore, enrichedContext));

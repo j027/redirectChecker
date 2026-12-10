@@ -90,14 +90,17 @@ export function formatTyposquatYield(yieldStats: TyposquatYieldSummary): string 
   return `**${yieldStats.scams}** scams / ${yieldStats.total.toLocaleString("en-US")} checks (**${pct.toFixed(2)}%**)`;
 }
 
-export function formatPacingStatus(pacing: AdHunterPacingStatus): string {
+export function formatPacingStatus(
+  pacing: AdHunterPacingStatus,
+  subject: string = "Hunter"
+): string {
   const modeLabel = pacing.mode === "peak" ? "Peak" : "Off-peak";
   const minMin = (pacing.minDelaySec / 60).toFixed(pacing.minDelaySec % 60 === 0 ? 0 : 1);
   const maxMin = (pacing.maxDelaySec / 60).toFixed(pacing.maxDelaySec % 60 === 0 ? 0 : 1);
   const parts = [`**${modeLabel}** (${minMin}–${maxMin}m delay)`];
 
   if (!pacing.running) {
-    parts.push("Hunter stopped");
+    parts.push(`${subject} stopped`);
   } else if (pacing.nextRunAt) {
     parts.push(`Next cycle <t:${Math.floor(pacing.nextRunAt.getTime() / 1000)}:R>`);
   } else {

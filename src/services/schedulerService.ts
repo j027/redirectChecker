@@ -18,6 +18,7 @@ import { readConfig, HUNTER_NAMES, HunterName, type HunterPacingConfig } from ".
 import { runHuntWithTimeout } from "../utils/huntLifecycle.js";
 import {
   computeNextHunterDelay,
+  DEFAULT_REDIRECT_PACING,
   getHunterPacingWindow,
   type HunterPacingMode,
 } from "../utils/hunterSchedule.js";
@@ -61,6 +62,10 @@ let lastHunterPacingMode: HunterPacingMode | null = null;
 let lastAdHunterDelaySec: number | null = null;
 let nextAdHunterRunAt: Date | null = null;
 
+let lastRedirectPacingConfig: HunterPacingConfig | undefined;
+let lastRedirectCheckDelaySec: number | null = null;
+let nextRedirectCheckRunAt: Date | null = null;
+
 export function getAdHunterPacingStatus(now: Date = new Date()): AdHunterPacingStatus {
   const window = getHunterPacingWindow(lastHunterPacingConfig, now);
   return {
@@ -71,6 +76,25 @@ export function getAdHunterPacingStatus(now: Date = new Date()): AdHunterPacingS
     maxDelaySec: window.maxDelaySec,
     lastDelaySec: lastAdHunterDelaySec,
     nextRunAt: isRunning.adHunter ? nextAdHunterRunAt : null,
+  };
+}
+
+export function getRedirectCheckerPacingStatus(
+  now: Date = new Date()
+): AdHunterPacingStatus {
+  const window = getHunterPacingWindow(
+    lastRedirectPacingConfig,
+    now,
+    DEFAULT_REDIRECT_PACING
+  );
+  return {
+    running: isRunning.redirectChecker,
+    mode: window.mode,
+    timeZone: window.timeZone,
+    minDelaySec: window.minDelaySec,
+    maxDelaySec: window.maxDelaySec,
+    lastDelaySec: lastRedirectCheckDelaySec,
+    nextRunAt: isRunning.redirectChecker ? nextRedirectCheckRunAt : null,
   };
 }
 
@@ -201,6 +225,14 @@ export function startRedirectChecker() {
         cycleAbortController.abort();
       }
       cycleAbortController.signal.throwIfAborted();
+      nextRedirectCheckRunAt = null;
+
+      try {
+        const cfg = await readConfig();
+        lastRedirectPacingConfig = cfg.redirectPacing;
+      } catch (error) {
+        console.warn("Could not read redirectPacing config before cycle, using previous/defaults:", error);
+      }
 
       // Restart browser before each run to clear lingering state. The service
       // drains in-flight redirect operations first (bounded internally).
@@ -237,9 +269,29 @@ export function startRedirectChecker() {
       isRedirectCheckInProgress = false;
       // ALWAYS schedule the next run, regardless of success or failure
       if (isRunning.redirectChecker) {
-        console.log("Scheduling next redirect check in 60 seconds");
-        checkInterval = setTimeout(runRedirectCheck, 60 * 1000);
+        try {
+          const cfg = await readConfig();
+          lastRedirectPacingConfig = cfg.redirectPacing;
+        } catch (error) {
+          console.warn("Could not read redirectPacing config after cycle, using previous/defaults:", error);
+        }
+
+        const next = computeNextHunterDelay(
+          lastRedirectPacingConfig,
+          new Date(),
+          Math.random,
+          DEFAULT_REDIRECT_PACING
+        );
+        lastRedirectCheckDelaySec = next.delaySec;
+        nextRedirectCheckRunAt = new Date(Date.now() + next.delayMs);
+
+        console.log(
+          `Scheduling next redirect check in ${next.delaySec}s ` +
+          `(${next.window.mode}${next.clampedToPeakOpen ? ", clamped to peak open" : ""})`
+        );
+        checkInterval = setTimeout(runRedirectCheck, next.delayMs);
       } else {
+        nextRedirectCheckRunAt = null;
         console.log("Redirect checker marked as stopped, not scheduling next run");
       }
     }
@@ -252,6 +304,7 @@ export function startRedirectChecker() {
 
 export function stopRedirectChecker() {
   isRunning.redirectChecker = false;
+  nextRedirectCheckRunAt = null;
 
   // Abort current operations immediately
   if (redirectCheckerAbortController) {

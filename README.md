@@ -116,8 +116,11 @@ To reduce mobile proxy IP-pool burnout, the ad hunter scheduler uses
 time-aware pacing with randomized jitter (configurable via `hunterPacing` in
 `config.json`, defaulting to **2–4 min** delays Mon–Fri 9:00–17:00 ET and a
 **20–30 min** off-peak trickle nights/weekends, clamping off-peak sleeps so
-peak hours open promptly). Background Netcraft and SmartScreen takedown checks
-route through `classifierProxy` rather than `hunterProxy`.
+peak hours open promptly). The redirect checker uses the same scheduler
+(configurable via `redirectPacing`, defaulting to **60–90s** delays Mon–Fri
+8:00–20:00 ET and **25–35 min** off-peak) to save paid residential proxy
+bandwidth overnight and on weekends. Background Netcraft and SmartScreen
+takedown checks route through `classifierProxy` rather than `hunterProxy`.
 
 ## Testing
 

@@ -81,5 +81,19 @@ describe("proxy command formatting", () => {
       nextRunAt: null,
     });
     expect(offPeakStopped).toBe("**Off-peak** (20–30m delay) · Hunter stopped");
+
+    const redirectStopped = formatPacingStatus(
+      {
+        running: false,
+        mode: "peak",
+        timeZone: "America/New_York",
+        minDelaySec: 60,
+        maxDelaySec: 90,
+        lastDelaySec: null,
+        nextRunAt: null,
+      },
+      "Redirect checker"
+    );
+    expect(redirectStopped).toBe("**Peak** (1–1.5m delay) · Redirect checker stopped");
   });
 });

@@ -58,6 +58,17 @@ export const DEFAULT_HUNTER_PACING: ResolvedHunterPacingConfig = {
   offPeakMaxDelaySec: 1800,
 };
 
+export const DEFAULT_REDIRECT_PACING: ResolvedHunterPacingConfig = {
+  timeZone: "America/New_York",
+  peakDays: [1, 2, 3, 4, 5],
+  peakStartHour: 8,
+  peakEndHour: 20,
+  peakMinDelaySec: 60,
+  peakMaxDelaySec: 90,
+  offPeakMinDelaySec: 1500,
+  offPeakMaxDelaySec: 2100,
+};
+
 const WEEKDAY_TO_ISODOW: Record<string, number> = {
   Mon: 1,
   Tue: 2,
@@ -84,15 +95,19 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
-export function validateHunterPacingConfig(config: HunterPacingConfig): void {
+export function validateHunterPacingConfig(
+  config: HunterPacingConfig,
+  configKey: string = "hunterPacing",
+  defaults: ResolvedHunterPacingConfig = DEFAULT_HUNTER_PACING
+): void {
   if (config.timeZone !== undefined) {
     if (typeof config.timeZone !== "string" || config.timeZone.trim() === "") {
-      throw new Error("config.json hunterPacing.timeZone must be a non-empty IANA timezone string.");
+      throw new Error(`config.json ${configKey}.timeZone must be a non-empty IANA timezone string.`);
     }
     try {
       new Intl.DateTimeFormat("en-US", { timeZone: config.timeZone });
     } catch {
-      throw new Error(`config.json hunterPacing.timeZone "${config.timeZone}" is not a valid IANA timezone.`);
+      throw new Error(`config.json ${configKey}.timeZone "${config.timeZone}" is not a valid IANA timezone.`);
     }
   }
 
@@ -101,56 +116,57 @@ export function validateHunterPacingConfig(config: HunterPacingConfig): void {
       !Array.isArray(config.peakDays) ||
       config.peakDays.some((day) => !Number.isInteger(day) || day < 1 || day > 7)
     ) {
-      throw new Error("config.json hunterPacing.peakDays must be an array of ISO weekdays (1..7).");
+      throw new Error(`config.json ${configKey}.peakDays must be an array of ISO weekdays (1..7).`);
     }
   }
 
-  const startHour = config.peakStartHour ?? DEFAULT_HUNTER_PACING.peakStartHour;
-  const endHour = config.peakEndHour ?? DEFAULT_HUNTER_PACING.peakEndHour;
+  const startHour = config.peakStartHour ?? defaults.peakStartHour;
+  const endHour = config.peakEndHour ?? defaults.peakEndHour;
 
   if (!Number.isInteger(startHour) || startHour < 0 || startHour > 23) {
-    throw new Error("config.json hunterPacing.peakStartHour must be an integer between 0 and 23.");
+    throw new Error(`config.json ${configKey}.peakStartHour must be an integer between 0 and 23.`);
   }
   if (!Number.isInteger(endHour) || endHour < 1 || endHour > 24) {
-    throw new Error("config.json hunterPacing.peakEndHour must be an integer between 1 and 24.");
+    throw new Error(`config.json ${configKey}.peakEndHour must be an integer between 1 and 24.`);
   }
   if (startHour >= endHour) {
-    throw new Error("config.json hunterPacing.peakStartHour must be less than peakEndHour.");
+    throw new Error(`config.json ${configKey}.peakStartHour must be less than peakEndHour.`);
   }
 
-  const peakMin = config.peakMinDelaySec ?? DEFAULT_HUNTER_PACING.peakMinDelaySec;
-  const peakMax = config.peakMaxDelaySec ?? DEFAULT_HUNTER_PACING.peakMaxDelaySec;
+  const peakMin = config.peakMinDelaySec ?? defaults.peakMinDelaySec;
+  const peakMax = config.peakMaxDelaySec ?? defaults.peakMaxDelaySec;
   if (typeof peakMin !== "number" || !Number.isFinite(peakMin) || peakMin <= 0) {
-    throw new Error("config.json hunterPacing.peakMinDelaySec must be a positive number.");
+    throw new Error(`config.json ${configKey}.peakMinDelaySec must be a positive number.`);
   }
   if (typeof peakMax !== "number" || !Number.isFinite(peakMax) || peakMax < peakMin) {
-    throw new Error("config.json hunterPacing.peakMaxDelaySec must be a number >= peakMinDelaySec.");
+    throw new Error(`config.json ${configKey}.peakMaxDelaySec must be a number >= peakMinDelaySec.`);
   }
 
-  const offPeakMin = config.offPeakMinDelaySec ?? DEFAULT_HUNTER_PACING.offPeakMinDelaySec;
-  const offPeakMax = config.offPeakMaxDelaySec ?? DEFAULT_HUNTER_PACING.offPeakMaxDelaySec;
+  const offPeakMin = config.offPeakMinDelaySec ?? defaults.offPeakMinDelaySec;
+  const offPeakMax = config.offPeakMaxDelaySec ?? defaults.offPeakMaxDelaySec;
   if (typeof offPeakMin !== "number" || !Number.isFinite(offPeakMin) || offPeakMin <= 0) {
-    throw new Error("config.json hunterPacing.offPeakMinDelaySec must be a positive number.");
+    throw new Error(`config.json ${configKey}.offPeakMinDelaySec must be a positive number.`);
   }
   if (typeof offPeakMax !== "number" || !Number.isFinite(offPeakMax) || offPeakMax < offPeakMin) {
-    throw new Error("config.json hunterPacing.offPeakMaxDelaySec must be a number >= offPeakMinDelaySec.");
+    throw new Error(`config.json ${configKey}.offPeakMaxDelaySec must be a number >= offPeakMinDelaySec.`);
   }
 }
 
 export function resolveHunterPacingConfig(
-  config?: HunterPacingConfig
+  config?: HunterPacingConfig,
+  defaults: ResolvedHunterPacingConfig = DEFAULT_HUNTER_PACING
 ): ResolvedHunterPacingConfig {
   return {
-    timeZone: config?.timeZone ?? DEFAULT_HUNTER_PACING.timeZone,
+    timeZone: config?.timeZone ?? defaults.timeZone,
     peakDays: config?.peakDays
       ? Array.from(new Set(config.peakDays)).sort((a, b) => a - b)
-      : [...DEFAULT_HUNTER_PACING.peakDays],
-    peakStartHour: config?.peakStartHour ?? DEFAULT_HUNTER_PACING.peakStartHour,
-    peakEndHour: config?.peakEndHour ?? DEFAULT_HUNTER_PACING.peakEndHour,
-    peakMinDelaySec: config?.peakMinDelaySec ?? DEFAULT_HUNTER_PACING.peakMinDelaySec,
-    peakMaxDelaySec: config?.peakMaxDelaySec ?? DEFAULT_HUNTER_PACING.peakMaxDelaySec,
-    offPeakMinDelaySec: config?.offPeakMinDelaySec ?? DEFAULT_HUNTER_PACING.offPeakMinDelaySec,
-    offPeakMaxDelaySec: config?.offPeakMaxDelaySec ?? DEFAULT_HUNTER_PACING.offPeakMaxDelaySec,
+      : [...defaults.peakDays],
+    peakStartHour: config?.peakStartHour ?? defaults.peakStartHour,
+    peakEndHour: config?.peakEndHour ?? defaults.peakEndHour,
+    peakMinDelaySec: config?.peakMinDelaySec ?? defaults.peakMinDelaySec,
+    peakMaxDelaySec: config?.peakMaxDelaySec ?? defaults.peakMaxDelaySec,
+    offPeakMinDelaySec: config?.offPeakMinDelaySec ?? defaults.offPeakMinDelaySec,
+    offPeakMaxDelaySec: config?.offPeakMaxDelaySec ?? defaults.offPeakMaxDelaySec,
   };
 }
 
@@ -168,9 +184,10 @@ function getLocalWeekdayAndHour(
 
 export function getHunterPacingWindow(
   config?: HunterPacingConfig,
-  now: Date = new Date()
+  now: Date = new Date(),
+  defaults: ResolvedHunterPacingConfig = DEFAULT_HUNTER_PACING
 ): HunterPacingWindow {
-  const resolved = resolveHunterPacingConfig(config);
+  const resolved = resolveHunterPacingConfig(config, defaults);
   const { isodow, hour } = getLocalWeekdayAndHour(now, resolved.timeZone);
   const isPeak =
     resolved.peakDays.includes(isodow) &&
@@ -196,7 +213,7 @@ function clampUnitRandom(value: number): number {
 }
 
 /**
- * Computes the next randomized inter-cycle delay for the ad hunter.
+ * Computes the next randomized inter-cycle delay for a paced scheduler loop.
  *
  * When currently in off-peak and the chosen delay would sleep past the opening
  * of a peak window, the delay is clamped to the peak opening plus a small
@@ -205,24 +222,25 @@ function clampUnitRandom(value: number): number {
 export function computeNextHunterDelay(
   config?: HunterPacingConfig,
   now: Date = new Date(),
-  random: () => number = Math.random
+  random: () => number = Math.random,
+  defaults: ResolvedHunterPacingConfig = DEFAULT_HUNTER_PACING
 ): NextHunterDelay {
-  const resolved = resolveHunterPacingConfig(config);
-  const window = getHunterPacingWindow(resolved, now);
+  const resolved = resolveHunterPacingConfig(config, defaults);
+  const window = getHunterPacingWindow(resolved, now, defaults);
   const span = Math.max(0, window.maxDelaySec - window.minDelaySec);
   let delaySec = Math.round(window.minDelaySec + clampUnitRandom(random()) * span);
   let clampedToPeakOpen = false;
 
   if (!window.isPeak && delaySec > 0) {
     const candidate = new Date(now.getTime() + delaySec * 1000);
-    if (getHunterPacingWindow(resolved, candidate).isPeak) {
+    if (getHunterPacingWindow(resolved, candidate, defaults).isPeak) {
       // Binary search for the first second where the peak window opens.
       let lo = 1;
       let hi = delaySec;
       while (lo < hi) {
         const mid = Math.floor((lo + hi) / 2);
         const probe = new Date(now.getTime() + mid * 1000);
-        if (getHunterPacingWindow(resolved, probe).isPeak) {
+        if (getHunterPacingWindow(resolved, probe, defaults).isPeak) {
           hi = mid;
         } else {
           lo = mid + 1;

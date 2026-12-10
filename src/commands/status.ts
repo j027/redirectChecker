@@ -12,6 +12,8 @@ import {
 } from "../utils/discordFormatting.js";
 import { SlashCommandBuilder, EmbedBuilder, ChatInputCommandInteraction } from "discord.js";
 import pool from "../dbPool.js";
+import { getRedirectCheckerPacingStatus } from "../services/schedulerService.js";
+import { formatPacingStatus } from "./proxy.js";
 
 export const statusCommand: CommandDefinition = {
   command: new SlashCommandBuilder()
@@ -70,6 +72,9 @@ export const statusCommand: CommandDefinition = {
       const embeds: EmbedBuilder[] = [];
       let currentEmbed = new EmbedBuilder()
         .setTitle("Redirects Status")
+        .setDescription(
+          `Pacing: ${formatPacingStatus(getRedirectCheckerPacingStatus(), "Redirect checker")}`
+        )
         .setColor(0x00ae86);
 
       // Keep track of current embed's field count

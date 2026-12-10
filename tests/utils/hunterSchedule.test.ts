@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   computeNextHunterDelay,
   DEFAULT_HUNTER_PACING,
+  DEFAULT_REDIRECT_PACING,
   getHunterPacingWindow,
   validateHunterPacingConfig,
 } from "../../src/utils/hunterSchedule.js";
@@ -162,6 +163,97 @@ describe("hunterSchedule", () => {
       expect(() =>
         validateHunterPacingConfig({ offPeakMinDelaySec: 0 })
       ).toThrow(/offPeakMinDelaySec/);
+      expect(() =>
+        validateHunterPacingConfig(
+          { peakStartHour: 21 },
+          "redirectPacing",
+          DEFAULT_REDIRECT_PACING
+        )
+      ).toThrow(/redirectPacing\.peakStartHour/);
+    });
+  });
+
+  describe("DEFAULT_REDIRECT_PACING", () => {
+    it("covers 8am-8pm ET on weekdays and treats nights/weekends as off-peak", () => {
+      // Tue 2026-12-08 07:59:59 EST = 12:59:59Z -> off-peak
+      expect(
+        getHunterPacingWindow(
+          undefined,
+          new Date("2026-12-08T12:59:59Z"),
+          DEFAULT_REDIRECT_PACING
+        ).isPeak
+      ).toBe(false);
+
+      // Tue 2026-12-08 08:00:00 EST = 13:00:00Z -> peak
+      const open = getHunterPacingWindow(
+        undefined,
+        new Date("2026-12-08T13:00:00Z"),
+        DEFAULT_REDIRECT_PACING
+      );
+      expect(open.isPeak).toBe(true);
+      expect(open.minDelaySec).toBe(60);
+      expect(open.maxDelaySec).toBe(90);
+
+      // Tue 2026-12-08 19:59:59 EST = 2026-12-09T00:59:59Z -> peak
+      expect(
+        getHunterPacingWindow(
+          undefined,
+          new Date("2026-12-09T00:59:59Z"),
+          DEFAULT_REDIRECT_PACING
+        ).isPeak
+      ).toBe(true);
+
+      // Tue 2026-12-08 20:00:00 EST = 2026-12-09T01:00:00Z -> off-peak
+      expect(
+        getHunterPacingWindow(
+          undefined,
+          new Date("2026-12-09T01:00:00Z"),
+          DEFAULT_REDIRECT_PACING
+        ).isPeak
+      ).toBe(false);
+
+      // Sat 2026-12-12 12:00:00 EST -> off-peak
+      expect(
+        getHunterPacingWindow(
+          undefined,
+          new Date("2026-12-12T17:00:00Z"),
+          DEFAULT_REDIRECT_PACING
+        ).isPeak
+      ).toBe(false);
+    });
+
+    it("samples 60-90s peak, 25-35m off-peak, and clamps before 8am ET peak open", () => {
+      const peak = computeNextHunterDelay(
+        undefined,
+        new Date("2026-12-08T13:30:00Z"), // 08:30 EST Tue
+        () => 0.9999,
+        DEFAULT_REDIRECT_PACING
+      );
+      expect(peak.window.mode).toBe("peak");
+      expect(peak.delaySec).toBe(90);
+
+      const offPeak = computeNextHunterDelay(
+        undefined,
+        new Date("2026-12-08T05:00:00Z"), // 00:00 EST Tue
+        () => 0,
+        DEFAULT_REDIRECT_PACING
+      );
+      expect(offPeak.window.mode).toBe("off_peak");
+      expect(offPeak.delaySec).toBe(1500);
+
+      // Tue 07:45 EST = 12:45Z (900s before 08:00 EST open); base 2100s clamps to 900s + 0 jitter
+      let calls = 0;
+      const clamped = computeNextHunterDelay(
+        undefined,
+        new Date("2026-12-08T12:45:00Z"),
+        () => {
+          calls += 1;
+          return calls === 1 ? 0.9999 : 0;
+        },
+        DEFAULT_REDIRECT_PACING
+      );
+      expect(clamped.clampedToPeakOpen).toBe(true);
+      expect(clamped.delaySec).toBe(900);
     });
   });
 });

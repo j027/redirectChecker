@@ -1,6 +1,7 @@
 import "dotenv/config";
 import {promises as fs} from "fs";
 import {
+  DEFAULT_REDIRECT_PACING,
   type HunterPacingConfig,
   validateHunterPacingConfig,
 } from "./utils/hunterSchedule.js";
@@ -98,6 +99,11 @@ export type Config = {
    * Defaults to Mon-Fri 9am-5pm ET (2-4 min peak, 20-30 min off-peak).
    */
   hunterPacing?: HunterPacingConfig;
+  /**
+   * Optional peak/off-peak pacing schedule for the redirect checker cycle.
+   * Defaults to Mon-Fri 8am-8pm ET (60-90s peak, 25-35 min off-peak).
+   */
+  redirectPacing?: HunterPacingConfig;
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -253,6 +259,14 @@ export async function readConfig(): Promise<Config> {
 
   if (config.hunterPacing !== undefined) {
     validateHunterPacingConfig(config.hunterPacing);
+  }
+
+  if (config.redirectPacing !== undefined) {
+    validateHunterPacingConfig(
+      config.redirectPacing,
+      "redirectPacing",
+      DEFAULT_REDIRECT_PACING
+    );
   }
 
   return config;

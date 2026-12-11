@@ -32,7 +32,10 @@ import { initializeGoogleWebRiskClient } from "./services/webRiskClientService.j
 import { initSafeBrowsingV5 } from "./services/safeBrowsingV5Service.js";
 import { getLatestChromeVersion } from "./services/chromeUserAgentService.js";
 import { sendSystemAlert } from "./services/alertService.js";
-import { checkWebGL } from "./services/webglCheckService.js";
+import {
+  checkWebGL,
+  formatWebGLErrorForAlert,
+} from "./services/webglCheckService.js";
 import {
   setDiscordReady,
   setWebGLStatus,
@@ -142,6 +145,7 @@ async function shutdownServices() {
 }
 
 const isTestMode = process.env.NODE_ENV === 'test';
+let isShuttingDown = false;
 
 async function main() {
   // do not start up the bot in test mode
@@ -176,7 +180,18 @@ async function main() {
 
   console.log("Logged in and ready to go");
 
+  if (isShuttingDown) {
+    console.log("Skipping startup WebGL check because shutdown is in progress");
+    return;
+  }
+
   const webgl = await checkWebGL();
+  if (isShuttingDown) {
+    console.log(
+      "Ignoring startup WebGL check result because shutdown is in progress"
+    );
+    return;
+  }
   setWebGLStatus(webgl.status, webgl.actualRenderer);
 
   if (
@@ -228,7 +243,7 @@ async function main() {
         },
         {
           name: "Error",
-          value: webgl.error ?? "none",
+          value: formatWebGLErrorForAlert(webgl.error),
           inline: false,
         },
       ],
@@ -276,8 +291,6 @@ async function main() {
     console.error(`Discord client error: ${error}`);
   });
 }
-
-let isShuttingDown = false;
 
 async function gracefulShutdown() {
   if (isTestMode || isShuttingDown) {

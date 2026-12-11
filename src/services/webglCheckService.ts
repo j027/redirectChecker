@@ -196,3 +196,142 @@ async function runWebGLCheck(): Promise<WebGLHealth> {
 export async function checkWebGL(): Promise<WebGLHealth> {
   return await runWebGLCheck();
 }
+
+const DEFAULT_ALERT_ERROR_LIMIT = 1024;
+const LAUNCH_LINE_PATTERN = /^(\s*(?:-\s*)?<launching>\s+\S+).*$/;
+const CHROME_STDERR_PREFIX_PATTERN =
+  /^(?:\s*-\s*)?(?:\[pid=\d+\](?:\[err\])?\s*)?(?:\[\d+:\d+:\d+\/[\d.]+:(?:WARNING|ERROR|INFO):[^\]]+\]\s*)?/;
+const NOISE_LINE_PATTERNS = [
+  /ERROR:dbus\/bus\.cc:/,
+  /WARNING:chrome\/app\/chrome_main_linux\.cc:/,
+  /^(?:\s*-\s*)?(?:\[pid=\d+\]\s*)?<launched>\s+pid=\d+$/,
+  /^(?:\s*-\s*)?(?:\[pid=\d+\]\s*)?<gracefully close (?:start|end)>$/,
+  /^(?:\s*-\s*)?(?:\[pid=\d+\]\s*)?<kill>$/,
+  /^(?:\s*-\s*)?(?:\[pid=\d+\]\s*)?<skipped force kill\b/,
+  /^(?:\s*-\s*)?(?:\[pid=\d+\]\s*)?(?:starting|finished) temporary directories cleanup$/,
+];
+
+function truncateText(text: string, maxLength: number): string {
+  if (text.length <= maxLength) {
+    return text;
+  }
+  if (maxLength <= 3) {
+    return text.slice(0, maxLength);
+  }
+  return text.slice(0, maxLength - 3) + "...";
+}
+
+function normalizeLineForDedupe(line: string): string {
+  return line.replace(CHROME_STDERR_PREFIX_PATTERN, "").trim();
+}
+
+/**
+ * Formats a WebGL or Playwright launch error so the root cause stays visible
+ * inside Discord's 1024-character embed field limit.
+ */
+export function formatWebGLErrorForAlert(
+  error: string | undefined,
+  maxLength: number = DEFAULT_ALERT_ERROR_LIMIT
+): string {
+  if (error == null || error.trim() === "") {
+    return "none";
+  }
+
+  const trimmed = error.trim();
+  if (trimmed.length <= maxLength) {
+    return trimmed;
+  }
+
+  const rawLines = trimmed
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== "");
+
+  if (rawLines.length <= 1) {
+    return truncateText(trimmed, maxLength);
+  }
+
+  const headline = rawLines[0];
+  let detailLines = rawLines.slice(1);
+
+  // Playwright repeats Browser logs inside Call log; keep Call log only when
+  // Browser logs didn't contain useful lines (or wasn't present).
+  const hasBrowserLogs = detailLines.some((line) => line.trim() === "Browser logs:");
+  const callLogIndex = detailLines.findIndex((line) => line.trim() === "Call log:");
+  if (hasBrowserLogs && callLogIndex !== -1) {
+    const beforeCallLog = detailLines.slice(0, callLogIndex);
+    const hasUsefulBeforeCallLog = beforeCallLog.some(
+      (line) =>
+        line.trim() !== "Browser logs:" &&
+        !LAUNCH_LINE_PATTERN.test(line) &&
+        !NOISE_LINE_PATTERNS.some((pattern) => pattern.test(line))
+    );
+    if (hasUsefulBeforeCallLog) {
+      detailLines = beforeCallLog;
+    }
+  }
+
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+
+  for (const line of detailLines) {
+    const trimmedLine = line.trim();
+    if (trimmedLine === "Browser logs:" || trimmedLine === "Call log:") {
+      continue;
+    }
+
+    const launchMatch = line.match(LAUNCH_LINE_PATTERN);
+    if (launchMatch) {
+      const compactLaunch = `${launchMatch[1]} (args omitted)`;
+      if (!seen.has(compactLaunch)) {
+        seen.add(compactLaunch);
+        cleaned.push(compactLaunch);
+      }
+      continue;
+    }
+
+    if (NOISE_LINE_PATTERNS.some((pattern) => pattern.test(line))) {
+      continue;
+    }
+
+    const dedupeKey = normalizeLineForDedupe(line);
+    if (dedupeKey && seen.has(dedupeKey)) {
+      continue;
+    }
+    if (dedupeKey) {
+      seen.add(dedupeKey);
+    }
+    cleaned.push(line);
+  }
+
+  const candidates = cleaned.length > 0 ? cleaned : rawLines.slice(1);
+  const headlineBudget = Math.min(headline.length, Math.floor(maxLength / 2));
+  const safeHeadline = truncateText(headline, headlineBudget);
+
+  // Keep the trailing lines since Chrome/Playwright stderr puts the fatal
+  // failure reason near the end.
+  const selectedTail: string[] = [];
+  let usedLength = safeHeadline.length;
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const line = candidates[i];
+    const additionLength = 1 + line.length;
+    if (usedLength + additionLength <= maxLength) {
+      selectedTail.unshift(line);
+      usedLength += additionLength;
+    } else if (selectedTail.length === 0) {
+      const remaining = maxLength - usedLength - 1;
+      if (remaining > 10) {
+        selectedTail.unshift(truncateText(line, remaining));
+      }
+      break;
+    } else {
+      break;
+    }
+  }
+
+  return selectedTail.length > 0
+    ? `${safeHeadline}\n${selectedTail.join("\n")}`
+    : truncateText(trimmed, maxLength);
+}

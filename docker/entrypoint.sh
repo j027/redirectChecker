@@ -20,20 +20,27 @@ VNC_PID=$!
 websockify --web=/usr/share/novnc 6080 localhost:5900 &
 WS_PID=$!
 
+cleanup_display() {
+  kill ${WS_PID:-} ${VNC_PID:-} ${FLUXBOX_PID:-} ${XVFB_PID:-} 2>/dev/null || true
+  wait ${WS_PID:-} ${VNC_PID:-} ${FLUXBOX_PID:-} ${XVFB_PID:-} 2>/dev/null || true
+}
+
 shutdown() {
   trap - TERM INT
+  status=0
   if [ -n "${APP_PID:-}" ]; then
     kill -TERM "$APP_PID" 2>/dev/null || true
+    wait "$APP_PID" 2>/dev/null || status=$?
   fi
-  kill "$XVFB_PID" "$FLUXBOX_PID" "$VNC_PID" "$WS_PID" 2>/dev/null || true
-  wait 2>/dev/null || true
+  cleanup_display
+  exit "$status"
 }
 trap shutdown TERM INT
 
 "$@" &
 APP_PID=$!
 
-wait "$APP_PID"
-status=$?
-shutdown
-exit $status
+status=0
+wait "$APP_PID" || status=$?
+cleanup_display
+exit "$status"

@@ -73,6 +73,15 @@ const DEFAULT_CLICK_SELECTORS = [
   '[id*="player"] iframe',
 ];
 
+const DEFAULT_LINK_CLICK_SELECTORS = [
+  "a:has(img)",
+  'a[href*="video"]',
+  'a[href*="watch"]',
+  "main a[href]",
+  "article a[href]",
+  "a[href]",
+];
+
 const PAGE_GOTO_TIMEOUT_MS = 45_000;
 const POPUP_URL_SETTLE_MS = 3_000;
 const POPUP_LOAD_TIMEOUT_MS = 25_000;
@@ -236,7 +245,7 @@ export class AdSpyGlassHunter {
       : DEFAULT_CLICK_SELECTORS;
 
     // On early attempts, try clicking a visible video/player container if present.
-    if (attempt < 2) {
+    if (attempt === 0) {
       for (const selector of selectors) {
         try {
           const locator = page.locator(selector).first();
@@ -248,7 +257,36 @@ export class AdSpyGlassHunter {
             return;
           }
         } catch {
-          // Fall through to next selector or viewport coordinate click
+          // Fall through to link or viewport click
+        }
+      }
+    }
+
+    // Try clicking a visible content/thumbnail <a> link — many AdSpyGlass
+    // publishers bind popunders specifically to link/thumbnail clicks.
+    if (attempt <= 2) {
+      for (const selector of DEFAULT_LINK_CLICK_SELECTORS) {
+        try {
+          const locators = page.locator(selector);
+          const count = Math.min(await locators.count(), 8);
+          for (let idx = 0; idx < count; idx++) {
+            const candidate = locators.nth(idx);
+            const box = await candidate.boundingBox({ timeout: 1_500 });
+            if (
+              box &&
+              box.width >= 40 &&
+              box.height >= 20 &&
+              box.y >= 40 &&
+              box.y <= 900
+            ) {
+              const x = Math.round(box.x + box.width * 0.5);
+              const y = Math.round(box.y + box.height * 0.5);
+              await page.mouse.click(x, y);
+              return;
+            }
+          }
+        } catch {
+          // Try next selector
         }
       }
     }
@@ -505,9 +543,24 @@ export class AdSpyGlassHunter {
 
       screenshot = await page.screenshot();
       html = await page.content();
-      redirectionPath = redirectTracker.getPath();
+      const rawPath = redirectTracker
+        .getPath()
+        .filter((u) => typeof u === "string" && /^https?:\/\//i.test(u));
+      const currentPageUrl = page.url();
+      if (
+        /^https?:\/\//i.test(currentPageUrl) &&
+        rawPath[rawPath.length - 1] !== currentPageUrl
+      ) {
+        rawPath.push(currentPageUrl);
+      }
+      redirectionPath = rawPath;
 
-      const finalUrl = redirectionPath[redirectionPath.length - 1] || page.url();
+      const finalUrl = redirectionPath[redirectionPath.length - 1] ?? "";
+      if (!finalUrl) {
+        console.log("AdSpyGlass popup never committed an http(s) URL, skipping");
+        return null;
+      }
+
       await signalService.detectAllSignals(page, finalUrl);
       signals = signalService.getSignals();
 
@@ -516,9 +569,8 @@ export class AdSpyGlassHunter {
       }
 
       const adUrl =
-        redirectionPath.find((u) => u && u !== "about:blank") ||
-        initialPopupUrl ||
-        finalUrl;
+        redirectionPath[0] ||
+        (/^https?:\/\//i.test(initialPopupUrl) ? initialPopupUrl : finalUrl);
       console.log(`AdSpyGlass popup captured: ${adUrl} -> ${finalUrl}`);
 
       return await this.handleAdSpyGlassAd(
@@ -551,11 +603,13 @@ export class AdSpyGlassHunter {
 
     console.log(`AdSpyGlass ad ${adUrl} redirected to ${finalUrl}`);
 
-    if (redirectionPath.length <= 1) {
+    // A popunder/tabunder already left the publisher origin, so a 1-hop path
+    // (e.g. fast 302 before listener attached) is still a real ad destination.
+    if (redirectionPath.length === 0 || !/^https?:\/\//i.test(finalUrl)) {
       console.log(
-        `AdSpyGlass ad ${adUrl} has no meaningful redirects, skipping`,
+        `AdSpyGlass ad ${adUrl} had no valid http(s) destination, skipping`,
       );
-      await logHunterEvent("adspyglass", "ad_skipped", `No meaningful redirects`, {
+      await logHunterEvent("adspyglass", "ad_skipped", `No valid destination URL`, {
         target: target.name,
         url: adUrl,
         final_url: finalUrl,

@@ -1,18 +1,27 @@
 /**
- * Run one AdSpyGlass hunt cycle without production side effects.
+ * Run AdSpyGlass hunt cycle(s) without production side effects.
  *
- * Visits a single --url=<https://...> candidate (or picks a target from
- * adspyglass.json), triggers clicks to catch popunder/tabunder ads, captures
- * screenshots/redirect chains, and runs the local classifier. Does not write
- * ads, send Discord alerts, add redirects, or report externally.
+ * Visits a single --url=<https://...> candidate, picks one random target from
+ * adspyglass.json, or sweeps every target with --all. Triggers clicks to catch
+ * popunder/tabunder ads, captures screenshots/redirect chains, and runs the
+ * local classifier. Does not write ads, send Discord alerts, add redirects, or
+ * report externally.
  *
  * Usage:
  *   yarn tsx scripts/adspyglass-hunt-once.ts
- *   yarn tsx scripts/adspyglass-hunt-once.ts --url=https://jable.tv/ --max-clicks=4 --max-popups=2
+ *   yarn tsx scripts/adspyglass-hunt-once.ts --url=https://www.kaizty.com/ --max-clicks=3 --max-popups=1
+ *   yarn tsx scripts/adspyglass-hunt-once.ts --all --max-clicks=3 --max-popups=1
  */
-import "../src/services/hunterService.js";
-import { adSpyGlassHunter } from "../src/services/adSpyGlassHunter.js";
-import { createAdSpyGlassTarget } from "../src/utils/popunderDetection.js";
+import fs from "fs/promises";
+import path from "path";
+import { adSpyGlassHunter } from "../src/services/hunterService.js";
+import type { AdSpyGlassHuntResult } from "../src/services/adSpyGlassHunter.js";
+import {
+  createAdSpyGlassTarget,
+  resolveAdSpyGlassTargets,
+  type AdSpyGlassTarget,
+} from "../src/utils/popunderDetection.js";
+import type { AdSpyGlassTargetConfig } from "../src/config.js";
 import { aiClassifierService } from "../src/services/aiClassifierService.js";
 
 function readStringArgument(name: string): string | undefined {
@@ -28,21 +37,82 @@ function readNumberArgument(name: string, fallback: number): number {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+function hasFlag(name: string): boolean {
+  return process.argv.includes(`--${name}`);
+}
+
+async function loadAllTargets(): Promise<AdSpyGlassTarget[]> {
+  const raw = await fs.readFile(path.join(process.cwd(), "adspyglass.json"), "utf8");
+  const parsed = JSON.parse(raw) as AdSpyGlassTargetConfig[];
+  return resolveAdSpyGlassTargets(parsed);
+}
+
 async function main(): Promise<void> {
   const customUrl = readStringArgument("url");
-  const maxClicks = readNumberArgument("max-clicks", 4);
-  const maxPopups = readNumberArgument("max-popups", 2);
-  const target = customUrl ? createAdSpyGlassTarget(customUrl) : undefined;
-
-  console.log(
-    `AdSpyGlass dry run: target=${target?.url ?? "random from adspyglass.json"}, maxClicks=${maxClicks}, maxPopups=${maxPopups}`,
-  );
+  const customUrls = readStringArgument("urls");
+  const sweepAll = hasFlag("all") || Boolean(customUrls);
+  const maxClicks = readNumberArgument("max-clicks", sweepAll ? 3 : 4);
+  const maxPopups = readNumberArgument("max-popups", sweepAll ? 1 : 2);
 
   await aiClassifierService.init();
   await adSpyGlassHunter.init();
   let exitCode = 0;
 
   try {
+    if (sweepAll) {
+      const targets = customUrls
+        ? resolveAdSpyGlassTargets(
+            customUrls
+              .split(",")
+              .map((u) => u.trim())
+              .filter(Boolean),
+          )
+        : await loadAllTargets();
+      console.log(
+        `AdSpyGlass dry-run sweep: ${targets.length} sites (maxClicks=${maxClicks}, maxPopups=${maxPopups})\n`,
+      );
+      const results: AdSpyGlassHuntResult[] = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        console.log(`\n=== [${i + 1}/${targets.length}] ${target.url} ===`);
+        const res = await adSpyGlassHunter.huntAdSpyGlassAds({
+          dryRun: true,
+          target,
+          maxClicks,
+          maxPopups,
+        });
+        results.push(res);
+      }
+
+      console.log("\n================ SWEEP SUMMARY ================");
+      for (const r of results) {
+        const tag =
+          r.status === "failed"
+            ? "FAIL   "
+            : r.ads.length > 0
+              ? "AD_OK  "
+              : r.popupsCaptured > 0
+                ? "POPUP  "
+                : "NO_POP ";
+        const detail =
+          r.status === "failed"
+            ? r.reason ?? "error"
+            : r.ads.length > 0
+              ? `${r.ads[0].initialUrl} -> ${r.ads[0].finalUrl} (hops=${r.ads[0].redirectionPath.length}, conf=${r.ads[0].confidenceScore.toFixed(2)})`
+              : `popups=${r.popupsCaptured}, ads=${r.ads.length}`;
+        console.log(`[${tag}] ${r.url.padEnd(36)} ${detail}`);
+      }
+      const working = results.filter((r) => r.ads.length > 0 || r.popupsCaptured > 0);
+      console.log(`\nWorking: ${working.length}/${results.length}`);
+      return;
+    }
+
+    const target = customUrl ? createAdSpyGlassTarget(customUrl) : undefined;
+    console.log(
+      `AdSpyGlass dry run: target=${target?.url ?? "random from adspyglass.json"}, maxClicks=${maxClicks}, maxPopups=${maxPopups}`,
+    );
+
     const result = await adSpyGlassHunter.huntAdSpyGlassAds({
       dryRun: true,
       target,

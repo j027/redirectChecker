@@ -294,7 +294,6 @@ export async function simulateRandomMouseMovements(
 
 export async function trackRedirectionPath(page: Page, startUrl: string) {
   const redirectionPath: Set<string> = new Set();
-  redirectionPath.add(startUrl);
 
   // Only main-frame document navigations belong in the redirect path.
   // Subresource/iframe redirects are ad pixels and trackers, not destinations.
@@ -307,8 +306,81 @@ export async function trackRedirectionPath(page: Page, startUrl: string) {
     }
   }
 
+  function recordRequestChain(request: Request) {
+    const chain: string[] = [];
+    let current: Request | null = request;
+    while (current) {
+      chain.push(current.url());
+      current = current.redirectedFrom();
+    }
+    chain.reverse().forEach((url) => {
+      if (shouldRecord(url)) {
+        redirectionPath.add(url);
+      }
+    });
+  }
+
+  if (shouldRecord(startUrl)) {
+    redirectionPath.add(startUrl);
+  }
+
   // ------------------------------
-  // 1) CDP Setup for lower-level event tracking
+  // 1) Attach Playwright Listeners Synchronously (before any CDP await)
+  // ------------------------------
+  const responseListener = (response: Response) => {
+    // Only main-frame document navigations; a 302 on an image, script or
+    // iframe is a tracker response, not a destination of the page.
+    if (!response.request().isNavigationRequest()) {
+      return;
+    }
+    if (response.frame() !== page.mainFrame()) {
+      return;
+    }
+
+    // Backfill any prior 302 hops that fired before listeners attached.
+    recordRequestChain(response.request());
+
+    const status = response.status();
+    if (status < 300 || status >= 400) {
+      return;
+    }
+
+    const location = response.headers()["location"];
+    if (!location) {
+      return;
+    }
+
+    try {
+      const fullUrl = new URL(location, response.url()).toString();
+      if (shouldRecord(fullUrl)) {
+        redirectionPath.add(fullUrl);
+      }
+    } catch (err) {
+      console.error(`[DEBUG] Failed to parse location in responseListener`, err);
+    }
+  };
+
+  const navigationListener = (frame: Frame) => {
+    if (frame === page.mainFrame()) {
+      const url = frame.url();
+      if (shouldRecord(url)) {
+        redirectionPath.add(url);
+      }
+    }
+  };
+
+  const requestListener = (request: Request) => {
+    if (request.frame() === page.mainFrame() && request.isNavigationRequest()) {
+      recordRequestChain(request);
+    }
+  };
+
+  page.on("response", responseListener);
+  page.on("framenavigated", navigationListener);
+  page.on("request", requestListener);
+
+  // ------------------------------
+  // 2) CDP Setup for lower-level event tracking
   // ------------------------------
   try {
     const cdpClient = await page.context().newCDPSession(page);
@@ -367,71 +439,6 @@ export async function trackRedirectionPath(page: Page, startUrl: string) {
   } catch (err) {
     console.error("[CDP] Failed to enable network tracking:", err);
   }
-
-  // ------------------------------
-  // 2) Existing Playwright Listeners
-  // ------------------------------
-
-  const responseListener = (response: Response) => {
-    // Only main-frame document navigations; a 302 on an image, script or
-    // iframe is a tracker response, not a destination of the page.
-    if (!response.request().isNavigationRequest()) {
-      return;
-    }
-    if (response.frame() !== page.mainFrame()) {
-      return;
-    }
-
-    const status = response.status();
-    if (status < 300 || status >= 400) {
-      return;
-    }
-
-    const location = response.headers()["location"];
-    if (!location) {
-      return;
-    }
-
-    try {
-      const fullUrl = new URL(location, response.url()).toString();
-      if (shouldRecord(fullUrl)) {
-        redirectionPath.add(fullUrl);
-      }
-    } catch (err) {
-      console.error(`[DEBUG] Failed to parse location in responseListener`, err);
-    }
-  };
-
-  const navigationListener = (frame: Frame) => {
-    if (frame === page.mainFrame()) {
-      const url = frame.url();
-      if (shouldRecord(url)) {
-        redirectionPath.add(url);
-      }
-    }
-  };
-
-  const requestListener = (request: Request) => {
-    if (request.frame() === page.mainFrame() && request.isNavigationRequest()) {
-
-      // Build redirect chain backward
-      const chain: string[] = [];
-      let current: Request | null = request;
-      while (current) {
-        chain.push(current.url());
-        current = current.redirectedFrom();
-      }
-      chain.reverse().forEach((url) => {
-        if (shouldRecord(url)) {
-          redirectionPath.add(url);
-        }
-      });
-    }
-  };
-
-  page.on("response", responseListener);
-  page.on("framenavigated", navigationListener);
-  page.on("request", requestListener);
 
   return {
     getPath: () => Array.from(redirectionPath),

@@ -404,17 +404,17 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
   let isHuntingInProgress = false;
   const activeHunts = new Set<Promise<unknown>>();
 
-  const hunterBrowsers: Partial<
-    Record<HunterName, { name: string; restart: () => Promise<void> }>
+  const hunterClosers: Partial<
+    Record<HunterName, { name: string; close: () => Promise<void> }>
   > = {
-    search: { name: "SearchAdHunter", restart: () => searchAdHunter.restartBrowser() },
-    typosquat: { name: "TyposquatHunter", restart: () => typosquatHunter.restartBrowser() },
-    pornhub: { name: "PornhubAdHunter", restart: () => pornhubAdHunter.restartBrowser() },
-    adspyglass: { name: "AdSpyGlassHunter", restart: () => adSpyGlassHunter.restartBrowser() },
-    exoclick: { name: "ExoClickHunter", restart: () => exoclickHunter.restartBrowser() },
-    trafficstars: { name: "TrafficStarsHunter", restart: () => trafficStarsHunter.restartBrowser() },
-    adsense: { name: "AdsenseHunter", restart: () => adsenseHunter.restartBrowser() },
-    taboola: { name: "TaboolaHunter", restart: () => taboolaHunter.restartBrowser() },
+    search: { name: "SearchAdHunter", close: () => searchAdHunter.close() },
+    typosquat: { name: "TyposquatHunter", close: () => typosquatHunter.close() },
+    pornhub: { name: "PornhubAdHunter", close: () => pornhubAdHunter.close() },
+    adspyglass: { name: "AdSpyGlassHunter", close: () => adSpyGlassHunter.close() },
+    exoclick: { name: "ExoClickHunter", close: () => exoclickHunter.close() },
+    trafficstars: { name: "TrafficStarsHunter", close: () => trafficStarsHunter.close() },
+    adsense: { name: "AdsenseHunter", close: () => adsenseHunter.close() },
+    taboola: { name: "TaboolaHunter", close: () => taboolaHunter.close() },
   };
 
   /**
@@ -456,53 +456,35 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
   }
 
   /**
-   * Restarts browsers only after all hunts have settled. This keeps the
-   * proactive "fresh browser every cycle" behavior without closing a browser
-   * underneath an in-flight hunt.
+   * Safety net after all hunts have settled: ensures no hunter or processor
+   * Chrome instance remains open while waiting for the next cycle.
    */
-  async function restartEnabledHunterBrowsers(): Promise<void> {
-    if (!isRunning.adHunter) {
-      return;
-    }
-
+  async function closeAllHunterBrowsers(): Promise<void> {
     if (activeHunts.size > 0) {
       console.warn(
-        `Skipping browser restart while ${activeHunts.size} hunt(s) are still active`
+        `Skipping browser cleanup while ${activeHunts.size} hunt(s) are still active`
       );
       return;
     }
 
-    console.log("Restarting hunter browsers after cycle...");
-    await logHunterEvent(
-      "scheduler",
-      "browser_restart",
-      "Restarting hunter browsers after cycle",
-      { enabled_hunters: enabledHunters }
-    );
-
-    // Shared browser used by hunterService.processAd().
     try {
-      await hunterService.restartBrowser();
+      await hunterService.closeProcessorBrowser();
     } catch (error) {
-      console.error("Error restarting shared hunter service browser:", error);
+      console.error("Error closing shared hunter processor browser:", error);
     }
 
     for (const hunterName of enabledHunters) {
-      const entry = hunterBrowsers[hunterName];
+      const entry = hunterClosers[hunterName];
       if (entry == null) {
         continue;
       }
 
       try {
-        await entry.restart();
+        await entry.close();
       } catch (error) {
-        console.error(`Error restarting ${entry.name} browser:`, error);
+        console.error(`Error closing ${entry.name} browser:`, error);
       }
-
-      await randomDelay(500, 1500);
     }
-
-    console.log("Hunter browser restart complete");
   }
 
   async function runAdHunter() {
@@ -610,6 +592,14 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
             );
             break;
           }
+        } finally {
+          // Tear down the shared processor browser right after each hunter turn
+          // so at most one hunter browser exists at any time.
+          if (activeHunts.size === 0) {
+            await hunterService.closeProcessorBrowser().catch((err) => {
+              console.error("Error closing shared hunter processor browser:", err);
+            });
+          }
         }
 
         // Stagger between hunters (skip delay after the last one)
@@ -634,7 +624,7 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
       // ALWAYS schedule the next run, regardless of success or failure
       // This ensures the scheduler keeps running even if something fails
       if (isRunning.adHunter) {
-        await restartEnabledHunterBrowsers();
+        await closeAllHunterBrowsers();
         await rotateHunterProxyIp("ad hunter cycle complete");
         try {
           const cfg = await readConfig();

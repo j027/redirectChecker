@@ -13,48 +13,33 @@ import { logHunterEvent } from "./hunterEventLogger.js";
 
 export class PornhubAdHunter {
   private browser: Browser | null = null;
-  private browserInitializing: boolean = false;
 
   async init(): Promise<void> {
-    await this.ensureBrowserIsHealthy();
+    // Browser is launched lazily per hunt and closed before processAd().
   }
 
-  async restartBrowser(): Promise<void> {
-    console.log("Restarting PornhubAdHunter browser...");
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(this.browser, false);
-    } finally {
-      this.browserInitializing = false;
-    }
-  }
-
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          await BrowserManagerService.closeBrowser(this.browser);
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("PornhubAdHunter initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
-      }
+  private async launchBrowser(): Promise<Browser> {
+    await this.close();
+    const browser = await BrowserManagerService.createBrowserWithRetry(
+      false,
+      3,
+      "PornhubAdHunter"
     );
+    this.browser = browser;
+    return browser;
   }
 
   async close(): Promise<void> {
-    await BrowserManagerService.closeBrowser(this.browser);
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.closeBrowser(browser);
   }
 
   async cancel(): Promise<void> {
     console.warn("Cancelling PornhubAdHunter browser...");
-    await BrowserManagerService.cancelBrowser(this.browser, "PornhubAdHunter");
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.cancelBrowser(browser, "PornhubAdHunter");
   }
 
   async huntPornhubAds(): Promise<boolean> {
@@ -62,26 +47,37 @@ export class PornhubAdHunter {
   }
 
   private async huntPornhubAdsInternal(): Promise<boolean> {
-    await this.ensureBrowserIsHealthy();
+    let browser: Browser;
+    try {
+      browser = await this.launchBrowser();
+    } catch (error) {
+      console.error("Browser failed to launch - pornhub ad hunter failed:", error);
+      await logHunterEvent("pornhub", "error", `Browser launch failed: ${error}`);
+      return false;
+    }
 
-    if (this.browser == null || !this.browser.isConnected()) {
+    if (!browser.isConnected()) {
+      await this.close();
       console.error(
-        "Browser has not been initialized or crashed - pornhub ad hunter failed"
+        "Browser disconnected immediately - pornhub ad hunter failed"
       );
       await logHunterEvent("pornhub", "error", "Browser not initialized or crashed");
       return false;
     }
 
-    // Get the pornhub ad URL
+    // Get the pornhub ad URL, then close this browser before processAd() runs.
     let adUrl: string | null = null;
-
-    // try to grab a url up to 10 times, giving up if no url found
-    for (let i = 0; i < 10; i++) {
-      adUrl = await this.getPornhubAdUrl();
-      if (adUrl != null) {
-        break;
+    try {
+      // try to grab a url up to 10 times, giving up if no url found
+      for (let i = 0; i < 10; i++) {
+        adUrl = await this.getPornhubAdUrl();
+        if (adUrl != null) {
+          break;
+        }
+        await setTimeoutPromise(2000);
       }
-      await setTimeoutPromise(2000);
+    } finally {
+      await this.close();
     }
 
     if (adUrl == null) {

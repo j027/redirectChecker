@@ -16,48 +16,33 @@ import { logHunterEvent } from "./hunterEventLogger.js";
 
 export class SearchAdHunter {
   private browser: Browser | null = null;
-  private browserInitializing: boolean = false;
 
   async init(): Promise<void> {
-    await this.ensureBrowserIsHealthy();
+    // Browser is launched lazily per hunt and closed once ad links are extracted.
   }
 
-  async restartBrowser(): Promise<void> {
-    console.log("Restarting SearchAdHunter browser...");
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(this.browser, false);
-    } finally {
-      this.browserInitializing = false;
-    }
-  }
-
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          await BrowserManagerService.closeBrowser(this.browser);
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("SearchAdHunter initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
-      }
+  private async launchBrowser(): Promise<Browser> {
+    await this.close();
+    const browser = await BrowserManagerService.createBrowserWithRetry(
+      false,
+      3,
+      "SearchAdHunter"
     );
+    this.browser = browser;
+    return browser;
   }
 
   async close(): Promise<void> {
-    await BrowserManagerService.closeBrowser(this.browser);
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.closeBrowser(browser);
   }
 
   async cancel(): Promise<void> {
     console.warn("Cancelling SearchAdHunter browser...");
-    await BrowserManagerService.cancelBrowser(this.browser, "SearchAdHunter");
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.cancelBrowser(browser, "SearchAdHunter");
   }
 
   async huntSearchAds() {
@@ -65,27 +50,39 @@ export class SearchAdHunter {
   }
 
   private async huntSearchAdsInternal() {
-    await this.ensureBrowserIsHealthy();
+    let browser: Browser;
+    try {
+      browser = await this.launchBrowser();
+    } catch (error) {
+      console.error("Browser failed to launch - search ad hunter failed:", error);
+      await logHunterEvent("search", "error", `Browser launch failed: ${error}`);
+      return false;
+    }
 
-    if (this.browser == null || !this.browser.isConnected()) {
+    if (!browser.isConnected()) {
+      await this.close();
       console.error(
-        "Browser has not been initialized or crashed - search ad hunter failed"
+        "Browser disconnected immediately - search ad hunter failed"
       );
       await logHunterEvent("search", "error", "Browser not initialized or crashed");
       return false;
     }
 
-    const context = await this.browser.newContext({
-      proxy: await parseProxy("hunter"),
-      viewport: null,
-    });
-
-    // not spoofing chrome on windows because that breaks ad load
-    const page = await context.newPage();
     const searchUrl = this.generateSearchUrl();
     await logHunterEvent("search", "cycle_start", `Starting search ad hunt`, { search_url: searchUrl });
 
+    let context: Awaited<ReturnType<Browser["newContext"]>> | null = null;
+    let page: Awaited<ReturnType<Awaited<ReturnType<Browser["newContext"]>>["newPage"]>> | null = null;
+    let uniqueAdContainers: Array<{ text: string; mainLink: string | null }> = [];
+
     try {
+      context = await browser.newContext({
+        proxy: await parseProxy("hunter"),
+        viewport: null,
+      });
+
+      // not spoofing chrome on windows because that breaks ad load
+      page = await context.newPage();
       await blockGoogleAnalytics(page);
       await page.goto(searchUrl);
 
@@ -177,7 +174,7 @@ export class SearchAdHunter {
       );
 
       // Deduplicate by mainLink using a Set
-      const uniqueAdContainers = Array.from(
+      uniqueAdContainers = Array.from(
         new Map(
           adContainers
             .filter((ad) => ad.mainLink) // Remove ads without links first
@@ -194,8 +191,18 @@ export class SearchAdHunter {
         unique_after_dedup: uniqueAdContainers.length,
         search_url: searchUrl
       });
+    } catch (error) {
+      console.log(`Error while hunting for scams in search ads: ${error}`);
+      await logHunterEvent("search", "error", `Error during search ad hunt: ${error}`, { search_url: searchUrl });
+      return false;
+    } finally {
+      await page?.close().catch(() => {});
+      await context?.close().catch(() => {});
+      await this.close();
+    }
 
-      // Process ads using the deduplicated list
+    try {
+      // Process ads using the deduplicated list (search browser is already closed)
       const BATCH_SIZE = 5;
       let successCount = 0;
       let failCount = 0;
@@ -254,12 +261,9 @@ export class SearchAdHunter {
       });
       return true;
     } catch (error) {
-      console.log(`Error while hunting for scams in search ads: ${error}`);
-      await logHunterEvent("search", "error", `Error during search ad hunt: ${error}`, { search_url: searchUrl });
+      console.log(`Error while processing search ads: ${error}`);
+      await logHunterEvent("search", "error", `Error during search ad processing: ${error}`, { search_url: searchUrl });
       return false;
-    } finally {
-      await page.close();
-      await context.close();
     }
   }
 

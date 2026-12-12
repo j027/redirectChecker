@@ -1,11 +1,9 @@
-import { Browser } from "patchright";
 import { hunterService } from "./hunterService.js";
 import crypto from "crypto";
 import { aiClassifierService } from "./aiClassifierService.js";
 import { decisionModelService } from "./decisionModelService.js";
 import pool from "../dbPool.js";
 import { sendAlert, sendCloakerAddedAlert } from "./alertService.js";
-import { BrowserManagerService } from "./browserManagerService.js";
 import { decideScam } from "./scamDecision.js";
 import fs from "fs/promises";
 import path from "path";
@@ -19,51 +17,18 @@ import {
 } from "./typosquatPoolService.js";
 
 export class TyposquatHunter {
-  private browser: Browser | null = null;
-  private browserInitializing: boolean = false;
   private typosquatDomains: string[] = [];
 
   async init(): Promise<void> {
     await this.loadTyposquats();
-    await this.ensureBrowserIsHealthy();
-  }
-
-  async restartBrowser(): Promise<void> {
-    console.log("Restarting TyposquatHunter browser...");
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(this.browser, false);
-    } finally {
-      this.browserInitializing = false;
-    }
-  }
-
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          await BrowserManagerService.closeBrowser(this.browser);
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("TyposquatHunter initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
-      }
-    );
   }
 
   async close(): Promise<void> {
-    await BrowserManagerService.closeBrowser(this.browser);
-    this.browser = null;
+    // TyposquatHunter delegates browser work to hunterService.processAd().
   }
 
   async cancel(): Promise<void> {
-    console.warn("Cancelling TyposquatHunter browser...");
-    await BrowserManagerService.cancelBrowser(this.browser, "TyposquatHunter");
-    this.browser = null;
+    // Browser cancellation is handled by hunterService.cancel().
   }
 
   private async loadTyposquats(): Promise<void> {
@@ -126,16 +91,6 @@ export class TyposquatHunter {
   }
 
   private async huntTyposquatInternal() {
-    await this.ensureBrowserIsHealthy();
-
-    if (this.browser == null || !this.browser.isConnected()) {
-      console.error(
-        "Browser has not been initialized or crashed - typosquat hunter failed"
-      );
-      await logHunterEvent("typosquat", "error", "Browser not initialized or crashed");
-      return null;
-    }
-
     const selection = await this.getNextTyposquatSelection();
     const typosquat = this.toTyposquatUrl(selection.domain);
     const context = selection.context;

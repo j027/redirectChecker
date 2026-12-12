@@ -731,51 +731,33 @@ export function findTaboolaCloakerCandidate(
 
 export class TaboolaHunter {
   private browser: Browser | null = null;
-  private browserInitializing = false;
 
   async init(): Promise<void> {
-    await this.ensureBrowserIsHealthy();
+    // Browser is launched lazily per hunt; Yahoo session persists on disk.
   }
 
-  async restartBrowser(): Promise<void> {
-    console.log("Restarting TaboolaHunter browser...");
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(
-        this.browser,
-        false
-      );
-    } finally {
-      this.browserInitializing = false;
-    }
-  }
-
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          await BrowserManagerService.closeBrowser(this.browser);
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("TaboolaHunter initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
-      }
+  private async launchBrowser(): Promise<Browser> {
+    await this.close();
+    const browser = await BrowserManagerService.createBrowserWithRetry(
+      false,
+      3,
+      "TaboolaHunter"
     );
+    this.browser = browser;
+    return browser;
   }
 
   async close(): Promise<void> {
-    await BrowserManagerService.closeBrowser(this.browser);
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.closeBrowser(browser);
   }
 
   async cancel(): Promise<void> {
     console.warn("Cancelling TaboolaHunter browser...");
-    await BrowserManagerService.cancelBrowser(this.browser, "TaboolaHunter");
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.cancelBrowser(browser, "TaboolaHunter");
   }
 
   async huntTaboolaAds(
@@ -787,30 +769,41 @@ export class TaboolaHunter {
   private async huntTaboolaAdsInternal(
     options: TaboolaHuntOptions
   ): Promise<TaboolaHuntResult> {
-    await this.ensureBrowserIsHealthy();
+    let browser: Browser;
+    try {
+      browser = await this.launchBrowser();
+    } catch (error) {
+      console.error("Browser failed to launch - Taboola hunter failed:", error);
+      await logHunterEvent("taboola", "error", `Browser launch failed: ${error}`);
+      return { status: "failed", target: "yahoo_mail", reason: "browser unavailable" };
+    }
 
-    if (this.browser == null || !this.browser.isConnected()) {
+    if (!browser.isConnected()) {
+      await this.close();
       console.error(
-        "Browser has not been initialized or crashed - Taboola hunter failed"
+        "Browser disconnected immediately - Taboola hunter failed"
       );
       await logHunterEvent("taboola", "error", "Browser not initialized or crashed");
       return { status: "failed", target: "yahoo_mail", reason: "browser unavailable" };
     }
 
     const captureWindowMs = options.captureWindowMs ?? CAPTURE_WINDOW_MS;
-    const context = await this.browser.newContext({
-      proxy: await parseProxy("hunter"),
-      storageState: await this.loadStoredSession(),
-      viewport: null,
-    });
-    const page = await context.newPage();
     const captures: TaboolaAuctionCapture[] = [];
+    let context: BrowserContext | null = null;
+    let page: Page | null = null;
 
     const onResponse = (response: Response) => {
       void this.captureAuctionResponse(response, captures);
     };
 
     try {
+      context = await browser.newContext({
+        proxy: await parseProxy("hunter"),
+        storageState: await this.loadStoredSession(),
+        viewport: null,
+      });
+      page = await context.newPage();
+
       await spoofWindowsChrome(context, page);
       await blockGoogleAnalytics(page);
       page.on("response", onResponse);
@@ -925,16 +918,19 @@ export class TaboolaHunter {
     } catch (error) {
       console.error(`Taboola hunter error: ${error}`);
       await logHunterEvent("taboola", "error", `Hunt failed: ${error}`);
-      await this.takeFailureScreenshot(page, "taboola_hunt_failure");
+      if (page != null) {
+        await this.takeFailureScreenshot(page, "taboola_hunt_failure");
+      }
       return {
         status: "failed",
         target: "yahoo_mail",
         reason: String(error),
       };
     } finally {
-      page.off("response", onResponse);
-      await page.close().catch(() => {});
-      await context.close().catch(() => {});
+      page?.off("response", onResponse);
+      await page?.close().catch(() => {});
+      await context?.close().catch(() => {});
+      await this.close();
     }
   }
 

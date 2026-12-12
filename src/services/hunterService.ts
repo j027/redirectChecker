@@ -51,14 +51,14 @@ export const taboolaHunter = new TaboolaHunter();
 
 export class HunterService {
   private browser: Browser | null = null;
+  private launchPromise: Promise<Browser> | null = null;
   private isHeadless: boolean = false;
-  private browserInitializing: boolean = false;
 
   async init(headless = false, huntersToInit: HunterName[] = [...HUNTER_NAMES]) {
     this.isHeadless = headless;
-    await this.ensureBrowserIsHealthy();
-    
-    // Initialize only the requested hunters
+
+    // Initialize only non-browser state (target lists, etc.) for requested hunters.
+    // Browsers are launched lazily per hunt and closed immediately afterward.
     if (huntersToInit.includes("search")) {
       await searchAdHunter.init();
     }
@@ -86,19 +86,14 @@ export class HunterService {
   }
 
   /**
-   * Force restart the browser to clear any lingering state
+   * Closes only the shared ad-processing browser without closing individual
+   * hunter instances. Called between hunters and at the end of each cycle.
    */
-  public async restartBrowser(): Promise<void> {
-    console.log("Restarting hunter service browser...");
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(
-        this.browser,
-        this.isHeadless
-      );
-    } finally {
-      this.browserInitializing = false;
-    }
+  public async closeProcessorBrowser(): Promise<void> {
+    this.launchPromise = null;
+    const browser = this.browser;
+    this.browser = null;
+    await BrowserManagerService.closeBrowser(browser);
   }
 
   /**
@@ -107,34 +102,37 @@ export class HunterService {
    */
   public async cancel(): Promise<void> {
     console.warn("Cancelling hunter service browser...");
+    this.launchPromise = null;
+    const browser = this.browser;
+    this.browser = null;
     await BrowserManagerService.cancelBrowser(
-      this.browser,
+      browser,
       "HunterService"
     );
-    this.browser = null;
   }
 
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
+  private async ensureProcessorBrowser(): Promise<Browser> {
+    if (this.browser != null && this.browser.isConnected()) {
+      return this.browser;
+    }
 
-          // Close existing browser if any
-          await BrowserManagerService.closeBrowser(this.browser);
+    if (this.launchPromise == null) {
+      this.launchPromise = (async () => {
+        await BrowserManagerService.closeBrowser(this.browser);
+        this.browser = null;
+        const browser = await BrowserManagerService.createBrowserWithRetry(
+          this.isHeadless,
+          3,
+          "HunterService"
+        );
+        this.browser = browser;
+        return browser;
+      })().finally(() => {
+        this.launchPromise = null;
+      });
+    }
 
-          // Create new browser
-          this.browser = await BrowserManagerService.createBrowser(
-            this.isHeadless
-          );
-          console.log("Hunter service initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
-      }
-    );
+    return await this.launchPromise;
   }
 
   // Legacy methods that delegate to individual hunters (kept for backward compatibility)
@@ -175,28 +173,39 @@ export class HunterService {
     referer?: string,
     options: { context?: BrowserContext } = {}
   ): Promise<ProcessAdResult | null> {
-    await this.ensureBrowserIsHealthy();
-
-    if (this.browser == null || !this.browser.isConnected()) {
-      console.error(
-        "Browser has not been initialized or has crashed - ad hunter processor failed"
-      );
-      return null;
-    }
-
     // Create signal service for this ad processing
     const signalService = createSignalService();
 
     // Hunters can pass an existing context when the click URL is bound to a
     // logged-in session (for example, a Yahoo Mail ad click). In that case the
-    // caller owns the context and it must not be closed here.
+    // caller owns the context and we must not launch an unused processor browser.
     const ownsContext = options.context == null;
-    const context =
-      options.context ??
-      (await this.browser.newContext({
+    let context: BrowserContext;
+    if (options.context != null) {
+      context = options.context;
+    } else {
+      let browser: Browser;
+      try {
+        browser = await this.ensureProcessorBrowser();
+      } catch (error) {
+        console.error(
+          `Failed to launch ad hunter processor browser: ${error}`
+        );
+        return null;
+      }
+
+      if (!browser.isConnected()) {
+        console.error(
+          "Browser has not been initialized or has crashed - ad hunter processor failed"
+        );
+        return null;
+      }
+
+      context = await browser.newContext({
         proxy: await parseProxy("hunter"),
         viewport: null,
-      }));
+      });
+    }
 
     const page = await context.newPage();
     let screenshot: Buffer | null = null;
@@ -506,10 +515,7 @@ export class HunterService {
   }
 
   async close() {
-    if (this.browser) {
-      await this.browser.close();
-      this.browser = null;
-    }
+    await this.closeProcessorBrowser();
     
     // Close all individual hunters
     await searchAdHunter.close();

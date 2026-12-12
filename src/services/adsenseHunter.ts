@@ -496,51 +496,33 @@ export async function waitForSlotFill(
 
 export class AdsenseHunter {
   private browser: Browser | null = null;
-  private browserInitializing: boolean = false;
 
   async init(): Promise<void> {
-    await this.ensureBrowserIsHealthy();
+    // Browser is launched lazily per hunt and closed once ad links are extracted.
   }
 
-  async restartBrowser(): Promise<void> {
-    console.log("Restarting AdsenseHunter browser...");
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(
-        this.browser,
-        false,
-      );
-    } finally {
-      this.browserInitializing = false;
-    }
-  }
-
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          await BrowserManagerService.closeBrowser(this.browser);
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("AdsenseHunter initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
-      },
+  private async launchBrowser(): Promise<Browser> {
+    await this.close();
+    const browser = await BrowserManagerService.createBrowserWithRetry(
+      false,
+      3,
+      "AdsenseHunter",
     );
+    this.browser = browser;
+    return browser;
   }
 
   async close(): Promise<void> {
-    await BrowserManagerService.closeBrowser(this.browser);
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.closeBrowser(browser);
   }
 
   async cancel(): Promise<void> {
     console.warn("Cancelling AdsenseHunter browser...");
-    await BrowserManagerService.cancelBrowser(this.browser, "AdsenseHunter");
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.cancelBrowser(browser, "AdsenseHunter");
   }
 
   async huntAdsenseAds(options: AdsenseHuntOptions = {}) {
@@ -568,10 +550,18 @@ export class AdsenseHunter {
     const target = await this.pickTarget(options.target);
     const maxAds = options.maxAds ?? MAX_ADS_PER_CYCLE;
 
-    await this.ensureBrowserIsHealthy();
+    let browser: Browser;
+    try {
+      browser = await this.launchBrowser();
+    } catch (error) {
+      console.error("Browser failed to launch - adsense hunter failed:", error);
+      await logHunterEvent("adsense", "error", `Browser launch failed: ${error}`);
+      return { status: "failed", target: target.name, reason: "browser unavailable" };
+    }
 
-    if (this.browser == null || !this.browser.isConnected()) {
-      console.error("Browser has not been initialized or crashed - adsense hunter failed");
+    if (!browser.isConnected()) {
+      await this.close();
+      console.error("Browser disconnected immediately - adsense hunter failed");
       await logHunterEvent("adsense", "error", "Browser not initialized or crashed");
       return { status: "failed", target: target.name, reason: "browser unavailable" };
     }
@@ -579,15 +569,18 @@ export class AdsenseHunter {
     let links: ExtractedAdLink[] = [];
 
     // Phase 1: Load the publisher page, extract ad links, and immediately close
-    // the publisher page/context so heavy ad iframes stop consuming CPU/RAM/GPU
-    // before hunterService.processAd() runs.
-    const context = await this.browser.newContext({
-      proxy: await parseProxy("hunter"),
-      viewport: null,
-    });
-    const page = await context.newPage();
+    // the publisher page/context AND browser so heavy ad iframes stop consuming
+    // CPU/RAM/GPU before hunterService.processAd() launches its processor browser.
+    let context: Awaited<ReturnType<Browser["newContext"]>> | null = null;
+    let page: Page | null = null;
 
     try {
+      context = await browser.newContext({
+        proxy: await parseProxy("hunter"),
+        viewport: null,
+      });
+      page = await context.newPage();
+
       await spoofWindowsChrome(context, page);
       await blockGoogleAnalytics(page);
 
@@ -629,8 +622,9 @@ export class AdsenseHunter {
       });
       return { status: "failed", target: target.name, reason: String(error) };
     } finally {
-      await page.close().catch(() => undefined);
-      await context.close().catch(() => undefined);
+      await page?.close().catch(() => undefined);
+      await context?.close().catch(() => undefined);
+      await this.close();
     }
 
     try {

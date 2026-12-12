@@ -117,58 +117,39 @@ async function waitForUrlCommit(page: Page, timeoutMs: number): Promise<string> 
 
 export class PopunderHunter {
   private browser: Browser | null = null;
-  private browserInitializing: boolean = false;
   private fileTargets: PopunderTarget[] = [];
 
   constructor(private readonly hunterConfig: PopunderHunterConfig) {}
 
   async init(): Promise<void> {
     await this.loadTargetsFromFile();
-    await this.ensureBrowserIsHealthy();
   }
 
-  async restartBrowser(): Promise<void> {
-    console.log(`Restarting ${this.hunterConfig.displayName}Hunter browser...`);
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(
-        this.browser,
-        false,
-      );
-    } finally {
-      this.browserInitializing = false;
-    }
-  }
-
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          await BrowserManagerService.closeBrowser(this.browser);
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log(`${this.hunterConfig.displayName}Hunter initialized new browser`);
-        } finally {
-          this.browserInitializing = false;
-        }
-      },
+  private async launchBrowser(): Promise<Browser> {
+    await this.close();
+    const browser = await BrowserManagerService.createBrowserWithRetry(
+      false,
+      3,
+      `${this.hunterConfig.displayName}Hunter`,
     );
+    this.browser = browser;
+    return browser;
   }
 
   async close(): Promise<void> {
-    await BrowserManagerService.closeBrowser(this.browser);
+    const browser = this.browser;
     this.browser = null;
+    await BrowserManagerService.closeBrowser(browser);
   }
 
   async cancel(): Promise<void> {
     console.warn(`Cancelling ${this.hunterConfig.displayName}Hunter browser...`);
+    const browser = this.browser;
+    this.browser = null;
     await BrowserManagerService.cancelBrowser(
-      this.browser,
+      browser,
       `${this.hunterConfig.displayName}Hunter`,
     );
-    this.browser = null;
   }
 
   private async loadTargetsFromFile(): Promise<PopunderTarget[]> {
@@ -339,7 +320,6 @@ export class PopunderHunter {
     options: PopunderHuntOptions,
   ): Promise<PopunderHuntResult> {
     const { hunterType, displayName, targetsFile } = this.hunterConfig;
-    await this.ensureBrowserIsHealthy();
 
     const target = await this.pickTarget(options.target);
     if (target == null) {
@@ -367,9 +347,33 @@ export class PopunderHunter {
       options.triggerOnHomepage ?? target.triggerOnHomepage ?? false;
     const dryRun = options.dryRun ?? false;
 
-    if (this.browser == null || !this.browser.isConnected()) {
+    let browser: Browser;
+    try {
+      browser = await this.launchBrowser();
+    } catch (error) {
       console.error(
-        `Browser has not been initialized or crashed - ${displayName} hunter failed`,
+        `Browser failed to launch - ${displayName} hunter failed:`,
+        error,
+      );
+      await logHunterEvent(
+        hunterType,
+        "error",
+        `Browser launch failed: ${error}`,
+      );
+      return {
+        status: "failed",
+        target: target.name,
+        url: target.url,
+        popupsCaptured: 0,
+        ads: [],
+        reason: "browser unavailable",
+      };
+    }
+
+    if (!browser.isConnected()) {
+      await this.close();
+      console.error(
+        `Browser disconnected immediately - ${displayName} hunter failed`,
       );
       await logHunterEvent(
         hunterType,
@@ -391,19 +395,22 @@ export class PopunderHunter {
       target: target.name,
     });
 
-    const context = await this.browser.newContext({
-      proxy: await parseProxy("hunter"),
-      viewport: null,
-    });
-
-    let activePage = await context.newPage();
-    const userAgent = await activePage.evaluate(() => navigator.userAgent);
     const popupPromises: Promise<void>[] = [];
     const capturedAds: PopunderCapturedAd[] = [];
     const handledPages = new WeakSet<Page>();
     let popupsCaptured = 0;
+    let context: Awaited<ReturnType<Browser["newContext"]>> | null = null;
+    let activePage: Page | null = null;
 
     try {
+      context = await browser.newContext({
+        proxy: await parseProxy("hunter"),
+        viewport: null,
+      });
+
+      activePage = await context.newPage();
+      const userAgent = await activePage.evaluate(() => navigator.userAgent);
+
       await spoofWindowsChrome(context, activePage);
       await blockGoogleAnalytics(activePage);
       await blockMailtoLinks(activePage);
@@ -461,6 +468,7 @@ export class PopunderHunter {
               POPUP_URL_SETTLE_MS,
             );
             const currentOriginal = activePage;
+            if (currentOriginal == null) return;
             const currentOriginalUrl = currentOriginal.isClosed()
               ? ""
               : currentOriginal.url();
@@ -510,9 +518,11 @@ export class PopunderHunter {
             popupsCaptured += 1;
             activePage = newPage;
 
-            await spoofWindowsChrome(context, activePage, userAgent).catch(
-              () => undefined,
-            );
+            if (context != null) {
+              await spoofWindowsChrome(context, activePage, userAgent).catch(
+                () => undefined,
+              );
+            }
             await blockGoogleAnalytics(activePage).catch(() => undefined);
             await blockMailtoLinks(activePage).catch(() => undefined);
 
@@ -559,8 +569,9 @@ export class PopunderHunter {
       };
     } finally {
       await Promise.allSettled(popupPromises);
-      await activePage.close().catch(() => undefined);
-      await context.close().catch(() => undefined);
+      await activePage?.close().catch(() => undefined);
+      await context?.close().catch(() => undefined);
+      await this.close();
     }
 
     await logHunterEvent(hunterType, "cycle_end", `${displayName} hunt complete`, {

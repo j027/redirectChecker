@@ -65,6 +65,38 @@ export class BrowserManagerService {
   }
 
   /**
+   * Launches a fresh ephemeral browser with bounded retries. Used by hunters
+   * that create a browser at the start of a hunt and close it in finally, so
+   * they never need idle health-check probes or restart loops.
+   */
+  static async createBrowserWithRetry(
+    isHeadless: boolean = false,
+    maxRetries: number = 3,
+    label: string = "Browser"
+  ): Promise<Browser> {
+    let lastError: Error | null = null;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        console.log(`Launching ${label} browser (attempt ${attempt}/${maxRetries})...`);
+        return await BrowserManagerService.createBrowser(isHeadless);
+      } catch (error) {
+        lastError = error as Error;
+        console.error(`${label} browser launch attempt ${attempt} failed:`, error);
+
+        if (attempt < maxRetries) {
+          console.log("Waiting 2 seconds before retry...");
+          await setTimeoutPromise(2000);
+        }
+      }
+    }
+
+    throw new Error(
+      `Failed to launch ${label} browser after ${maxRetries} attempts. Last error: ${lastError?.message}`
+    );
+  }
+
+  /**
    * Base method for ensuring a browser is healthy
    * To be used by services managing their own browser instance
    * @param browser Current browser instance

@@ -1,22 +1,32 @@
-import type { AdSpyGlassTargetConfig } from "../config.js";
+import type { PopunderTargetConfig } from "../config.js";
 
 export type PopunderNetwork = "adspyglass" | "exoclick";
 
-export interface AdSpyGlassTarget {
+export interface PopunderTarget {
   name: string;
   url: string;
   videoLinkSelector?: string;
   clickSelector?: string;
   maxClicks: number;
   maxPopups: number;
+  triggerOnHomepage?: boolean;
 }
 
-export const DEFAULT_ADSPYGLASS_MAX_CLICKS = 5;
-export const DEFAULT_ADSPYGLASS_MAX_POPUPS = 3;
+export type AdSpyGlassTarget = PopunderTarget;
 
-export const FALLBACK_ADSPYGLASS_TARGETS: AdSpyGlassTargetConfig[] = [
+export const DEFAULT_POPUNDER_MAX_CLICKS = 5;
+export const DEFAULT_POPUNDER_MAX_POPUPS = 3;
+export const DEFAULT_ADSPYGLASS_MAX_CLICKS = DEFAULT_POPUNDER_MAX_CLICKS;
+export const DEFAULT_ADSPYGLASS_MAX_POPUPS = DEFAULT_POPUNDER_MAX_POPUPS;
+
+export const FALLBACK_ADSPYGLASS_TARGETS: PopunderTargetConfig[] = [
   "https://reallifecam.to/",
   "https://camcaps.tv/",
+];
+
+export const FALLBACK_EXOCLICK_TARGETS: PopunderTargetConfig[] = [
+  "https://wilfmovies.com/",
+  "https://toongod.cc/",
 ];
 
 export type PopupClassification =
@@ -114,7 +124,9 @@ const EXOCLICK_MARKERS: { label: string; pattern: RegExp }[] = [
   { label: "realsrv.com", pattern: /\brealsrv\.com\b/i },
   { label: "pemsrv.com", pattern: /\bpemsrv\.com\b/i },
   { label: "exdynsrv.com", pattern: /\bexdynsrv\.com\b/i },
+  { label: "popunder1000", pattern: /\bpopunder1000\.js\b/i },
   { label: "adsbyexoclick", pattern: /\badsbyexoclick\b/i },
+  { label: "eas6a97888e", pattern: /\beas6a97888e\w*\b/i },
 ];
 
 export interface PopunderNetworkDetection {
@@ -147,42 +159,47 @@ export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
   };
 }
 
-export function createAdSpyGlassTarget(
-  entry: AdSpyGlassTargetConfig,
-): AdSpyGlassTarget {
+export function createPopunderTarget(
+  entry: PopunderTargetConfig,
+): PopunderTarget {
   if (typeof entry === "string") {
     const trimmed = entry.trim();
     const host = new URL(trimmed).hostname.replace(/^www\./i, "").toLowerCase();
     return {
       name: host,
       url: trimmed,
-      maxClicks: DEFAULT_ADSPYGLASS_MAX_CLICKS,
-      maxPopups: DEFAULT_ADSPYGLASS_MAX_POPUPS,
+      maxClicks: DEFAULT_POPUNDER_MAX_CLICKS,
+      maxPopups: DEFAULT_POPUNDER_MAX_POPUPS,
     };
   }
 
   const trimmed = entry.url.trim();
   const host = new URL(trimmed).hostname.replace(/^www\./i, "").toLowerCase();
-  return {
+  const target: PopunderTarget = {
     name: entry.name?.trim() || host,
     url: trimmed,
     videoLinkSelector: entry.videoLinkSelector,
     clickSelector: entry.clickSelector,
-    maxClicks: entry.maxClicks ?? DEFAULT_ADSPYGLASS_MAX_CLICKS,
-    maxPopups: entry.maxPopups ?? DEFAULT_ADSPYGLASS_MAX_POPUPS,
+    maxClicks: entry.maxClicks ?? DEFAULT_POPUNDER_MAX_CLICKS,
+    maxPopups: entry.maxPopups ?? DEFAULT_POPUNDER_MAX_POPUPS,
   };
+  if (entry.triggerOnHomepage !== undefined) {
+    target.triggerOnHomepage = entry.triggerOnHomepage;
+  }
+  return target;
 }
 
-export function resolveAdSpyGlassTargets(
-  entries?: AdSpyGlassTargetConfig[],
-): AdSpyGlassTarget[] {
+export function resolvePopunderTargets(
+  entries?: PopunderTargetConfig[],
+  fallbackTargets: PopunderTargetConfig[] = [],
+): PopunderTarget[] {
   const source =
-    entries && entries.length > 0 ? entries : FALLBACK_ADSPYGLASS_TARGETS;
+    entries && entries.length > 0 ? entries : fallbackTargets;
   const seen = new Set<string>();
-  const resolved: AdSpyGlassTarget[] = [];
+  const resolved: PopunderTarget[] = [];
 
   for (const entry of source) {
-    const target = createAdSpyGlassTarget(entry);
+    const target = createPopunderTarget(entry);
     const key = target.url.toLowerCase().replace(/\/+$/, "");
     if (seen.has(key)) continue;
     seen.add(key);
@@ -190,4 +207,16 @@ export function resolveAdSpyGlassTargets(
   }
 
   return resolved;
+}
+
+export function createAdSpyGlassTarget(
+  entry: PopunderTargetConfig,
+): AdSpyGlassTarget {
+  return createPopunderTarget(entry);
+}
+
+export function resolveAdSpyGlassTargets(
+  entries?: PopunderTargetConfig[],
+): AdSpyGlassTarget[] {
+  return resolvePopunderTargets(entries, FALLBACK_ADSPYGLASS_TARGETS);
 }

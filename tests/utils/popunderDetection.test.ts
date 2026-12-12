@@ -2,13 +2,20 @@ import { describe, expect, it } from "vitest";
 import {
   classifyPopupTarget,
   createAdSpyGlassTarget,
+  createPopunderTarget,
   DEFAULT_ADSPYGLASS_MAX_CLICKS,
   DEFAULT_ADSPYGLASS_MAX_POPUPS,
   detectPopunderNetworks,
   FALLBACK_ADSPYGLASS_TARGETS,
   resolveAdSpyGlassTargets,
+  resolvePopunderTargets,
 } from "../../src/utils/popunderDetection.js";
-import { validateAdSpyGlassTargets } from "../../src/config.js";
+import {
+  isHunterEnabled,
+  validateAdSpyGlassTargets,
+  validatePopunderTargets,
+  type Config,
+} from "../../src/config.js";
 
 describe("classifyPopupTarget", () => {
   it("classifies a classic popunder (new tab leaves publisher)", () => {
@@ -136,5 +143,46 @@ describe("AdSpyGlass target resolution and validation", () => {
     expect(() =>
       validateAdSpyGlassTargets([{ url: "https://ok.test/", maxPopups: -1 }]),
     ).toThrow(/maxPopups/);
+  });
+
+  it("supports exoclickTargets validation, triggerOnHomepage, and default-disabled opt-in", () => {
+    expect(() =>
+      validatePopunderTargets(
+        [
+          "https://exo-site.test/",
+          {
+            url: "https://homepage-pop.test/",
+            triggerOnHomepage: true,
+            maxClicks: 2,
+            maxPopups: 1,
+          },
+        ],
+        "exoclickTargets",
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validatePopunderTargets(
+        [{ url: "https://ok.test/", triggerOnHomepage: "yes" }],
+        "exoclickTargets",
+      ),
+    ).toThrow(/exoclickTargets\[0\]\.triggerOnHomepage/);
+
+    const resolved = resolvePopunderTargets([
+      { url: "https://homepage-pop.test/", triggerOnHomepage: true },
+    ]);
+    expect(resolved[0]).toEqual(
+      createPopunderTarget({
+        url: "https://homepage-pop.test/",
+        triggerOnHomepage: true,
+      }),
+    );
+    expect(resolved[0].triggerOnHomepage).toBe(true);
+
+    const minimalConfig = {} as Config;
+    expect(isHunterEnabled(minimalConfig, "exoclick")).toBe(false);
+    expect(
+      isHunterEnabled({ hunters: { exoclick: true } } as Config, "exoclick"),
+    ).toBe(true);
   });
 });

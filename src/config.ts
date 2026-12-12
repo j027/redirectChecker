@@ -13,6 +13,7 @@ export const HUNTER_NAMES = [
   "typosquat",
   "pornhub",
   "adspyglass",
+  "exoclick",
   "adsense",
   "taboola",
 ] as const;
@@ -33,7 +34,7 @@ export type AdsenseTargetConfig =
       postFillSettleMs?: number;
     };
 
-export type AdSpyGlassTargetConfig =
+export type PopunderTargetConfig =
   | string
   | {
       name?: string;
@@ -42,7 +43,14 @@ export type AdSpyGlassTargetConfig =
       clickSelector?: string;
       maxClicks?: number;
       maxPopups?: number;
+      /**
+       * When true, stay on the landing URL and attach the popup listener before
+       * clicking a video thumbnail/link (useful for first-click homepage popunders).
+       */
+      triggerOnHomepage?: boolean;
     };
+
+export type AdSpyGlassTargetConfig = PopunderTargetConfig;
 
 export interface DecisionModelActions {
   /** Allow a strong target verdict to rescue a non-scam page. */
@@ -135,7 +143,11 @@ export type Config = {
   /**
    * Optional publisher target URLs/configs overriding adspyglass.json.
    */
-  adspyglassTargets?: AdSpyGlassTargetConfig[];
+  adspyglassTargets?: PopunderTargetConfig[];
+  /**
+   * Optional publisher target URLs/configs overriding exoclick.json.
+   */
+  exoclickTargets?: PopunderTargetConfig[];
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -306,7 +318,11 @@ export async function readConfig(): Promise<Config> {
   }
 
   if (config.adspyglassTargets !== undefined) {
-    validateAdSpyGlassTargets(config.adspyglassTargets);
+    validatePopunderTargets(config.adspyglassTargets, "adspyglassTargets");
+  }
+
+  if (config.exoclickTargets !== undefined) {
+    validatePopunderTargets(config.exoclickTargets, "exoclickTargets");
   }
 
   return config;
@@ -372,9 +388,12 @@ export function validateAdsenseTargets(targets: unknown): void {
   }
 }
 
-export function validateAdSpyGlassTargets(targets: unknown): void {
+export function validatePopunderTargets(
+  targets: unknown,
+  configKey: string = "adspyglassTargets",
+): void {
   if (!Array.isArray(targets)) {
-    throw new Error("config.json adspyglassTargets must be an array.");
+    throw new Error(`config.json ${configKey} must be an array.`);
   }
 
   for (let i = 0; i < targets.length; i++) {
@@ -388,7 +407,7 @@ export function validateAdSpyGlassTargets(targets: unknown): void {
 
     if (typeof urlStr !== "string" || urlStr.trim() === "") {
       throw new Error(
-        `config.json adspyglassTargets[${i}] must be a URL string or an object with a non-empty "url".`
+        `config.json ${configKey}[${i}] must be a URL string or an object with a non-empty "url".`
       );
     }
 
@@ -397,13 +416,13 @@ export function validateAdSpyGlassTargets(targets: unknown): void {
       parsed = new URL(urlStr.trim());
     } catch {
       throw new Error(
-        `config.json adspyglassTargets[${i}] has invalid URL "${urlStr}".`
+        `config.json ${configKey}[${i}] has invalid URL "${urlStr}".`
       );
     }
 
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error(
-        `config.json adspyglassTargets[${i}] URL must use http or https.`
+        `config.json ${configKey}[${i}] URL must use http or https.`
       );
     }
 
@@ -414,7 +433,7 @@ export function validateAdSpyGlassTargets(targets: unknown): void {
         (!Number.isInteger(obj.maxClicks) || (obj.maxClicks as number) <= 0)
       ) {
         throw new Error(
-          `config.json adspyglassTargets[${i}].maxClicks must be a positive integer.`
+          `config.json ${configKey}[${i}].maxClicks must be a positive integer.`
         );
       }
       if (
@@ -422,11 +441,23 @@ export function validateAdSpyGlassTargets(targets: unknown): void {
         (!Number.isInteger(obj.maxPopups) || (obj.maxPopups as number) <= 0)
       ) {
         throw new Error(
-          `config.json adspyglassTargets[${i}].maxPopups must be a positive integer.`
+          `config.json ${configKey}[${i}].maxPopups must be a positive integer.`
+        );
+      }
+      if (
+        obj.triggerOnHomepage !== undefined &&
+        typeof obj.triggerOnHomepage !== "boolean"
+      ) {
+        throw new Error(
+          `config.json ${configKey}[${i}].triggerOnHomepage must be a boolean.`
         );
       }
     }
   }
+}
+
+export function validateAdSpyGlassTargets(targets: unknown): void {
+  validatePopunderTargets(targets, "adspyglassTargets");
 }
 
 /**
@@ -434,7 +465,7 @@ export function validateAdSpyGlassTargets(targets: unknown): void {
  * or otherwise change deployment behavior should be added here so existing
  * configs do not start them accidentally.
  */
-const DEFAULT_DISABLED_HUNTERS = new Set<HunterName>(["taboola"]);
+const DEFAULT_DISABLED_HUNTERS = new Set<HunterName>(["taboola", "exoclick"]);
 
 /** A hunter is enabled unless explicitly disabled in config. */
 export function isHunterEnabled(config: Config, hunter: HunterName): boolean {

@@ -48,7 +48,16 @@ const URLSCAN_QUERIES: Record<PopunderNetwork, string[]> = {
     "filename:v2-banner.js",
     "filename:asg_embed.js",
   ],
-  exoclick: ["domain:a.magsrv.com", "domain:syndication.exdynsrv.com"],
+  exoclick: [
+    "domain:s.magsrv.com",
+    "domain:s.pemsrv.com",
+    "domain:s.realsrv.com",
+    "domain:a.pemsrv.com",
+    "domain:a.realsrv.com",
+    "domain:a.magsrv.com",
+    "domain:syndication.exdynsrv.com",
+    "filename:popunder1000.js",
+  ],
 };
 
 const CHALLENGE_PATTERN =
@@ -257,6 +266,7 @@ async function main(): Promise<void> {
   const limit = Number.parseInt(readArg("limit") ?? "60", 10) || 60;
   const verify = hasFlag("verify") || filePath !== undefined;
   const jsonOutput = hasFlag("json");
+  const excludeAdSpyGlass = hasFlag("exclude-adspyglass");
 
   const networks: PopunderNetwork[] =
     networkArg === "adspyglass"
@@ -298,7 +308,9 @@ async function main(): Promise<void> {
     const results = await Promise.all(batch.map(verifyCandidateHtml));
 
     for (const r of results) {
-      const wantsMatch = r.networks.some((n) => networks.includes(n));
+      const wantsMatch =
+        r.networks.some((n) => networks.includes(n)) &&
+        (!excludeAdSpyGlass || !r.networks.includes("adspyglass"));
       if (r.status === "ok" && wantsMatch) {
         const cleanUrl = r.finalUrl
           ? `${new URL(r.finalUrl).origin}/`

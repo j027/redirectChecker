@@ -28,6 +28,7 @@ export const adsCommand: CommandDefinition = {
           { name: "Typosquat", value: "typosquat" },
           { name: "Pornhub", value: "pornhub" },
           { name: "AdSpyGlass", value: "adspyglass" },
+          { name: "ExoClick", value: "exoclick" },
           { name: "AdSense", value: "adsense" },
           { name: "Taboola", value: "taboola" }
         )

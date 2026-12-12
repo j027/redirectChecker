@@ -17,6 +17,7 @@ import { SearchAdHunter } from "./searchAdHunter.js";
 import { TyposquatHunter } from "./typosquatHunter.js";
 import { PornhubAdHunter } from "./pornhubAdHunter.js";
 import { AdSpyGlassHunter } from "./adSpyGlassHunter.js";
+import { ExoClickHunter } from "./exoclickHunter.js";
 import { AdsenseHunter } from "./adsenseHunter.js";
 import { TaboolaHunter } from "./taboolaHunter.js";
 import { createSignalService, DetectedSignals, createEmptySignals } from "./signalService.js";
@@ -42,6 +43,7 @@ export const searchAdHunter = new SearchAdHunter();
 export const typosquatHunter = new TyposquatHunter();
 export const pornhubAdHunter = new PornhubAdHunter();
 export const adSpyGlassHunter = new AdSpyGlassHunter();
+export const exoclickHunter = new ExoClickHunter();
 export const adsenseHunter = new AdsenseHunter();
 export const taboolaHunter = new TaboolaHunter();
 
@@ -66,6 +68,9 @@ export class HunterService {
     }
     if (huntersToInit.includes("adspyglass")) {
       await adSpyGlassHunter.init();
+    }
+    if (huntersToInit.includes("exoclick")) {
+      await exoclickHunter.init();
     }
     if (huntersToInit.includes("adsense")) {
       await adsenseHunter.init();
@@ -142,6 +147,10 @@ export class HunterService {
 
   public async huntAdSpyGlassAds() {
     return await adSpyGlassHunter.huntAdSpyGlassAds();
+  }
+
+  public async huntExoClickAds() {
+    return await exoclickHunter.huntExoClickAds();
   }
 
   public async huntAdsenseAds() {
@@ -498,6 +507,7 @@ export class HunterService {
     await typosquatHunter.close();
     await pornhubAdHunter.close();
     await adSpyGlassHunter.close();
+    await exoclickHunter.close();
     await adsenseHunter.close();
     await taboolaHunter.close();
   }

@@ -21,6 +21,18 @@ export type HunterName = (typeof HUNTER_NAMES)[number];
 
 export type DecisionModelMode = "advisory" | "active";
 
+export type AdsenseTargetConfig =
+  | string
+  | {
+      name?: string;
+      url: string;
+      filledSlotSelector?: string;
+      consentSelector?: string;
+      adFrameSelector?: string;
+      waitUntil?: "load" | "domcontentloaded";
+      postFillSettleMs?: number;
+    };
+
 export interface DecisionModelActions {
   /** Allow a strong target verdict to rescue a non-scam page. */
   rescue?: boolean;
@@ -104,6 +116,11 @@ export type Config = {
    * Defaults to Mon-Fri 8am-8pm ET (60-90s peak, 25-35 min off-peak).
    */
   redirectPacing?: HunterPacingConfig;
+  /**
+   * Optional publisher target URLs/configs for the AdSense hunter.
+   * Accepts plain URL strings or partial target objects; defaults to 123greetings.
+   */
+  adsenseTargets?: AdsenseTargetConfig[];
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -269,7 +286,71 @@ export async function readConfig(): Promise<Config> {
     );
   }
 
+  if (config.adsenseTargets !== undefined) {
+    validateAdsenseTargets(config.adsenseTargets);
+  }
+
   return config;
+}
+
+export function validateAdsenseTargets(targets: unknown): void {
+  if (!Array.isArray(targets)) {
+    throw new Error("config.json adsenseTargets must be an array.");
+  }
+
+  for (let i = 0; i < targets.length; i++) {
+    const entry = targets[i];
+    const urlStr =
+      typeof entry === "string"
+        ? entry
+        : entry !== null && typeof entry === "object"
+          ? (entry as { url?: unknown }).url
+          : undefined;
+
+    if (typeof urlStr !== "string" || urlStr.trim() === "") {
+      throw new Error(
+        `config.json adsenseTargets[${i}] must be a URL string or an object with a non-empty "url".`
+      );
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(urlStr.trim());
+    } catch {
+      throw new Error(
+        `config.json adsenseTargets[${i}] has invalid URL "${urlStr}".`
+      );
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(
+        `config.json adsenseTargets[${i}] URL must use http or https.`
+      );
+    }
+
+    if (typeof entry === "object" && entry !== null) {
+      const obj = entry as Record<string, unknown>;
+      if (
+        obj.waitUntil !== undefined &&
+        obj.waitUntil !== "load" &&
+        obj.waitUntil !== "domcontentloaded"
+      ) {
+        throw new Error(
+          `config.json adsenseTargets[${i}].waitUntil must be "load" or "domcontentloaded".`
+        );
+      }
+      if (
+        obj.postFillSettleMs !== undefined &&
+        (typeof obj.postFillSettleMs !== "number" ||
+          !Number.isFinite(obj.postFillSettleMs) ||
+          obj.postFillSettleMs < 0)
+      ) {
+        throw new Error(
+          `config.json adsenseTargets[${i}].postFillSettleMs must be a non-negative number.`
+        );
+      }
+    }
+  }
 }
 
 /**

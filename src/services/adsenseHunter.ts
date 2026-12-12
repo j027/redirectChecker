@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { Browser, Frame, Page } from "patchright";
+import { readConfig, type AdsenseTargetConfig } from "../config.js";
 import {
   blockGoogleAnalytics,
   parseProxy,
@@ -11,6 +12,7 @@ import {
 } from "../utils/urlUtils.js";
 import { BrowserManagerService } from "./browserManagerService.js";
 import { decideScam } from "./scamDecision.js";
+import { decisionModelService } from "./decisionModelService.js";
 import { logHunterEvent } from "./hunterEventLogger.js";
 import { aiClassifierService } from "./aiClassifierService.js";
 import {
@@ -70,13 +72,81 @@ export const GREETINGS_123_TARGET: AdsenseTarget = {
   postFillSettleMs: 1_500,
 };
 
-/** Default target used by the scheduled hunter. */
+export const GENERIC_GPT_ADSENSE_FILLED_SELECTOR = [
+  "[data-google-query-id]",
+  'ins.adsbygoogle[data-ad-status="filled"]',
+  'iframe[id^="google_ads_iframe_"]',
+  'iframe[name^="google_ads_iframe_"]',
+].join(", ");
+
+export const GENERIC_GPT_ADSENSE_FRAME_SELECTOR = [
+  'iframe[id^="google_ads_iframe_"]',
+  'iframe[name^="google_ads_iframe_"]',
+  "ins.adsbygoogle iframe",
+  "[data-google-query-id] iframe",
+].join(", ");
+
+/** Default target used by the scheduled hunter when adsenseTargets is omitted. */
 export const DEFAULT_ADSENSE_TARGET = GREETINGS_123_TARGET;
+
+export function createAdsenseTarget(entry: AdsenseTargetConfig): AdsenseTarget {
+  if (typeof entry === "string") {
+    const trimmed = entry.trim();
+    const host = new URL(trimmed).hostname.replace(/^www\./i, "").toLowerCase();
+    if (host === "123greetings.com" && (trimmed === GREETINGS_123_TARGET.url || trimmed === "https://www.123greetings.com")) {
+      return GREETINGS_123_TARGET;
+    }
+    return {
+      name: host,
+      url: trimmed,
+      filledSlotSelector: GENERIC_GPT_ADSENSE_FILLED_SELECTOR,
+      adFrameSelector: GENERIC_GPT_ADSENSE_FRAME_SELECTOR,
+      waitUntil: "domcontentloaded",
+      postFillSettleMs: 2_000,
+    };
+  }
+
+  const trimmed = entry.url.trim();
+  const host = new URL(trimmed).hostname.replace(/^www\./i, "").toLowerCase();
+  const isDefaultGreetings =
+    host === "123greetings.com" &&
+    entry.filledSlotSelector === undefined &&
+    entry.adFrameSelector === undefined;
+
+  return {
+    name: entry.name?.trim() || host,
+    url: trimmed,
+    filledSlotSelector:
+      entry.filledSlotSelector ??
+      (isDefaultGreetings
+        ? GREETINGS_123_TARGET.filledSlotSelector
+        : GENERIC_GPT_ADSENSE_FILLED_SELECTOR),
+    consentSelector: entry.consentSelector,
+    adFrameSelector:
+      entry.adFrameSelector ??
+      (isDefaultGreetings
+        ? GREETINGS_123_TARGET.adFrameSelector
+        : GENERIC_GPT_ADSENSE_FRAME_SELECTOR),
+    waitUntil: entry.waitUntil ?? "domcontentloaded",
+    postFillSettleMs: entry.postFillSettleMs ?? (isDefaultGreetings ? 1_500 : 2_000),
+  };
+}
+
+export function resolveAdsenseTargets(
+  configured?: AdsenseTargetConfig[],
+): AdsenseTarget[] {
+  if (!configured || configured.length === 0) {
+    return [DEFAULT_ADSENSE_TARGET];
+  }
+  return configured.map(createAdsenseTarget);
+}
 
 export type AdsenseHuntStatus = "no_fill" | "processed" | "skipped" | "failed";
 
 export interface AdsenseHuntOptions {
   target?: AdsenseTarget;
+  /** Maximum number of extracted ad links to visit in one cycle. */
+  maxAds?: number;
   /** Classify and log only; skip database writes, alerts, and redirect adds. */
   dryRun?: boolean;
 }
@@ -109,10 +179,62 @@ export interface AdClickCandidate {
 const AD_FILL_TIMEOUT_MS = 20_000;
 const PAGE_LOAD_TIMEOUT_MS = 30_000;
 const CONSENT_CLICK_TIMEOUT_MS = 5_000;
-const MAX_ADS_PER_CYCLE = 1;
+const FRAME_EVAL_TIMEOUT_MS = 3_000;
+const WINDOW_STOP_TIMEOUT_MS = 2_000;
+const RECENT_CLEAN_COOLDOWN_HOURS = 24;
+export const MAX_ADS_PER_CYCLE = 3;
 /** Navigation + classification budget for one hunt, under the scheduler's 150s cap. */
 const CYCLE_BUDGET_MS = 60_000;
 const ANCHOR_SELECTOR = "a[href]";
+
+function withFallbackTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallback: T,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/**
+ * Selects up to `maxAds` links to process this cycle, preferring destinations
+ * not recently seen clean. If every link on the page was seen clean recently,
+ * falls back to checking at most one link so rotation still samples creatives.
+ */
+export function selectLinksForCycle(
+  links: ExtractedAdLink[],
+  recentCleanKeys: Set<string>,
+  maxAds: number = MAX_ADS_PER_CYCLE,
+): ExtractedAdLink[] {
+  if (links.length === 0 || maxAds <= 0) {
+    return [];
+  }
+
+  const unseen: ExtractedAdLink[] = [];
+  const recent: ExtractedAdLink[] = [];
+
+  for (const link of links) {
+    const key = canonicalizeAdDestinationForDedupe(link.url);
+    if (recentCleanKeys.has(key)) {
+      recent.push(link);
+    } else {
+      unseen.push(link);
+    }
+  }
+
+  if (unseen.length > 0) {
+    return unseen.slice(0, maxAds);
+  }
+
+  return recent.slice(0, 1);
+}
 
 const CTA_TEXT_PATTERN = /c[o0]ntinue|download|learn more|click here|visit/i;
 const UTILITY_HREF_PATTERN =
@@ -167,25 +289,32 @@ export function rankAdCandidates(candidates: AdClickCandidate[]): number | null 
  * containing iframe is visible, so the frame area is the useful fallback.
  */
 async function getFrameArea(frame: Frame): Promise<number> {
-  try {
-    const element = await frame.frameElement();
-    const box = await element.boundingBox();
-    if (box != null && box.width > 0 && box.height > 0) {
-      return box.width * box.height;
-    }
-  } catch {
-    // Frame element can disappear while the page is refreshing its ads.
+  const boxArea = await withFallbackTimeout(
+    (async () => {
+      const element = await frame.frameElement();
+      const box = await element.boundingBox();
+      if (box != null && box.width > 0 && box.height > 0) {
+        return box.width * box.height;
+      }
+      return 0;
+    })(),
+    FRAME_EVAL_TIMEOUT_MS,
+    0,
+  );
+  if (boxArea > 0) {
+    return boxArea;
   }
 
-  try {
-    const viewport = await frame.evaluate(() => ({
-      width: window.innerWidth,
-      height: window.innerHeight,
-    }));
-    return Math.max(0, viewport.width * viewport.height);
-  } catch {
-    return 0;
-  }
+  return withFallbackTimeout(
+    frame
+      .evaluate(() => ({
+        width: window.innerWidth,
+        height: window.innerHeight,
+      }))
+      .then((viewport) => Math.max(0, viewport.width * viewport.height)),
+    FRAME_EVAL_TIMEOUT_MS,
+    0,
+  );
 }
 
 /**
@@ -252,22 +381,30 @@ async function collectAdCandidates(
     }
 
     try {
-      const frameCandidates = await frame.evaluate((selector) => {
-        return Array.from(document.querySelectorAll(selector)).map((element) => {
-          const rect = element.getBoundingClientRect();
-          const style = window.getComputedStyle(element);
-          return {
-            text: (element.textContent ?? "").trim().slice(0, 120),
-            href: (element as HTMLAnchorElement).href,
-            area: rect.width * rect.height,
-            hasImage: element.querySelector("img, svg, picture") != null,
-            visible:
-              style.visibility !== "hidden" &&
-              style.display !== "none" &&
-              style.opacity !== "0",
-          };
-        });
-      }, ANCHOR_SELECTOR);
+      const frameCandidates = await withFallbackTimeout<AdClickCandidate[] | null>(
+        frame.evaluate((selector) => {
+          return Array.from(document.querySelectorAll(selector)).map((element) => {
+            const rect = element.getBoundingClientRect();
+            const style = window.getComputedStyle(element);
+            return {
+              text: (element.textContent ?? "").trim().slice(0, 120),
+              href: (element as HTMLAnchorElement).href,
+              area: rect.width * rect.height,
+              hasImage: element.querySelector("img, svg, picture") != null,
+              visible:
+                style.visibility !== "hidden" &&
+                style.display !== "none" &&
+                style.opacity !== "0",
+            };
+          });
+        }, ANCHOR_SELECTOR),
+        FRAME_EVAL_TIMEOUT_MS,
+        null,
+      );
+
+      if (frameCandidates == null) {
+        continue;
+      }
 
       for (const candidate of frameCandidates) {
         candidates.push({
@@ -304,9 +441,12 @@ export async function extractAdLinks(
       continue;
     }
 
+    // Keep landing-page query params (e.g. gclid/utm/campaignid) intact on the
+    // unwrapped URL so landing-page cloakers still trigger, while canonicalizing
+    // separately for deduplication.
     const extracted = extractAdDestinationUrl(href, {
       fallbackToRawHref: true,
-      stripTrackingParams: true,
+      stripTrackingParams: false,
     });
     if (extracted == null) {
       continue;
@@ -407,10 +547,26 @@ export class AdsenseHunter {
     return this.huntAdsenseAdsInternal(options);
   }
 
+  private async pickTarget(override?: AdsenseTarget): Promise<AdsenseTarget> {
+    if (override != null) {
+      return override;
+    }
+
+    try {
+      const config = await readConfig();
+      const targets = resolveAdsenseTargets(config.adsenseTargets);
+      return targets[crypto.randomInt(targets.length)];
+    } catch (error) {
+      console.warn(`Failed to read adsenseTargets config, using default target: ${error}`);
+      return DEFAULT_ADSENSE_TARGET;
+    }
+  }
+
   private async huntAdsenseAdsInternal(
     options: AdsenseHuntOptions,
   ): Promise<AdsenseHuntResult> {
-    const target = options.target ?? DEFAULT_ADSENSE_TARGET;
+    const target = await this.pickTarget(options.target);
+    const maxAds = options.maxAds ?? MAX_ADS_PER_CYCLE;
 
     await this.ensureBrowserIsHealthy();
 
@@ -420,6 +576,11 @@ export class AdsenseHunter {
       return { status: "failed", target: target.name, reason: "browser unavailable" };
     }
 
+    let links: ExtractedAdLink[] = [];
+
+    // Phase 1: Load the publisher page, extract ad links, and immediately close
+    // the publisher page/context so heavy ad iframes stop consuming CPU/RAM/GPU
+    // before hunterService.processAd() runs.
     const context = await this.browser.newContext({
       proxy: await parseProxy("hunter"),
       viewport: null,
@@ -453,27 +614,59 @@ export class AdsenseHunter {
       // Let the other slots on the page fill after the first one appears.
       await page.waitForTimeout(target.postFillSettleMs ?? 3_000);
 
-      const links = await extractAdLinks(page, target);
+      // Freeze ongoing header-bidding refreshes while we inspect ad frames.
+      await withFallbackTimeout(
+        page.evaluate(() => window.stop()),
+        WINDOW_STOP_TIMEOUT_MS,
+        undefined,
+      );
+
+      links = await extractAdLinks(page, target);
+    } catch (error) {
+      console.error(`Adsense hunter error: ${error}`);
+      await logHunterEvent("adsense", "error", `Hunt failed: ${error}`, {
+        target: target.name,
+      });
+      return { status: "failed", target: target.name, reason: String(error) };
+    } finally {
+      await page.close().catch(() => undefined);
+      await context.close().catch(() => undefined);
+    }
+
+    try {
       console.log(
         `Adsense hunter extracted ${links.length} ad link(s) from ${target.name}`,
       );
-      await logHunterEvent("adsense", "ads_found", `Extracted ${links.length} ad link(s)`, {
-        target: target.name,
-        count: links.length,
-        urls: links.slice(0, MAX_ADS_PER_CYCLE).map((link) => link.url),
-      });
 
       if (links.length === 0) {
+        await logHunterEvent("adsense", "ads_found", `Extracted 0 ad link(s)`, {
+          target: target.name,
+          count: 0,
+          urls: [],
+        });
         await logHunterEvent("adsense", "ad_skipped", "no ad links extracted", {
           target: target.name,
         });
         return { status: "skipped", target: target.name, reason: "no ad links extracted" };
       }
 
+      const recentCleanKeys = options.dryRun
+        ? new Set<string>()
+        : await this.getRecentlySeenCleanKeys(links);
+      const selectedLinks = selectLinksForCycle(links, recentCleanKeys, maxAds);
+
+      await logHunterEvent("adsense", "ads_found", `Extracted ${links.length} ad link(s)`, {
+        target: target.name,
+        count: links.length,
+        selected_count: selectedLinks.length,
+        recent_clean_skipped: links.length - selectedLinks.length,
+        urls: selectedLinks.map((link) => link.url),
+      });
+
       const deadline = Date.now() + CYCLE_BUDGET_MS;
       let lastResult: AdsenseHuntResult | null = null;
 
-      for (const link of links.slice(0, MAX_ADS_PER_CYCLE)) {
+      for (const link of selectedLinks) {
         if (Date.now() >= deadline) {
           await logHunterEvent("adsense", "ad_skipped", "cycle budget exhausted", {
             target: target.name,
@@ -489,7 +682,7 @@ export class AdsenseHunter {
           text: link.text,
         });
 
-        if (await this.isKnownScamAd(link.url)) {
+        if (!options.dryRun && (await this.isKnownScamAd(link.url))) {
           console.log(`Skipping already known scam ad: ${link.url}`);
           await logHunterEvent("adsense", "ad_skipped", "known scam", {
             target: target.name,
@@ -529,9 +722,6 @@ export class AdsenseHunter {
         target: target.name,
       });
       return { status: "failed", target: target.name, reason: String(error) };
-    } finally {
-      await page.close();
-      await context.close();
     }
   }
 
@@ -590,7 +780,7 @@ export class AdsenseHunter {
       };
     }
 
-    await aiClassifierService.saveData(
+    const savedDecisionModel = await aiClassifierService.saveData(
       finalUrl,
       screenshot,
       html,
@@ -598,12 +788,25 @@ export class AdsenseHunter {
       confidenceScore,
       {
         sourceType: "adsense",
+        sourceId: target.name,
+        signals,
         onnxEffectiveIsScam: isScam,
       }
     );
+    const finalIsScam = savedDecisionModel?.finalIsScam ?? isScam;
+    const finalDecisionReason = savedDecisionModel?.applied
+      ? savedDecisionModel.action === "rescue"
+        ? "drex_rescue"
+        : savedDecisionModel.action === "affiliate_suppression"
+          ? "affiliate_veto"
+          : savedDecisionModel.action === "veto"
+            ? "drex_veto"
+            : decision.reason
+      : decision.reason;
 
     let isNewDestination = false;
     let isStatusChange = false;
+    let persistedAdId: string | null = null;
 
     const client = await pool.connect();
     try {
@@ -626,6 +829,7 @@ export class AdsenseHunter {
       const existingAd = existingResult.rows[0];
 
       if (existingAd) {
+        persistedAdId = existingAd.id;
         await client.query(
           `UPDATE ads SET
              last_seen = CURRENT_TIMESTAMP,
@@ -658,14 +862,14 @@ export class AdsenseHunter {
           ],
         );
 
-        if (existingAd.is_scam !== isScam) {
+        if (existingAd.is_scam !== finalIsScam) {
           isStatusChange = true;
           await client.query(`UPDATE ads SET is_scam = $1 WHERE id = $2`, [
-            isScam,
+            finalIsScam,
             existingAd.id,
           ]);
 
-          const reason = isScam
+          const reason = finalIsScam
             ? `Changed to scam with confidence ${(confidenceScore * 100).toFixed(1)}%`
             : `No longer classified as scam (confidence: ${(confidenceScore * 100).toFixed(1)}%)`;
 
@@ -673,7 +877,7 @@ export class AdsenseHunter {
             `INSERT INTO ad_status_history
                (ad_id, previous_status, new_status, classifier_is_scam, confidence_score, reason)
              VALUES ($1, $2, $3, $4, $5, $6)`,
-            [existingAd.id, existingAd.is_scam, isScam, rawIsScam, confidenceScore, reason],
+            [existingAd.id, existingAd.is_scam, finalIsScam, rawIsScam, confidenceScore, reason],
           );
         }
 
@@ -681,6 +885,7 @@ export class AdsenseHunter {
       } else {
         isNewDestination = true;
         const adId = crypto.randomUUID();
+        persistedAdId = adId;
         await client.query(
           `INSERT INTO ads
            (id, ad_type, initial_url, final_url, redirect_path, classifier_is_scam, confidence_score, is_scam,
@@ -694,7 +899,7 @@ export class AdsenseHunter {
             hunterService.pgArray(redirectionPath),
             rawIsScam,
             confidenceScore,
-            isScam,
+            finalIsScam,
             signals.fullscreenRequested,
             signals.keyboardLockRequested,
             signals.pointerLockRequested,
@@ -727,18 +932,25 @@ export class AdsenseHunter {
       client.release();
     }
 
+    if (persistedAdId != null) {
+      await decisionModelService.updateAdSummary(
+        persistedAdId,
+        savedDecisionModel,
+      );
+    }
+
     if (isNewDestination) {
-      await logHunterEvent("adsense", "ad_processed", `New ad: ${isScam ? "SCAM" : "clean"}`, {
+      await logHunterEvent("adsense", "ad_processed", `New ad: ${finalIsScam ? "SCAM" : "clean"}`, {
         target: target.name,
         url: adUrl,
         final_url: finalUrl,
-        is_scam: isScam,
+        is_scam: finalIsScam,
         confidence: confidenceScore,
       });
     }
 
     if (isStatusChange) {
-      await logHunterEvent("adsense", "status_changed", `Status changed to ${isScam}`, {
+      await logHunterEvent("adsense", "status_changed", `Status changed to ${finalIsScam}`, {
         target: target.name,
         url: adUrl,
         final_url: finalUrl,
@@ -748,7 +960,7 @@ export class AdsenseHunter {
 
     // Alerting and adding happen outside the transaction: adding involves
     // browser work that can take minutes and must not hold database locks.
-    if (isScam) {
+    if (finalIsScam) {
       const cloakerCandidate = hunterService.findCloakerCandidate(redirectionPath, finalUrl);
 
       if (isNewDestination) {
@@ -767,7 +979,8 @@ export class AdsenseHunter {
           confidenceScore,
           redirectionPath,
           cloakerCandidate,
-          decisionReason: decision.reason,
+          decisionReason: finalDecisionReason,
+          decisionModel: savedDecisionModel ?? undefined,
         });
       } else if (isStatusChange) {
         await sendAlert({
@@ -778,7 +991,8 @@ export class AdsenseHunter {
           confidenceScore,
           redirectionPath,
           cloakerCandidate,
-          decisionReason: decision.reason,
+          decisionReason: finalDecisionReason,
+          decisionModel: savedDecisionModel ?? undefined,
         });
       }
 
@@ -799,7 +1013,71 @@ export class AdsenseHunter {
       }
     }
 
-    return { status: "processed", target: target.name, initialUrl: adUrl, finalUrl, redirectionPath };
+    return {
+      status: "processed",
+      target: target.name,
+      initialUrl: adUrl,
+      finalUrl,
+      redirectionPath,
+      isScam: finalIsScam,
+      confidenceScore,
+    };
+  }
+
+  /**
+   * Returns canonical dedupe keys for extracted links that were already
+   * classified clean within the recent cooldown window.
+   */
+  private async getRecentlySeenCleanKeys(
+    links: ExtractedAdLink[],
+  ): Promise<Set<string>> {
+    const keys = Array.from(
+      new Set(links.map((link) => canonicalizeAdDestinationForDedupe(link.url))),
+    );
+    if (keys.length === 0) {
+      return new Set();
+    }
+
+    const stripped = Array.from(
+      new Set(keys.map((key) => key.replace(/\?.*$/, ""))),
+    );
+
+    const client = await pool.connect();
+    try {
+      const result = await client.query(
+        `SELECT initial_url
+         FROM ads
+         WHERE ad_type = 'adsense'
+           AND is_scam = false
+           AND last_seen > NOW() - ($1::int * INTERVAL '1 hour')
+           AND (
+             initial_url = ANY($2::text[])
+             OR regexp_replace(initial_url, '\\?.*$', '') = ANY($3::text[])
+           )`,
+        [RECENT_CLEAN_COOLDOWN_HOURS, keys, stripped],
+      );
+
+      const seenStripped = new Set<string>();
+      const seenCanonical = new Set<string>();
+      for (const row of result.rows as { initial_url: string }[]) {
+        const canonical = canonicalizeAdDestinationForDedupe(row.initial_url);
+        seenCanonical.add(canonical);
+        seenStripped.add(canonical.replace(/\?.*$/, ""));
+      }
+
+      const matched = new Set<string>();
+      for (const key of keys) {
+        if (seenCanonical.has(key) || seenStripped.has(key.replace(/\?.*$/, ""))) {
+          matched.add(key);
+        }
+      }
+      return matched;
+    } catch (error) {
+      console.warn(`Failed to check recent clean adsense ads: ${error}`);
+      return new Set();
+    } finally {
+      client.release();
+    }
   }
 
   /**

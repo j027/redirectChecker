@@ -7,20 +7,9 @@ describe('Redirect Path Tracker', () => {
   let browser: Browser;
   let context: BrowserContext;
   let page: Page;
-  let browserInitializing = false;
 
   beforeAll(async () => {
-    // Use BrowserManagerService instead of direct chromium.launch
-    await BrowserManagerService.ensureBrowserHealth(
-      null, 
-      browserInitializing, 
-      async () => {
-        browserInitializing = true;
-        const newBrowser = await BrowserManagerService.createBrowser();
-        browserInitializing = false;
-        browser = newBrowser;
-      }
-    );
+    browser = await BrowserManagerService.createBrowserWithRetry(false, 3, "RedirectTrackerTest");
     context = await browser.newContext();
   });
 
@@ -99,18 +88,9 @@ describe('redactIpAddressesFromPage', () => {
   let browser: Browser;
   let context: BrowserContext;
   let page: Page;
-  let browserInitializing = false;
 
   beforeAll(async () => {
-    await BrowserManagerService.ensureBrowserHealth(
-      null,
-      browserInitializing,
-      async () => {
-        browserInitializing = true;
-        browser = await BrowserManagerService.createBrowser();
-        browserInitializing = false;
-      }
-    );
+    browser = await BrowserManagerService.createBrowserWithRetry(false, 3, "RedactIpTest");
     context = await browser.newContext();
   });
 

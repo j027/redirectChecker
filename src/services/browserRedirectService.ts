@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Browser } from "patchright";
 import {
   blockGoogleAnalytics,
@@ -6,289 +7,221 @@ import {
   spoofWindowsChrome,
   parseProxy,
   simulateRandomMouseMovements,
-  trackRedirectionPath
+  trackRedirectionPath,
 } from "../utils/playwrightUtilities.js";
-import { BrowserManagerService } from './browserManagerService.js';
+import { BrowserManagerService } from "./browserManagerService.js";
 
-function isTargetClosedError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /has been closed|target closed/i.test(message);
+interface RedirectCycleScope {
+  browser: Browser | null;
+  launchPromise: Promise<Browser> | null;
 }
 
 export class BrowserRedirectService {
-  private browser: Browser | null;
-  private browserInitializing: boolean;
-  private inFlight: number;
-  private waiters: Set<(woken: boolean) => void>;
-  public drainTimeoutMs: number;
+  private readonly cycleStorage = new AsyncLocalStorage<RedirectCycleScope>();
+  private readonly activeBrowsers = new Set<Browser>();
 
-  constructor() {
-    this.browser = null;
-    this.browserInitializing = false;
-    this.inFlight = 0;
-    this.waiters = new Set();
-    this.drainTimeoutMs = 60000;
-  }
-
-  async init() {
-    await this.ensureBrowserIsHealthy();
+  async init(): Promise<void> {
+    // Browsers are launched lazily per redirect cycle or per off-cycle call.
   }
 
   /**
-   * Force restart the browser to clear any lingering state.
-   *
-   * Waits (bounded by drainTimeoutMs) for in-flight redirect operations first,
-   * otherwise a restart would close the page out from under an active /add or
-   * redirect check and surface as "Target page, context or browser has been
-   * closed". The restart itself always happens, even after a drain timeout.
+   * Runs a scheduled redirect-check cycle with a cycle-scoped browser. The
+   * browser is launched lazily on the first browser-based redirect in the cycle
+   * and closed in finally when the cycle finishes. Concurrent off-cycle calls
+   * (such as /add or trySightingAdd) run outside this AsyncLocalStorage scope
+   * and use their own isolated ephemeral browsers.
    */
-  public async restartBrowser(): Promise<void> {
-    await this.waitForDrain();
-    console.log("Restarting browser redirect service browser...");
-    try {
-      this.browserInitializing = true;
-      this.browser = await BrowserManagerService.forceRestartBrowser(
-        this.browser,
-        false
-      );
-    } finally {
-      this.browserInitializing = false;
-    }
-  }
+  async runWithCycleBrowser<T>(fn: () => Promise<T>): Promise<T> {
+    const scope: RedirectCycleScope = {
+      browser: null,
+      launchPromise: null,
+    };
 
-  private async waitForDrain(): Promise<void> {
-    const start = Date.now();
-    const initialInFlight = this.inFlight;
-
-    if (initialInFlight > 0) {
-      console.log(
-        `Redirect browser restart waiting for ${initialInFlight} in-flight operation(s) to drain`
-      );
-    }
-
-    while (this.inFlight > 0) {
-      const remaining = this.drainTimeoutMs - (Date.now() - start);
-      if (remaining <= 0) {
-        console.error(
-          `Redirect browser restart proceeding with ${this.inFlight} in-flight operation(s) after drain timeout`
-        );
-        return;
-      }
-      await this.wait(remaining);
-    }
-
-    if (initialInFlight > 0) {
-      console.log(
-        `Redirect browser restart drain complete after ${Date.now() - start}ms`
-      );
-    }
-  }
-
-  private wait(timeoutMs: number): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-
-      const finish = (woken: boolean) => {
-        if (settled) {
-          return;
+    return await this.cycleStorage.run(scope, async () => {
+      try {
+        return await fn();
+      } finally {
+        scope.launchPromise = null;
+        const browser = scope.browser;
+        scope.browser = null;
+        if (browser != null) {
+          this.activeBrowsers.delete(browser);
+          await BrowserManagerService.closeBrowser(browser);
         }
-        settled = true;
-        clearTimeout(timer);
-        this.waiters.delete(finish);
-        resolve(woken);
-      };
-
-      const timer = setTimeout(() => finish(false), timeoutMs);
-      this.waiters.add(finish);
+      }
     });
   }
 
-  private wakeWaiters(): void {
-    for (const finish of [...this.waiters]) {
-      finish(true);
+  private async ensureCycleBrowser(scope: RedirectCycleScope): Promise<Browser> {
+    if (scope.browser != null && scope.browser.isConnected()) {
+      return scope.browser;
     }
-  }
 
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          
-          // Close existing browser if any
-          await BrowserManagerService.closeBrowser(this.browser);
-          
-          // Create new browser
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("Browser redirect service initialized new browser");
-        } finally {
-          this.browserInitializing = false;
+    if (scope.launchPromise == null) {
+      scope.launchPromise = (async () => {
+        if (scope.browser != null) {
+          this.activeBrowsers.delete(scope.browser);
+          await BrowserManagerService.closeBrowser(scope.browser);
+          scope.browser = null;
         }
-      }
-    );
+        const browser = await BrowserManagerService.createBrowserWithRetry(
+          false,
+          3,
+          "BrowserRedirectService",
+        );
+        scope.browser = browser;
+        this.activeBrowsers.add(browser);
+        return browser;
+      })().finally(() => {
+        scope.launchPromise = null;
+      });
+    }
+
+    return await scope.launchPromise;
   }
 
   async handleRedirect(
     redirectUrl: string,
     referrer?: string,
-    useHunterProxy? : boolean
+    useHunterProxy?: boolean,
   ): Promise<string | null> {
-    return this.handleRedirectWithRetry(
-      redirectUrl,
-      referrer,
-      useHunterProxy
-    );
-  }
-
-  private async handleRedirectWithRetry(
-    redirectUrl: string,
-    referrer?: string,
-    useHunterProxy? : boolean
-  ): Promise<string | null> {
-    try {
-      return await this.handleRedirectInternal(
-        redirectUrl,
-        referrer,
-        useHunterProxy
-      );
-    } catch (error) {
-      if (!isTargetClosedError(error)) {
-        throw error;
-      }
-
-      console.warn(
-        `Redirect handling interrupted by a closed browser; retrying once for ${redirectUrl}`
-      );
-      return await this.handleRedirectInternal(
-        redirectUrl,
-        referrer,
-        useHunterProxy
-      );
-    }
-  }
-
-  private async handleRedirectInternal(
-    redirectUrl: string,
-    referrer?: string,
-    useHunterProxy? : boolean
-  ): Promise<string | null> {
-    this.inFlight++;
+    const cycleScope = this.cycleStorage.getStore();
+    let browser: Browser | null = null;
+    let ownsBrowser = false;
 
     try {
-      await this.ensureBrowserIsHealthy();
-
-      if (this.browser == null || !this.browser.isConnected()) {
-        console.error(
-          "Browser has not been initialized or has crashed - redirect handling failed"
+      if (cycleScope != null) {
+        browser = await this.ensureCycleBrowser(cycleScope);
+      } else {
+        browser = await BrowserManagerService.createBrowserWithRetry(
+          false,
+          3,
+          "BrowserRedirectService(ephemeral)",
         );
-        return null;
+        ownsBrowser = true;
+        this.activeBrowsers.add(browser);
       }
+    } catch (error) {
+      console.error(
+        `Failed to launch redirect browser for ${redirectUrl}: ${error}`,
+      );
+      return null;
+    }
 
-      const context = await this.browser.newContext({
+    if (!browser.isConnected()) {
+      console.error(
+        "Browser has not been initialized or has crashed - redirect handling failed",
+      );
+      if (ownsBrowser) {
+        this.activeBrowsers.delete(browser);
+        await BrowserManagerService.closeBrowser(browser);
+      }
+      return null;
+    }
+
+    let context: Awaited<ReturnType<Browser["newContext"]>> | null = null;
+    let page: Awaited<
+      ReturnType<Awaited<ReturnType<Browser["newContext"]>>["newPage"]>
+    > | null = null;
+    let loopDetected = false;
+
+    try {
+      context = await browser.newContext({
         proxy: await parseProxy(useHunterProxy ? "hunter" : "main"),
         viewport: null,
       });
+      page = await context.newPage();
 
-      const page = await context.newPage();
+      // Inside try so a spoof failure fails closed (and still hits
+      // the finally cleanup) like every other spoof call site.
+      await spoofWindowsChrome(context, page);
+      await blockGoogleAnalytics(page);
+      await blockMailtoLinks(page);
+      await blockPageResources(page);
 
-      let loopDetected = false;
+      const redirectTracker = await trackRedirectionPath(page, redirectUrl);
 
+      // Loop detection: track hostname frequency across navigations.
+      // If any hostname appears too many times, abort by closing the page.
+      const MAX_HOSTNAME_HITS = 4;
+      const hostnameHits = new Map<string, number>();
+
+      page.on("framenavigated", (frame) => {
+        if (frame !== page!.mainFrame()) return;
+        try {
+          const hostname = new URL(frame.url()).hostname;
+          const count = (hostnameHits.get(hostname) ?? 0) + 1;
+          hostnameHits.set(hostname, count);
+          if (count >= MAX_HOSTNAME_HITS) {
+            loopDetected = true;
+            console.log(
+              `Redirect loop detected: ${hostname} appeared ${count} times — aborting`,
+            );
+            page!.close().catch(() => {});
+          }
+        } catch {}
+      });
+
+      await page.goto(redirectUrl, { waitUntil: "commit", referer: referrer });
+
+      // wait for the url to change
+      await page.waitForURL("**");
+
+      // randomly move mouse a bit (some redirects check for this)
+      // then wait to ensure the new page loads
+      await simulateRandomMouseMovements(page);
+      await page.waitForTimeout(2000);
+
+      let destinationUrl = page.url();
+
+      // get last url with the same hostname as final destination
+      // on error parsing the url, fall back to the final destination
       try {
-        // Inside try so a spoof failure fails closed (and still hits
-        // the finally cleanup) like every other spoof call site.
-        await spoofWindowsChrome(context, page);
-        await blockGoogleAnalytics(page);
-        await blockMailtoLinks(page);
-        await blockPageResources(page);
+        const redirectionPath = redirectTracker.getPath();
+        const finalHostname = new URL(destinationUrl).hostname;
+        let matchedUrl: string | null = null;
 
-        const redirectTracker = await trackRedirectionPath(page, redirectUrl);
-
-        // Loop detection: track hostname frequency across navigations.
-        // If any hostname appears too many times, abort by closing the page.
-        const MAX_HOSTNAME_HITS = 4;
-        const hostnameHits = new Map<string, number>();
-
-        page.on("framenavigated", (frame) => {
-          if (frame !== page.mainFrame()) return;
+        for (let i = redirectionPath.length - 1; i >= 0; i--) {
           try {
-            const hostname = new URL(frame.url()).hostname;
-            const count = (hostnameHits.get(hostname) ?? 0) + 1;
-            hostnameHits.set(hostname, count);
-            if (count >= MAX_HOSTNAME_HITS) {
-              loopDetected = true;
-              console.log(`Redirect loop detected: ${hostname} appeared ${count} times — aborting`);
-              page.close().catch(() => {});
+            if (new URL(redirectionPath[i]).hostname === finalHostname) {
+              matchedUrl = redirectionPath[i];
+              break;
             }
           } catch {}
-        });
-
-        await page.goto(redirectUrl, { waitUntil: "commit", referer: referrer });
-
-        // wait for the url to change
-        await page.waitForURL("**");
-
-        // randomly move mouse a bit (some redirects check for this)
-        // then wait to ensure the new page loads
-        await simulateRandomMouseMovements(page);
-        await page.waitForTimeout(2000);
-
-        let destinationUrl = page.url();
-
-        // get last url with the same hostname as final destination
-        // on error parsing the url, fall back to the final destination
-        try {
-          const redirectionPath = redirectTracker.getPath();
-          const finalHostname = new URL(destinationUrl).hostname;
-          let matchedUrl: string | null = null;
-        
-          for (let i = redirectionPath.length - 1; i >= 0; i--) {
-            try {
-              if (new URL(redirectionPath[i]).hostname === finalHostname) {
-                matchedUrl = redirectionPath[i];
-                break;
-              }
-            } catch {}
-          }
-        
-          if (matchedUrl) {
-            destinationUrl = matchedUrl;
-          }
-        } catch {
-          // Fallback to page.url() if hostname can't be grabbed
-          destinationUrl = page.url();
         }
-        
-        return destinationUrl != redirectUrl ? destinationUrl : null;
-      } catch (error) {
-        if (loopDetected) {
-          console.log(`Redirect loop aborted for ${redirectUrl}`);
-        } else if (isTargetClosedError(error)) {
-          console.log(`Redirect handling interrupted by a browser restart: ${error}`);
-          throw error;
-        } else {
-          console.log(`Error when handling redirect: ${error}`);
+
+        if (matchedUrl) {
+          destinationUrl = matchedUrl;
         }
-        return null;
-      } finally {
-        await page.close().catch(() => {});
-        await context.close().catch(() => {});
+      } catch {
+        // Fallback to page.url() if hostname can't be grabbed
+        destinationUrl = page.url();
       }
+
+      return destinationUrl != redirectUrl ? destinationUrl : null;
+    } catch (error) {
+      if (loopDetected) {
+        console.log(`Redirect loop aborted for ${redirectUrl}`);
+      } else {
+        console.log(`Error when handling redirect: ${error}`);
+      }
+      return null;
     } finally {
-      this.inFlight = Math.max(0, this.inFlight - 1);
-      if (this.inFlight === 0) {
-        this.wakeWaiters();
+      await page?.close().catch(() => {});
+      await context?.close().catch(() => {});
+      if (ownsBrowser && browser != null) {
+        this.activeBrowsers.delete(browser);
+        await BrowserManagerService.closeBrowser(browser);
       }
     }
   }
 
-  async close() {
-    if (this.browser == null) {
-      return;
-    }
-
-    await this.browser.close();
+  async close(): Promise<void> {
+    const browsers = Array.from(this.activeBrowsers);
+    this.activeBrowsers.clear();
+    await Promise.allSettled(
+      browsers.map((browser) => BrowserManagerService.closeBrowser(browser)),
+    );
   }
 }
 

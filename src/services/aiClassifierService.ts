@@ -55,16 +55,17 @@ export interface ClassificationResult {
 export class AiClassifierService {
   private model: onnx.InferenceSession | null = null;
   private browser: Browser | null = null;
-  private browserInitializing: boolean = false;
   private classificationChain: Promise<unknown> = Promise.resolve();
+  private pendingClassifications: number = 0;
+  private idleCloseTimer: NodeJS.Timeout | null = null;
+  public idleCloseMs: number = 30_000;
   private whitelist: Set<string> = new Set();
   private dedupeConfigPromise: Promise<TrainingDataDedupeConfig> | null = null;
 
   async init() {
     try {
-      await this.ensureBrowserIsHealthy();
-
-      // Load the ONNX model
+      // Load the ONNX model (browser is launched lazily on demand when
+      // classifyUrl() runs and shut down after idleCloseMs once the queue drains).
       const modelPath = path.join(
         process.cwd(),
         "models",
@@ -112,31 +113,54 @@ export class AiClassifierService {
   }
 
   async close() {
-    if (this.browser) {
-      await this.browser.close();
-      this.browser = null;
+    this.clearIdleCloseTimer();
+    const browser = this.browser;
+    this.browser = null;
+    await BrowserManagerService.closeBrowser(browser);
+  }
+
+  private clearIdleCloseTimer(): void {
+    if (this.idleCloseTimer != null) {
+      clearTimeout(this.idleCloseTimer);
+      this.idleCloseTimer = null;
     }
   }
 
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
-          
-          // Close existing browser if any
-          await BrowserManagerService.closeBrowser(this.browser);
-          
-          // Create new browser
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("AI classifier service initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
+  private scheduleIdleClose(): void {
+    this.clearIdleCloseTimer();
+    if (this.browser == null || this.pendingClassifications > 0) {
+      return;
+    }
+
+    this.idleCloseTimer = setTimeout(() => {
+      this.idleCloseTimer = null;
+      if (this.pendingClassifications > 0 || this.browser == null) {
+        return;
       }
+      const browser = this.browser;
+      this.browser = null;
+      console.log("[Classifier] Closing idle classifier browser");
+      void BrowserManagerService.closeBrowser(browser);
+    }, this.idleCloseMs);
+    this.idleCloseTimer.unref?.();
+  }
+
+  private async ensureClassifierBrowser(): Promise<Browser> {
+    if (this.browser != null && this.browser.isConnected()) {
+      return this.browser;
+    }
+    const stale = this.browser;
+    this.browser = null;
+    if (stale != null) {
+      await BrowserManagerService.closeBrowser(stale);
+    }
+    const browser = await BrowserManagerService.createBrowserWithRetry(
+      false,
+      3,
+      "AiClassifierService"
     );
+    this.browser = browser;
+    return browser;
   }
 
   async classifyUrl(url: string): Promise<ClassificationResult | null> {
@@ -150,7 +174,24 @@ export class AiClassifierService {
    * cannot poison the queue; callers still see their own result/rejection.
    */
   private enqueueClassification<T>(fn: () => Promise<T>): Promise<T> {
-    const result = this.classificationChain.then(fn);
+    this.pendingClassifications++;
+    this.clearIdleCloseTimer();
+
+    const run = async (): Promise<T> => {
+      try {
+        return await fn();
+      } finally {
+        this.pendingClassifications = Math.max(
+          0,
+          this.pendingClassifications - 1
+        );
+        if (this.pendingClassifications === 0) {
+          this.scheduleIdleClose();
+        }
+      }
+    };
+
+    const result = this.classificationChain.then(run);
     this.classificationChain = result.catch(() => undefined);
     return result;
   }
@@ -158,10 +199,16 @@ export class AiClassifierService {
   private async classifyUrlInternal(
     url: string
   ): Promise<ClassificationResult | null> {
-    await this.ensureBrowserIsHealthy();
+    if (!this.model) {
+      console.error("Classifier model not initialized");
+      return null;
+    }
 
-    if (!this.browser || !this.model) {
-      console.error("Browser or model not initialized");
+    let browser: Browser;
+    try {
+      browser = await this.ensureClassifierBrowser();
+    } catch (error) {
+      console.error(`Failed to launch classifier browser for ${url}:`, error);
       return null;
     }
 
@@ -170,7 +217,7 @@ export class AiClassifierService {
     const bombGuard = new BombGuard();
 
     // Setup page and navigation
-    const context = await this.browser.newContext({
+    const context = await browser.newContext({
       proxy: await parseProxy("classifier"),
       viewport: null,
     });
@@ -357,6 +404,7 @@ export class AiClassifierService {
    * stuck on a frozen target.
    */
   private async retireBrowser(): Promise<void> {
+    this.clearIdleCloseTimer();
     const oldBrowser = this.browser;
     this.browser = null;
 

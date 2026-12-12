@@ -51,7 +51,10 @@ interface SafeBrowsingReportTask {
 export class BrowserReportService {
   private browser: Browser | null;
   private context: BrowserContext | null;
-  private browserInitializing: boolean;
+  private launchPromise: Promise<Browser> | null;
+  private activeBrowserOps: number;
+  private idleCloseTimer: NodeJS.Timeout | null;
+  public idleCloseMs: number;
   private safeBrowsingContext: BrowserContext | null;
   private safeBrowsingQueue: SafeBrowsingReportTask[];
   private safeBrowsingPendingUrls: Set<string>;
@@ -70,7 +73,10 @@ export class BrowserReportService {
   constructor() {
     this.browser = null;
     this.context = null;
-    this.browserInitializing = false;
+    this.launchPromise = null;
+    this.activeBrowserOps = 0;
+    this.idleCloseTimer = null;
+    this.idleCloseMs = 30_000;
     this.safeBrowsingContext = null;
     this.safeBrowsingQueue = [];
     this.safeBrowsingPendingUrls = new Set();
@@ -83,29 +89,98 @@ export class BrowserReportService {
   }
 
   async init() {
-    await this.ensureBrowserIsHealthy();
+    // Browser is launched lazily on the first report and closed after
+    // idleCloseMs once all active reports and queued Safe Browsing jobs drain.
   }
 
-  private async ensureBrowserIsHealthy(): Promise<void> {
-    await BrowserManagerService.ensureBrowserHealth(
-      this.browser,
-      this.browserInitializing,
-      async () => {
-        try {
-          this.browserInitializing = true;
+  private clearIdleCloseTimer(): void {
+    if (this.idleCloseTimer != null) {
+      globalThis.clearTimeout(this.idleCloseTimer);
+      this.idleCloseTimer = null;
+    }
+  }
 
-          // Close existing browser if any
-          await BrowserManagerService.closeBrowser(this.browser);
-          this.context = null;
+  private scheduleIdleClose(): void {
+    this.clearIdleCloseTimer();
+    if (
+      this.browser == null ||
+      this.activeBrowserOps > 0 ||
+      this.safeBrowsingQueue.length > 0
+    ) {
+      return;
+    }
 
-          // Create new browser
-          this.browser = await BrowserManagerService.createBrowser(false);
-          console.log("Browser report service initialized new browser");
-        } finally {
-          this.browserInitializing = false;
-        }
+    this.idleCloseTimer = globalThis.setTimeout(() => {
+      this.idleCloseTimer = null;
+      if (
+        this.activeBrowserOps > 0 ||
+        this.safeBrowsingQueue.length > 0 ||
+        this.browser == null
+      ) {
+        return;
       }
-    );
+      console.log("[Report] Closing idle report browser");
+      void this.closeBrowserAndContexts();
+    }, this.idleCloseMs);
+    this.idleCloseTimer.unref?.();
+  }
+
+  private async closeBrowserAndContexts(): Promise<void> {
+    this.launchPromise = null;
+    const sbCtx = this.safeBrowsingContext;
+    const ctx = this.context;
+    const browser = this.browser;
+    this.safeBrowsingContext = null;
+    this.context = null;
+    this.browser = null;
+
+    if (sbCtx) {
+      await sbCtx.close().catch(() => {});
+    }
+    if (ctx) {
+      await ctx.close().catch(() => {});
+    }
+    if (browser) {
+      await BrowserManagerService.closeBrowser(browser);
+    }
+  }
+
+  private async acquireBrowser(): Promise<Browser> {
+    this.activeBrowserOps++;
+    this.clearIdleCloseTimer();
+
+    try {
+      if (this.browser != null && this.browser.isConnected()) {
+        return this.browser;
+      }
+
+      if (this.launchPromise == null) {
+        this.launchPromise = (async () => {
+          await this.closeBrowserAndContexts();
+          const browser = await BrowserManagerService.createBrowserWithRetry(
+            false,
+            3,
+            "BrowserReportService"
+          );
+          this.browser = browser;
+          return browser;
+        })().finally(() => {
+          this.launchPromise = null;
+        });
+      }
+
+      return await this.launchPromise;
+    } catch (error) {
+      this.releaseBrowser();
+      throw error;
+    }
+  }
+
+  private releaseBrowser(): void {
+    this.activeBrowserOps = Math.max(0, this.activeBrowserOps - 1);
+    if (this.activeBrowserOps === 0) {
+      this.scheduleIdleClose();
+    }
   }
 
   /**
@@ -135,19 +210,20 @@ export class BrowserReportService {
     const outcome = await trackReport(
       reportInput("smartscreen", "threat_intel", url, reportContext),
       async () => {
-        await this.ensureBrowserIsHealthy();
-
-        if (this.browser == null) {
+        try {
+          await this.acquireBrowser();
+        } catch (error) {
           console.error(
-            "Browser has not been initialized - reporting to smartscreen failed",
+            `Browser failed to launch - reporting to smartscreen failed: ${error}`,
           );
-          return { status: "error", errorMessage: "Browser not initialized" };
+          return { status: "error", errorMessage: String(error) };
         }
 
-        const browserContext = await this.getContext();
-        const page = await browserContext.newPage();
-
+        let page: Page | null = null;
         try {
+          const browserContext = await this.getContext();
+          page = await browserContext.newPage();
+
           await spoofWindowsChrome(browserContext, page);
           await page.goto(SMARTSCREEN_REPORT_URL);
 
@@ -170,14 +246,15 @@ export class BrowserReportService {
           return { status: "success" };
         } catch (error) {
           console.error(`Error when reporting to microsoft smartscreen (${url}): ${error}`);
-          const screenshot = await this.takeFailureScreenshot(page, url);
+          const screenshot = page ? await this.takeFailureScreenshot(page, url) : null;
           return {
             status: "error",
             errorMessage: String(error),
             metadata: screenshot ? { screenshot_path: screenshot } : {},
           };
         } finally {
-          await page.close().catch(() => {});
+          await page?.close().catch(() => {});
+          this.releaseBrowser();
         }
       }
     );
@@ -195,19 +272,20 @@ export class BrowserReportService {
     url: string,
     details?: string
   ): Promise<SafeBrowsingReportStatus> {
-    await this.ensureBrowserIsHealthy();
-
-    if (this.browser == null) {
+    try {
+      await this.acquireBrowser();
+    } catch (error) {
       console.error(
-        "[safe-browsing] browser has not been initialized - report failed",
+        `[safe-browsing] browser failed to launch - report failed: ${error}`,
       );
       return "error";
     }
 
-    const context = await this.getSafeBrowsingContext();
-    const page = await context.newPage();
-
+    let page: Page | null = null;
     try {
+      const context = await this.getSafeBrowsingContext();
+      page = await context.newPage();
+
       await spoofWindowsChrome(context, page);
       await page.goto(SAFE_BROWSING_REPORT_URL);
 
@@ -262,14 +340,17 @@ export class BrowserReportService {
 
       return "success";
     } catch (error) {
-      const screenshot = await this.takeFailureScreenshot(page, url, "safebrowsing_failure", SAFE_BROWSING_SCREENSHOT_DIR);
+      const screenshot = page
+        ? await this.takeFailureScreenshot(page, url, "safebrowsing_failure", SAFE_BROWSING_SCREENSHOT_DIR)
+        : null;
       console.error(
         `[safe-browsing] error while reporting ${url}: ${error}` +
           (screenshot ? ` (screenshot: ${screenshot})` : ""),
       );
       return "error";
     } finally {
-      await page.close().catch(() => {});
+      await page?.close().catch(() => {});
+      this.releaseBrowser();
     }
   }
 
@@ -690,6 +771,7 @@ export class BrowserReportService {
   }
 
   async close() {
+    this.clearIdleCloseTimer();
     this.safeBrowsingStopped = true;
 
     const queuedTasks = this.safeBrowsingQueue.splice(0);
@@ -722,19 +804,7 @@ export class BrowserReportService {
       this.safeBrowsingActiveTask = null;
     }
 
-    if (this.safeBrowsingContext) {
-      await this.safeBrowsingContext.close().catch(() => {});
-      this.safeBrowsingContext = null;
-    }
-
-    if (this.context) {
-      await this.context.close().catch(() => {});
-      this.context = null;
-    }
-    if (this.browser) {
-      await BrowserManagerService.closeBrowser(this.browser);
-      this.browser = null;
-    }
+    await this.closeBrowserAndContexts();
   }
 }
 

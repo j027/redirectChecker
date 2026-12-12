@@ -234,15 +234,6 @@ export function startRedirectChecker() {
         console.warn("Could not read redirectPacing config before cycle, using previous/defaults:", error);
       }
 
-      // Restart browser before each run to clear lingering state. The service
-      // drains in-flight redirect operations first (bounded internally).
-      console.log("Restarting redirect checker browser before cycle...");
-      try {
-        await browserRedirectService.restartBrowser();
-      } catch (error) {
-        console.error("Error restarting redirect checker browser:", error);
-      }
-
       if (!isRunning.redirectChecker) {
         console.log("Redirect checking was cancelled");
         return;
@@ -250,7 +241,7 @@ export function startRedirectChecker() {
 
       const REDIRECT_CHECK_TIMEOUT_MS = 180000; // 3 minutes
       await withTimeout(
-        checkRedirects(),
+        browserRedirectService.runWithCycleBrowser(() => checkRedirects()),
         REDIRECT_CHECK_TIMEOUT_MS,
         "Redirect check cycle"
       );

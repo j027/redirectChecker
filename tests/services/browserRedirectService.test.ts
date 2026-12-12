@@ -1,51 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { Browser } from "patchright";
 import { BrowserRedirectService } from "../../src/services/browserRedirectService.js";
 import { BrowserManagerService } from "../../src/services/browserManagerService.js";
 
-const CLOSED_ERROR = new Error(
-  "page.evaluate: Target page, context or browser has been closed"
-);
+function createFakeBrowser(label: string) {
+  const newContext = vi.fn().mockRejectedValue(new Error(`stop-${label}`));
+  const close = vi.fn().mockResolvedValue(undefined);
+  const browser = {
+    isConnected: vi.fn().mockReturnValue(true),
+    newContext,
+    close,
+  } as unknown as Browser;
+  return { browser, newContext, close };
+}
 
-describe("BrowserRedirectService restart drain", () => {
-  let service: BrowserRedirectService;
-  let restartSpy: ReturnType<typeof vi.spyOn>;
-
-  beforeEach(() => {
-    service = new BrowserRedirectService();
-    restartSpy = vi
-      .spyOn(BrowserManagerService, "forceRestartBrowser")
-      .mockResolvedValue({} as any);
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("waits for in-flight redirect operations before restarting", async () => {
-    (service as any).inFlight = 1;
-
-    const restartPromise = service.restartBrowser();
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(restartSpy).not.toHaveBeenCalled();
-
-    (service as any).inFlight = 0;
-    (service as any).wakeWaiters();
-    await restartPromise;
-
-    expect(restartSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("restarts anyway after the drain timeout", async () => {
-    service.drainTimeoutMs = 100;
-    (service as any).inFlight = 1;
-
-    await service.restartBrowser();
-
-    expect(restartSpy).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("BrowserRedirectService retry on closed browser", () => {
+describe("BrowserRedirectService cycle vs ephemeral browsers", () => {
   let service: BrowserRedirectService;
 
   beforeEach(() => {
@@ -56,31 +25,76 @@ describe("BrowserRedirectService retry on closed browser", () => {
     vi.restoreAllMocks();
   });
 
-  it("retries once when the browser was closed mid-operation", async () => {
-    const internalSpy = vi
-      .spyOn(service as any, "handleRedirectInternal")
-      .mockRejectedValueOnce(CLOSED_ERROR)
-      .mockResolvedValueOnce("https://example.com/landing");
+  it("does not launch Chrome during init()", async () => {
+    const createSpy = vi
+      .spyOn(BrowserManagerService, "createBrowser")
+      .mockRejectedValue(new Error("should not launch Chrome during init"));
 
-    const result = await service.handleRedirect(
-      "https://example.com/ad",
-      undefined,
-      false
-    );
-
-    expect(result).toBe("https://example.com/landing");
-    expect(internalSpy).toHaveBeenCalledTimes(2);
+    await service.init();
+    expect(createSpy).not.toHaveBeenCalled();
   });
 
-  it("does not retry other errors", async () => {
-    const internalSpy = vi
-      .spyOn(service as any, "handleRedirectInternal")
-      .mockRejectedValue(new Error("navigation failed"));
+  it("reuses one browser across calls inside runWithCycleBrowser() and closes it in finally", async () => {
+    const fake = createFakeBrowser("cycle");
+    const createSpy = vi
+      .spyOn(BrowserManagerService, "createBrowser")
+      .mockResolvedValue(fake.browser);
+    const closeSpy = vi
+      .spyOn(BrowserManagerService, "closeBrowser")
+      .mockResolvedValue(undefined);
 
-    await expect(
-      service.handleRedirect("https://example.com/ad", undefined, false)
-    ).rejects.toThrow("navigation failed");
+    await service.runWithCycleBrowser(async () => {
+      await service.handleRedirect("https://example.test/one");
+      await service.handleRedirect("https://example.test/two");
+      // Still open while inside the cycle.
+      expect(closeSpy).not.toHaveBeenCalled();
+    });
 
-    expect(internalSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(fake.newContext).toHaveBeenCalledTimes(2);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith(fake.browser);
+  });
+
+  it("gives off-cycle calls an isolated ephemeral browser that does not collide with an active cycle", async () => {
+    const cycleFake = createFakeBrowser("cycle");
+    const offCycleFake = createFakeBrowser("ephemeral");
+
+    const createSpy = vi
+      .spyOn(BrowserManagerService, "createBrowser")
+      .mockResolvedValueOnce(cycleFake.browser)
+      .mockResolvedValueOnce(offCycleFake.browser);
+    const closeSpy = vi
+      .spyOn(BrowserManagerService, "closeBrowser")
+      .mockResolvedValue(undefined);
+
+    let releaseCycle!: () => void;
+    const cycleGate = new Promise<void>((resolve) => {
+      releaseCycle = resolve;
+    });
+
+    const cyclePromise = service.runWithCycleBrowser(async () => {
+      await service.handleRedirect("https://example.test/in-cycle");
+      await cycleGate;
+    });
+
+    // Wait briefly so the cycle browser has launched.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Off-cycle call (e.g. /add) runs outside the cycle's AsyncLocalStorage scope.
+    await service.handleRedirect("https://example.test/off-cycle");
+
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith(offCycleFake.browser);
+
+    // Cycle finishes and closes its own browser independently.
+    releaseCycle();
+    await cyclePromise;
+
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+    expect(closeSpy).toHaveBeenLastCalledWith(cycleFake.browser);
   });
 });

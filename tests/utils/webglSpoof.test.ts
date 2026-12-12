@@ -7,18 +7,9 @@ import { WebGLConfig } from '../../src/utils/webglConfigs.js';
 describe('WebGL Spoofing', () => {
   let browser: Browser;
   let context: BrowserContext;
-  let browserInitializing = false;
 
   beforeAll(async () => {
-    await BrowserManagerService.ensureBrowserHealth(
-      null,
-      browserInitializing,
-      async () => {
-        browserInitializing = true;
-        browser = await BrowserManagerService.createBrowser();
-        browserInitializing = false;
-      }
-    );
+    browser = await BrowserManagerService.createBrowserWithRetry(false, 3, "WebGLSpoofTest");
   });
 
   afterAll(async () => {

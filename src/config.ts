@@ -33,6 +33,17 @@ export type AdsenseTargetConfig =
       postFillSettleMs?: number;
     };
 
+export type AdSpyGlassTargetConfig =
+  | string
+  | {
+      name?: string;
+      url: string;
+      videoLinkSelector?: string;
+      clickSelector?: string;
+      maxClicks?: number;
+      maxPopups?: number;
+    };
+
 export interface DecisionModelActions {
   /** Allow a strong target verdict to rescue a non-scam page. */
   rescue?: boolean;
@@ -121,6 +132,10 @@ export type Config = {
    * Accepts plain URL strings or partial target objects; defaults to 123greetings.
    */
   adsenseTargets?: AdsenseTargetConfig[];
+  /**
+   * Optional publisher target URLs/configs overriding adspyglass.json.
+   */
+  adspyglassTargets?: AdSpyGlassTargetConfig[];
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -290,6 +305,10 @@ export async function readConfig(): Promise<Config> {
     validateAdsenseTargets(config.adsenseTargets);
   }
 
+  if (config.adspyglassTargets !== undefined) {
+    validateAdSpyGlassTargets(config.adspyglassTargets);
+  }
+
   return config;
 }
 
@@ -347,6 +366,63 @@ export function validateAdsenseTargets(targets: unknown): void {
       ) {
         throw new Error(
           `config.json adsenseTargets[${i}].postFillSettleMs must be a non-negative number.`
+        );
+      }
+    }
+  }
+}
+
+export function validateAdSpyGlassTargets(targets: unknown): void {
+  if (!Array.isArray(targets)) {
+    throw new Error("config.json adspyglassTargets must be an array.");
+  }
+
+  for (let i = 0; i < targets.length; i++) {
+    const entry = targets[i];
+    const urlStr =
+      typeof entry === "string"
+        ? entry
+        : entry !== null && typeof entry === "object"
+          ? (entry as { url?: unknown }).url
+          : undefined;
+
+    if (typeof urlStr !== "string" || urlStr.trim() === "") {
+      throw new Error(
+        `config.json adspyglassTargets[${i}] must be a URL string or an object with a non-empty "url".`
+      );
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(urlStr.trim());
+    } catch {
+      throw new Error(
+        `config.json adspyglassTargets[${i}] has invalid URL "${urlStr}".`
+      );
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(
+        `config.json adspyglassTargets[${i}] URL must use http or https.`
+      );
+    }
+
+    if (typeof entry === "object" && entry !== null) {
+      const obj = entry as Record<string, unknown>;
+      if (
+        obj.maxClicks !== undefined &&
+        (!Number.isInteger(obj.maxClicks) || (obj.maxClicks as number) <= 0)
+      ) {
+        throw new Error(
+          `config.json adspyglassTargets[${i}].maxClicks must be a positive integer.`
+        );
+      }
+      if (
+        obj.maxPopups !== undefined &&
+        (!Number.isInteger(obj.maxPopups) || (obj.maxPopups as number) <= 0)
+      ) {
+        throw new Error(
+          `config.json adspyglassTargets[${i}].maxPopups must be a positive integer.`
         );
       }
     }

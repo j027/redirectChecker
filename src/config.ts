@@ -14,6 +14,7 @@ export const HUNTER_NAMES = [
   "pornhub",
   "adspyglass",
   "exoclick",
+  "trafficstars",
   "adsense",
   "taboola",
 ] as const;
@@ -148,6 +149,10 @@ export type Config = {
    * Optional publisher target URLs/configs overriding exoclick.json.
    */
   exoclickTargets?: PopunderTargetConfig[];
+  /**
+   * Optional publisher target URLs/configs overriding trafficstars.json.
+   */
+  trafficstarsTargets?: PopunderTargetConfig[];
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -325,6 +330,10 @@ export async function readConfig(): Promise<Config> {
     validatePopunderTargets(config.exoclickTargets, "exoclickTargets");
   }
 
+  if (config.trafficstarsTargets !== undefined) {
+    validatePopunderTargets(config.trafficstarsTargets, "trafficstarsTargets");
+  }
+
   return config;
 }
 
@@ -470,6 +479,7 @@ const DEFAULT_DISABLED_HUNTERS = new Set<HunterName>([
   "pornhub",
   "taboola",
   "exoclick",
+  "trafficstars",
 ]);
 
 /** A hunter is enabled unless explicitly disabled in config. */

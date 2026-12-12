@@ -1,6 +1,6 @@
 import type { PopunderTargetConfig } from "../config.js";
 
-export type PopunderNetwork = "adspyglass" | "exoclick";
+export type PopunderNetwork = "adspyglass" | "exoclick" | "trafficstars";
 
 export interface PopunderTarget {
   name: string;
@@ -27,6 +27,11 @@ export const FALLBACK_ADSPYGLASS_TARGETS: PopunderTargetConfig[] = [
 export const FALLBACK_EXOCLICK_TARGETS: PopunderTargetConfig[] = [
   "https://wilfmovies.com/",
   "https://toongod.cc/",
+];
+
+export const FALLBACK_TRAFFICSTARS_TARGETS: PopunderTargetConfig[] = [
+  "https://asmroger.com/",
+  "https://kissjav.li/",
 ];
 
 export type PopupClassification =
@@ -129,14 +134,23 @@ const EXOCLICK_MARKERS: { label: string; pattern: RegExp }[] = [
   { label: "eas6a97888e", pattern: /\beas6a97888e\w*\b/i },
 ];
 
+const TRAFFICSTARS_MARKERS: { label: string; pattern: RegExp }[] = [
+  { label: "cdn.tsyndicate.com", pattern: /\bcdn\.tsyndicate\.com\b/i },
+  { label: "a.tsyndicate.com", pattern: /\ba\.tsyndicate\.com\b/i },
+  { label: "s.tsyndicate.com", pattern: /\bs\.tsyndicate\.com\b/i },
+  { label: "tsyndicate.com", pattern: /\btsyndicate\.com\b/i },
+  { label: "sdk/v1/p.js", pattern: /tsyndicate\.com\/sdk\/v1\/p\.js/i },
+  { label: "TSPopunder", pattern: /\bTSPopunder\b/ },
+];
+
 export interface PopunderNetworkDetection {
   networks: PopunderNetwork[];
   matches: Record<PopunderNetwork, string[]>;
 }
 
 /**
- * Inspects HTML (or concatenated script URLs) for AdSpyGlass and direct
- * ExoClick integration fingerprints.
+ * Inspects HTML (or concatenated script URLs) for AdSpyGlass, direct ExoClick,
+ * and direct TrafficStars integration fingerprints.
  */
 export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
   const adspyglassMatches = ADSPYGLASS_MARKERS.filter((m) =>
@@ -145,16 +159,21 @@ export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
   const exoclickMatches = EXOCLICK_MARKERS.filter((m) =>
     m.pattern.test(html),
   ).map((m) => m.label);
+  const trafficstarsMatches = TRAFFICSTARS_MARKERS.filter((m) =>
+    m.pattern.test(html),
+  ).map((m) => m.label);
 
   const networks: PopunderNetwork[] = [];
   if (adspyglassMatches.length > 0) networks.push("adspyglass");
   if (exoclickMatches.length > 0) networks.push("exoclick");
+  if (trafficstarsMatches.length > 0) networks.push("trafficstars");
 
   return {
     networks,
     matches: {
       adspyglass: adspyglassMatches,
       exoclick: exoclickMatches,
+      trafficstars: trafficstarsMatches,
     },
   };
 }

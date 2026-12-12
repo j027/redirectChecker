@@ -10,6 +10,7 @@ export type AlertType =
   | "pornhubAd"
   | "adspyglass"
   | "exoclick"
+  | "trafficstars"
   | "adsense"
   | "taboola";
 
@@ -75,6 +76,11 @@ function getAlertConfig(type: AlertType, isNew: boolean): { emoji: string; title
     exoclick: {
       newTitle: "NEW EXOCLICK AD SCAM DETECTED",
       existingTitle: "EXISTING EXOCLICK AD NOW MARKED AS SCAM",
+      color: 0xff0000, // Red
+    },
+    trafficstars: {
+      newTitle: "NEW TRAFFICSTARS AD SCAM DETECTED",
+      existingTitle: "EXISTING TRAFFICSTARS AD NOW MARKED AS SCAM",
       color: 0xff0000, // Red
     },
     adsense: {

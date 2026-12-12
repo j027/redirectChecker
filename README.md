@@ -25,6 +25,7 @@ Each hunter can be individually enabled or disabled under `hunters` in `config.j
 | **Typosquat** | `typosquats.json` | Enabled | Visits misspelled popular domains and prioritizes active rotating redirectors |
 | **AdSpyGlass** | `adspyglass.json` | Enabled | Triggers popunder/tabunder ads across AdSpyGlass-mediated sites and follows destinations |
 | **ExoClick** | `exoclick.json` | Opt-in | Triggers popunder/tabunder ads across direct ExoClick publisher sites |
+| **TrafficStars** | `trafficstars.json` | Opt-in | Triggers popunder/tabunder ads across direct TrafficStars (`tsyndicate.com`) publisher sites |
 | **AdSense** | `adsenseTargets` (default: 123Greetings) | Enabled | Scans GPT/AdSense ad slots, unwraps click URLs, and follows landing pages |
 | **Taboola** | Yahoo Mail | Opt-in | Signs into a configured mailbox and follows native ad placements |
 | **Search Ad** *(legacy)* | Third-party search ad portals | Opt-in | Follows sponsored links from syndicated search widgets — largely defunct after Google restricted/retired AFS/AFD third-party search arbitrage |

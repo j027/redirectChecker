@@ -82,6 +82,18 @@ describe("detectPopunderNetworks", () => {
     expect(result.matches.exoclick).toContain("a.magsrv.com");
   });
 
+  it("detects TrafficStars markers cleanly", () => {
+    const html = `
+      <script src="//cdn.tsyndicate.com/sdk/v1/p.js"></script>
+      <script>TSPopunder({ spot: "abc123" });</script>
+    `;
+    const result = detectPopunderNetworks(html);
+    expect(result.networks).toEqual(["trafficstars"]);
+    expect(result.matches.trafficstars).toContain("cdn.tsyndicate.com");
+    expect(result.matches.trafficstars).toContain("sdk/v1/p.js");
+    expect(result.matches.trafficstars).toContain("TSPopunder");
+  });
+
   it("detects both networks when present and returns empty on clean HTML", () => {
     const both = detectPopunderNetworks(
       '<script src="//cdn.tapioni.com/v2-banner.js"></script><script src="//a.realsrv.com/ad.js"></script>',
@@ -181,10 +193,17 @@ describe("AdSpyGlass target resolution and validation", () => {
 
     const minimalConfig = {} as Config;
     expect(isHunterEnabled(minimalConfig, "exoclick")).toBe(false);
+    expect(isHunterEnabled(minimalConfig, "trafficstars")).toBe(false);
     expect(isHunterEnabled(minimalConfig, "search")).toBe(false);
     expect(isHunterEnabled(minimalConfig, "pornhub")).toBe(false);
     expect(
       isHunterEnabled({ hunters: { exoclick: true } } as Config, "exoclick"),
+    ).toBe(true);
+    expect(
+      isHunterEnabled(
+        { hunters: { trafficstars: true } } as Config,
+        "trafficstars",
+      ),
     ).toBe(true);
   });
 });

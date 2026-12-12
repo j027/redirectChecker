@@ -1,6 +1,6 @@
 import { checkRedirects } from "./redirectMonitorService.js";
 import { monitorTakedownStatus } from "./takedownMonitorService.js";
-import { searchAdHunter, typosquatHunter, pornhubAdHunter, adSpyGlassHunter, exoclickHunter, adsenseHunter, taboolaHunter, hunterService } from "./hunterService.js";
+import { searchAdHunter, typosquatHunter, pornhubAdHunter, adSpyGlassHunter, exoclickHunter, trafficStarsHunter, adsenseHunter, taboolaHunter, hunterService } from "./hunterService.js";
 import { pruneOldRedirects } from "./redirectPruningService.js";
 import { browserRedirectService } from "./browserRedirectService.js";
 import { browserReportService } from "./browserReportService.js";
@@ -412,6 +412,7 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
     pornhub: { name: "PornhubAdHunter", restart: () => pornhubAdHunter.restartBrowser() },
     adspyglass: { name: "AdSpyGlassHunter", restart: () => adSpyGlassHunter.restartBrowser() },
     exoclick: { name: "ExoClickHunter", restart: () => exoclickHunter.restartBrowser() },
+    trafficstars: { name: "TrafficStarsHunter", restart: () => trafficStarsHunter.restartBrowser() },
     adsense: { name: "AdsenseHunter", restart: () => adsenseHunter.restartBrowser() },
     taboola: { name: "TaboolaHunter", restart: () => taboolaHunter.restartBrowser() },
   };
@@ -439,6 +440,9 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
         break;
       case "exoclick":
         cancellations.push(exoclickHunter.cancel());
+        break;
+      case "trafficstars":
+        cancellations.push(trafficStarsHunter.cancel());
         break;
       case "adsense":
         cancellations.push(adsenseHunter.cancel());
@@ -567,6 +571,7 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
         { hunterName: "pornhub" as const, name: "Pornhub ad hunting", type: "pornhub" as const, fn: () => pornhubAdHunter.huntPornhubAds(), cancel: () => cancelHunt("pornhub") },
         { hunterName: "adspyglass" as const, name: "AdSpyGlass ad hunting", type: "adspyglass" as const, fn: () => adSpyGlassHunter.huntAdSpyGlassAds(), cancel: () => cancelHunt("adspyglass") },
         { hunterName: "exoclick" as const, name: "ExoClick ad hunting", type: "exoclick" as const, fn: () => exoclickHunter.huntExoClickAds(), cancel: () => cancelHunt("exoclick") },
+        { hunterName: "trafficstars" as const, name: "TrafficStars ad hunting", type: "trafficstars" as const, fn: () => trafficStarsHunter.huntTrafficStarsAds(), cancel: () => cancelHunt("trafficstars") },
         { hunterName: "adsense" as const, name: "AdSense ad hunting", type: "adsense" as const, fn: () => adsenseHunter.huntAdsenseAds(), cancel: () => cancelHunt("adsense"), timeoutMs: 150000 },
         { hunterName: "taboola" as const, name: "Taboola ad hunting", type: "taboola" as const, fn: () => taboolaHunter.huntTaboolaAds(), cancel: () => cancelHunt("taboola"), timeoutMs: 180000 },
       ];

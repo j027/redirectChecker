@@ -32,11 +32,14 @@ import { logHunterEvent, type HunterType } from "./hunterEventLogger.js";
 import { trySightingAdd } from "./redirectAddService.js";
 
 export interface PopunderHunterConfig {
-  hunterType: Extract<HunterType, "adspyglass" | "exoclick">;
+  hunterType: Extract<HunterType, "adspyglass" | "exoclick" | "trafficstars">;
   displayName: string;
-  alertType: Extract<AlertType, "adspyglass" | "exoclick">;
+  alertType: Extract<AlertType, "adspyglass" | "exoclick" | "trafficstars">;
   targetsFile: string;
-  configTargetsKey: "adspyglassTargets" | "exoclickTargets";
+  configTargetsKey:
+    | "adspyglassTargets"
+    | "exoclickTargets"
+    | "trafficstarsTargets";
   fallbackTargets: PopunderTargetConfig[];
 }
 

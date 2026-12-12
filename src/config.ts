@@ -461,11 +461,16 @@ export function validateAdSpyGlassTargets(targets: unknown): void {
 }
 
 /**
- * Hunters that need an explicit opt-in. New hunters that require credentials
- * or otherwise change deployment behavior should be added here so existing
- * configs do not start them accidentally.
+ * Hunters that need an explicit opt-in in config.json. Includes hunters that
+ * require credentials (taboola), newer hunters (exoclick), and legacy hunters
+ * whose upstream ad surfaces have largely dried up (search, pornhub).
  */
-const DEFAULT_DISABLED_HUNTERS = new Set<HunterName>(["taboola", "exoclick"]);
+const DEFAULT_DISABLED_HUNTERS = new Set<HunterName>([
+  "search",
+  "pornhub",
+  "taboola",
+  "exoclick",
+]);
 
 /** A hunter is enabled unless explicitly disabled in config. */
 export function isHunterEnabled(config: Config, hunter: HunterName): boolean {

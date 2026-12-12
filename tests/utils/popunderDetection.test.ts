@@ -181,6 +181,8 @@ describe("AdSpyGlass target resolution and validation", () => {
 
     const minimalConfig = {} as Config;
     expect(isHunterEnabled(minimalConfig, "exoclick")).toBe(false);
+    expect(isHunterEnabled(minimalConfig, "search")).toBe(false);
+    expect(isHunterEnabled(minimalConfig, "pornhub")).toBe(false);
     expect(
       isHunterEnabled({ hunters: { exoclick: true } } as Config, "exoclick"),
     ).toBe(true);

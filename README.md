@@ -18,16 +18,19 @@ For full technical details on classification signals, proxy isolation, pacing sc
 
 ## Hunters
 
-Each hunter can be individually enabled or disabled in `config.json`:
+Each hunter can be individually enabled or disabled under `hunters` in `config.json`:
 
-| Hunter | Source | What it does |
-|--------|--------|--------------|
-| **Search Ad** | Search ad networks | Follows sponsored links from search ad widgets |
-| **Typosquat** | `typosquats.json` | Visits misspelled popular domains and prioritizes active rotating redirectors |
-| **Pornhub Ad** | Pornhub | Fetches and follows adult ad redirects |
-| **AdSpyGlass** | Adult sites | Triggers popunder ads on video players and follows the destination |
-| **AdSense** | Greeting card sites | Scans ad slots and follows embedded ad redirects |
-| **Taboola** | Yahoo Mail | Signs into a configured mailbox and follows native ad placements |
+| Hunter | Source | Default | What it does |
+|--------|--------|---------|--------------|
+| **Typosquat** | `typosquats.json` | Enabled | Visits misspelled popular domains and prioritizes active rotating redirectors |
+| **AdSpyGlass** | `adspyglass.json` | Enabled | Triggers popunder/tabunder ads across AdSpyGlass-mediated sites and follows destinations |
+| **ExoClick** | `exoclick.json` | Opt-in | Triggers popunder/tabunder ads across direct ExoClick publisher sites |
+| **AdSense** | `adsenseTargets` (default: 123Greetings) | Enabled | Scans GPT/AdSense ad slots, unwraps click URLs, and follows landing pages |
+| **Taboola** | Yahoo Mail | Opt-in | Signs into a configured mailbox and follows native ad placements |
+| **Search Ad** *(legacy)* | Third-party search ad portals | Opt-in | Follows sponsored links from syndicated search widgets — largely defunct after Google restricted/retired AFS/AFD third-party search arbitrage |
+| **Pornhub Ad** *(legacy)* | Pornhub / TrafficJunky | Opt-in | Fetches and follows adult ad redirects — low/zero recent scam yield after upstream moderation tightened |
+
+Legacy hunters remain in the codebase so historical database rows (`ads`, `search_ads`, `hunter_events`) stay queryable via `/ads` and `/hunterlogs`, and can still be re-enabled in `config.json` at any time.
 
 ## Tech Stack & Prerequisites
 

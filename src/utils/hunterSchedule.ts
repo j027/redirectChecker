@@ -274,6 +274,7 @@ export const POPUNDER_HUNTERS = [
   "adspyglass",
   "exoclick",
   "trafficstars",
+  "clickadilla",
 ] as const;
 
 export type PopunderHunterName = (typeof POPUNDER_HUNTERS)[number];

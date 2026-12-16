@@ -1,6 +1,10 @@
 import type { PopunderTargetConfig } from "../config.js";
 
-export type PopunderNetwork = "adspyglass" | "exoclick" | "trafficstars";
+export type PopunderNetwork =
+  | "adspyglass"
+  | "exoclick"
+  | "trafficstars"
+  | "clickadilla";
 
 export interface PopunderTarget {
   name: string;
@@ -32,6 +36,11 @@ export const FALLBACK_EXOCLICK_TARGETS: PopunderTargetConfig[] = [
 export const FALLBACK_TRAFFICSTARS_TARGETS: PopunderTargetConfig[] = [
   "https://asmroger.com/",
   "https://kissjav.li/",
+];
+
+export const FALLBACK_CLICKADILLA_TARGETS: PopunderTargetConfig[] = [
+  { url: "https://www.iranian.sex/", triggerOnHomepage: true },
+  { url: "https://balbums.st/", triggerOnHomepage: true },
 ];
 
 export type PopupClassification =
@@ -143,6 +152,17 @@ const TRAFFICSTARS_MARKERS: { label: string; pattern: RegExp }[] = [
   { label: "TSPopunder", pattern: /\bTSPopunder\b/ },
 ];
 
+const CLICKADILLA_MARKERS: { label: string; pattern: RegExp }[] = [
+  { label: "js.wpadmngr.com", pattern: /\bjs\.wpadmngr\.com\b/i },
+  { label: "wpadmngr.com", pattern: /\bwpadmngr\.com\b/i },
+  { label: "adManager.js", pattern: /\/static\/adManager\.js\b/i },
+  { label: "data-admpid", pattern: /\bdata-admpid\s*=/i },
+  { label: "clladss.com", pattern: /\bclladss\.com\b/i },
+  { label: "adclickad.com", pattern: /\badclickad\.com\b/i },
+  { label: "pointcontinentrtb.com", pattern: /\bpointcontinentrtb\.com\b/i },
+  { label: "clickadilla.com", pattern: /\bclickadilla\.com\b/i },
+];
+
 export interface PopunderNetworkDetection {
   networks: PopunderNetwork[];
   matches: Record<PopunderNetwork, string[]>;
@@ -150,7 +170,7 @@ export interface PopunderNetworkDetection {
 
 /**
  * Inspects HTML (or concatenated script URLs) for AdSpyGlass, direct ExoClick,
- * and direct TrafficStars integration fingerprints.
+ * direct TrafficStars, and direct ClickAdilla integration fingerprints.
  */
 export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
   const adspyglassMatches = ADSPYGLASS_MARKERS.filter((m) =>
@@ -162,11 +182,15 @@ export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
   const trafficstarsMatches = TRAFFICSTARS_MARKERS.filter((m) =>
     m.pattern.test(html),
   ).map((m) => m.label);
+  const clickadillaMatches = CLICKADILLA_MARKERS.filter((m) =>
+    m.pattern.test(html),
+  ).map((m) => m.label);
 
   const networks: PopunderNetwork[] = [];
   if (adspyglassMatches.length > 0) networks.push("adspyglass");
   if (exoclickMatches.length > 0) networks.push("exoclick");
   if (trafficstarsMatches.length > 0) networks.push("trafficstars");
+  if (clickadillaMatches.length > 0) networks.push("clickadilla");
 
   return {
     networks,
@@ -174,6 +198,7 @@ export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
       adspyglass: adspyglassMatches,
       exoclick: exoclickMatches,
       trafficstars: trafficstarsMatches,
+      clickadilla: clickadillaMatches,
     },
   };
 }

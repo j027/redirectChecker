@@ -33,6 +33,11 @@ const IGNORED_INFRA_HOSTS = [
   "exdynsrv.com",
   "tsyndicate.com",
   "trafficstars.com",
+  "wpadmngr.com",
+  "clladss.com",
+  "adclickad.com",
+  "pointcontinentrtb.com",
+  "clickadilla.com",
   "google.com",
   "googleapis.com",
   "gstatic.com",
@@ -66,6 +71,12 @@ const URLSCAN_QUERIES: Record<PopunderNetwork, string[]> = {
     "domain:a.tsyndicate.com",
     "domain:s.tsyndicate.com",
     "domain:pxl-eu.rtb.tsyndicate.com",
+  ],
+  clickadilla: [
+    "domain:js.wpadmngr.com AND filename:adManager.js",
+    "domain:js.wpadmngr.com",
+    "domain:clladss.com",
+    "domain:adclickad.com",
   ],
 };
 
@@ -246,6 +257,7 @@ async function verifyCandidateHtml(candidate: Candidate): Promise<VerificationRe
       ...detected.matches.adspyglass,
       ...detected.matches.exoclick,
       ...detected.matches.trafficstars,
+      ...detected.matches.clickadilla,
     ];
 
     return {
@@ -285,7 +297,9 @@ async function main(): Promise<void> {
         ? ["exoclick"]
         : networkArg === "trafficstars"
           ? ["trafficstars"]
-          : ["adspyglass", "exoclick", "trafficstars"];
+          : networkArg === "clickadilla"
+            ? ["clickadilla"]
+            : ["adspyglass", "exoclick", "trafficstars", "clickadilla"];
 
   const candidates = filePath
     ? await loadFromFile(filePath)

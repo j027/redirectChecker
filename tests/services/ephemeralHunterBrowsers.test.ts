@@ -8,6 +8,7 @@ import {
   adSpyGlassHunter,
   exoclickHunter,
   trafficStarsHunter,
+  clickadillaHunter,
   searchAdHunter,
   pornhubAdHunter,
 } from "../../src/services/hunterService.js";
@@ -28,11 +29,18 @@ describe("ephemeral hunter browser lifecycle", () => {
     await adSpyGlassHunter.init();
     await exoclickHunter.init();
     await trafficStarsHunter.init();
+    await clickadillaHunter.init();
     await searchAdHunter.init();
     await pornhubAdHunter.init();
 
     const service = new HunterService();
-    await service.init(false, ["adsense", "taboola", "exoclick", "trafficstars"]);
+    await service.init(false, [
+      "adsense",
+      "taboola",
+      "exoclick",
+      "trafficstars",
+      "clickadilla",
+    ]);
 
     expect(createSpy).not.toHaveBeenCalled();
   });

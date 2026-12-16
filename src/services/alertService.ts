@@ -11,6 +11,7 @@ export type AlertType =
   | "adspyglass"
   | "exoclick"
   | "trafficstars"
+  | "clickadilla"
   | "adsense"
   | "taboola";
 
@@ -81,6 +82,11 @@ function getAlertConfig(type: AlertType, isNew: boolean): { emoji: string; title
     trafficstars: {
       newTitle: "NEW TRAFFICSTARS AD SCAM DETECTED",
       existingTitle: "EXISTING TRAFFICSTARS AD NOW MARKED AS SCAM",
+      color: 0xff0000, // Red
+    },
+    clickadilla: {
+      newTitle: "NEW CLICKADILLA AD SCAM DETECTED",
+      existingTitle: "EXISTING CLICKADILLA AD NOW MARKED AS SCAM",
       color: 0xff0000, // Red
     },
     adsense: {

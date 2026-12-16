@@ -26,6 +26,7 @@ Each hunter can be individually enabled or disabled under `hunters` in `config.j
 | **AdSpyGlass** | `adspyglass.json` | Enabled | Triggers popunder/tabunder ads across AdSpyGlass-mediated sites and follows destinations |
 | **ExoClick** | `exoclick.json` | Opt-in | Triggers popunder/tabunder ads across direct ExoClick publisher sites |
 | **TrafficStars** | `trafficstars.json` | Opt-in | Triggers popunder/tabunder ads across direct TrafficStars (`tsyndicate.com`) publisher sites |
+| **ClickAdilla** | `clickadilla.json` | Opt-in | Triggers popunder/tabunder ads across direct ClickAdilla (`wpadmngr.com`) publisher sites |
 | **AdSense** | `adsenseTargets` (default: 123Greetings) | Enabled | Scans GPT/AdSense ad slots, unwraps click URLs, and follows landing pages |
 | **Taboola** | Yahoo Mail | Opt-in | Signs into a configured mailbox and follows native ad placements |
 | **Search Ad** *(legacy)* | Third-party search ad portals | Opt-in | Follows sponsored links from syndicated search widgets — largely defunct after Google restricted/retired AFS/AFD third-party search arbitrage |
@@ -33,7 +34,7 @@ Each hunter can be individually enabled or disabled under `hunters` in `config.j
 
 Legacy hunters remain in the codebase so historical database rows (`ads`, `search_ads`, `hunter_events`) stay queryable via `/ads` and `/hunterlogs`, and can still be re-enabled in `config.json` at any time.
 
-Enabled popunder hunters (**AdSpyGlass**, **ExoClick**, **TrafficStars**) automatically share a single scheduler slot and rotate round-robin across cycles so each mobile IP only visits one popunder network per cycle.
+Enabled popunder hunters (**AdSpyGlass**, **ExoClick**, **TrafficStars**, **ClickAdilla**) automatically share a single scheduler slot and rotate round-robin across cycles so each mobile IP only visits one popunder network per cycle.
 
 ## Tech Stack & Prerequisites
 

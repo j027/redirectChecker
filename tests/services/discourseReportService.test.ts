@@ -1,9 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-// Mock external dependencies
-vi.mock("undici", () => ({
-  fetch: vi.fn(),
-}));
+// Mock external dependencies while preserving real FormData from undici
+vi.mock("undici", async () => {
+  const actual = await vi.importActual<typeof import("undici")>("undici");
+  return {
+    ...actual,
+    fetch: vi.fn(),
+  };
+});
 
 vi.mock("../../src/config.js", () => ({
   readConfig: vi.fn(),
@@ -15,12 +19,39 @@ vi.mock("../../src/dbPool.js", () => ({
   },
 }));
 
-import { fetch } from "undici";
+import { fetch, FormData } from "undici";
 import { readConfig } from "../../src/config.js";
 import { reportToDiscourse } from "../../src/services/discourseReportService.js";
 
 const mockFetch = vi.mocked(fetch);
 const mockReadConfig = vi.mocked(readConfig);
+
+const SAMPLE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+  "base64"
+);
+
+function jsonResponse(body: unknown, status = 200, statusText = "OK") {
+  const text = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText,
+    headers: new Headers({ "content-type": "application/json" }),
+    json: async () => body,
+    text: async () => text,
+  } as unknown as Awaited<ReturnType<typeof fetch>>;
+}
+
+function headResponse(status: number, contentType = "image/png") {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : "Not Found",
+    headers: new Headers({ "content-type": contentType }),
+    text: async () => "",
+  } as unknown as Awaited<ReturnType<typeof fetch>>;
+}
 
 function baseConfig() {
   return {
@@ -37,6 +68,8 @@ function baseConfig() {
     virusTotalApiKey: "",
     microsoftUsername: "",
     microsoftPassword: "",
+    yahooUsername: "",
+    yahooPassword: "",
     kasperskyApiKey: "",
     metaDefenderApiKey: "",
     checkPhishApiKey: "",
@@ -58,6 +91,17 @@ function baseConfig() {
   };
 }
 
+function configuredDiscourse() {
+  return {
+    ...baseConfig(),
+    discourseBaseUrl: "https://forum.example.com/",
+    discourseApiKey: "secret-key",
+    discourseApiUsername: "scanner-bot",
+    discourseTopicId: 12345,
+    discourseBypassHeader: "super-secret",
+  };
+}
+
 describe("Discourse reporting", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -70,123 +114,255 @@ describe("Discourse reporting", () => {
   it("skips reporting when Discourse config is missing", async () => {
     mockReadConfig.mockResolvedValue(baseConfig());
 
-    await reportToDiscourse(
+    const outcome = await reportToDiscourse(
       "https://example.com",
       "https://redirect.example.com",
+      SAMPLE_PNG,
       null,
       null
     );
+    expect(outcome.status).toBe("skipped");
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("creates a post with a URLScan screenshot when UUID is provided", async () => {
-    mockReadConfig.mockResolvedValue({
-      ...baseConfig(),
-      discourseBaseUrl: "https://forum.example.com",
-      discourseApiKey: "secret-key",
-      discourseApiUsername: "scanner-bot",
-      discourseTopicId: 12345,
-      discourseBypassHeader: "super-secret",
-    });
+  it("uploads native screenshot and links both URLScan and Cloudflare Radar", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
 
-    mockFetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: async () => ({ id: 99, topic_id: 12345, post_number: 7 }),
-      text: async () => "",
-    } as Response);
+    mockFetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 42,
+          url: "https://cdn.example.com/original/abc.png",
+          short_url: "upload://testUpload123.png",
+          width: 1280,
+          height: 720,
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 99, topic_id: 12345, post_number: 7 })
+      );
 
-    await reportToDiscourse(
+    const outcome = await reportToDiscourse(
       "https://example.com",
       "https://redirect.example.com",
+      SAMPLE_PNG,
       "cf-scan-id-123",
       "urlscan-uuid-456"
     );
 
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    const postInit = mockFetch.mock.calls[0]![1] as RequestInit;
-    expect(postInit.method).toBe("POST");
-    const postHeaders = postInit.headers as Record<string, string>;
-    expect(postHeaders["Api-Key"]).toBe("secret-key");
-    expect(postHeaders["Api-Username"]).toBe("scanner-bot");
-    expect(postHeaders["x-bypass-protection"]).toBe("super-secret");
+    expect(outcome.status).toBe("success");
+    expect(outcome.externalUrl).toBe("https://forum.example.com/t/12345/7");
+    expect(outcome.metadata).toMatchObject({
+      enqueued: false,
+      screenshot_source: "discourse_upload",
+      upload_id: 42,
+    });
 
-    const postBody = JSON.parse(postInit.body as string);
+    // Only upload + post (no URLScan HEAD poll needed when upload succeeds)
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    const [uploadUrl, uploadInit] = mockFetch.mock.calls[0]!;
+    expect(uploadUrl).toBe("https://forum.example.com/uploads.json");
+    expect(uploadInit?.method).toBe("POST");
+    const uploadHeaders = uploadInit?.headers as Record<string, string>;
+    expect(uploadHeaders["Api-Key"]).toBe("secret-key");
+    expect(uploadHeaders["Api-Username"]).toBe("scanner-bot");
+    expect(uploadHeaders["x-bypass-protection"]).toBe("super-secret");
+    expect(uploadHeaders["Accept"]).toBe("application/json");
+    expect(uploadInit?.body).toBeInstanceOf(FormData);
+    const form = uploadInit?.body as FormData;
+    expect(form.get("type")).toBe("composer");
+    expect(form.get("synchronous")).toBe("true");
+    expect(form.get("file")).toBeTruthy();
+
+    const [postUrl, postInit] = mockFetch.mock.calls[1]!;
+    expect(postUrl).toBe("https://forum.example.com/posts.json");
+    expect(postInit?.method).toBe("POST");
+    const postBody = JSON.parse(postInit?.body as string);
     expect(postBody.topic_id).toBe(12345);
-    expect(postBody.raw).toContain("https://example.com");
+    expect(postBody.raw).toContain("**URL:** https://example.com");
     expect(postBody.raw).toContain(
-      "https://urlscan.io/screenshots/urlscan-uuid-456.png"
+      "**Source redirect:** https://redirect.example.com"
     );
     expect(postBody.raw).toContain(
-      "https://urlscan.io/result/urlscan-uuid-456/"
+      "![screenshot|1280x720](upload://testUpload123.png)"
     );
-    expect(postBody.raw).not.toContain("radar.cloudflare.com");
-    expect(postBody.raw).not.toContain("Identified by");
+    expect(postBody.raw).toContain(
+      "[View scan on URLScan](https://urlscan.io/result/urlscan-uuid-456/)"
+    );
+    expect(postBody.raw).toContain(
+      "[View scan on Cloudflare Radar](https://radar.cloudflare.com/scan/cf-scan-id-123)"
+    );
+    expect(postBody.raw).not.toContain("urlscan.io/screenshots/");
+    expect(postBody.raw).not.toContain("radar.cloudflare.com/api/url-scanner/");
     expect(postBody.raw).toContain("not been verified by a human");
   });
 
-  it("falls back to a Cloudflare Radar screenshot when no URLScan UUID is provided", async () => {
-    mockReadConfig.mockResolvedValue({
-      ...baseConfig(),
-      discourseBaseUrl: "https://forum.example.com",
-      discourseApiKey: "secret-key",
-      discourseApiUsername: "scanner-bot",
-      discourseTopicId: 12345,
+  it("falls back to URLScan screenshot after upload failure when HEAD returns 200", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
+
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ errors: ["boom"] }, 500, "Error"))
+      .mockResolvedValueOnce(headResponse(404))
+      .mockResolvedValueOnce(headResponse(200, "image/png"))
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 100, topic_id: 12345, post_number: 8 })
+      );
+
+    const outcome = await reportToDiscourse(
+      "https://example.com",
+      "https://example.com",
+      SAMPLE_PNG,
+      "cf-scan-id-123",
+      "urlscan-uuid-456",
+      undefined,
+      { urlscanPollIntervalMs: 0, urlscanPollMaxAttempts: 3 }
+    );
+
+    expect(outcome.status).toBe("success");
+    expect(outcome.metadata).toMatchObject({
+      screenshot_source: "urlscan",
     });
 
-    mockFetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: async () => ({ id: 99, topic_id: 12345, post_number: 7 }),
-      text: async () => "",
-    } as Response);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+    expect(mockFetch.mock.calls[1]![0]).toBe(
+      "https://urlscan.io/screenshots/urlscan-uuid-456.png"
+    );
+    expect(mockFetch.mock.calls[1]![1]?.method).toBe("HEAD");
 
-    await reportToDiscourse(
+    const postBody = JSON.parse(mockFetch.mock.calls[3]![1]?.body as string);
+    expect(postBody.raw).toContain(
+      "![URLScan screenshot](https://urlscan.io/screenshots/urlscan-uuid-456.png)"
+    );
+    expect(postBody.raw).toContain(
+      "[View scan on URLScan](https://urlscan.io/result/urlscan-uuid-456/)"
+    );
+    expect(postBody.raw).toContain(
+      "[View scan on Cloudflare Radar](https://radar.cloudflare.com/scan/cf-scan-id-123)"
+    );
+  });
+
+  it("omits URLScan screenshot embed when URLScan keeps returning 404 placeholder", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
+
+    mockFetch
+      .mockResolvedValueOnce(headResponse(404, "image/png"))
+      .mockResolvedValueOnce(headResponse(404, "image/png"))
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 101, topic_id: 12345, post_number: 9 })
+      );
+
+    const outcome = await reportToDiscourse(
       "https://example.com",
       "https://example.com",
+      null,
+      "cf-scan-id-789",
+      "urlscan-uuid-missing",
+      undefined,
+      { urlscanPollIntervalMs: 0, urlscanPollMaxAttempts: 2 }
+    );
+
+    expect(outcome.status).toBe("success");
+    expect(outcome.metadata).toMatchObject({
+      screenshot_source: "none",
+    });
+
+    const postBody = JSON.parse(mockFetch.mock.calls[2]![1]?.body as string);
+    expect(postBody.raw).not.toContain("urlscan.io/screenshots/");
+    expect(postBody.raw).toContain(
+      "[View scan on URLScan](https://urlscan.io/result/urlscan-uuid-missing/)"
+    );
+    expect(postBody.raw).toContain(
+      "[View scan on Cloudflare Radar](https://radar.cloudflare.com/scan/cf-scan-id-789)"
+    );
+  });
+
+  it("links Cloudflare Radar without embedding its challenge-gated screenshot URL", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
+
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse({ id: 102, topic_id: 12345, post_number: 10 })
+    );
+
+    const outcome = await reportToDiscourse(
+      "https://example.com",
+      "https://example.com",
+      null,
       "cf-scan-id-789",
       null
     );
 
+    expect(outcome.status).toBe("success");
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    const postInit = mockFetch.mock.calls[0]![1] as RequestInit;
-    const postBody = JSON.parse(postInit.body as string);
+    const postBody = JSON.parse(mockFetch.mock.calls[0]![1]?.body as string);
     expect(postBody.raw).toContain(
-      "https://radar.cloudflare.com/api/url-scanner/cf-scan-id-789/screenshot"
+      "[View scan on Cloudflare Radar](https://radar.cloudflare.com/scan/cf-scan-id-789)"
     );
-    expect(postBody.raw).toContain(
-      "https://radar.cloudflare.com/scan/cf-scan-id-789"
-    );
+    expect(postBody.raw).not.toContain("radar.cloudflare.com/api/url-scanner/");
     expect(postBody.raw).not.toContain("urlscan.io");
-    expect(postBody.raw).not.toContain("Identified by");
   });
 
-  it("creates a post without a screenshot when no scanner ids are provided", async () => {
-    mockReadConfig.mockResolvedValue({
-      ...baseConfig(),
-      discourseBaseUrl: "https://forum.example.com",
-      discourseApiKey: "secret-key",
-      discourseApiUsername: "scanner-bot",
-      discourseTopicId: 12345,
-    });
+  it("creates a post without image or scanner links when none are provided", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
 
-    mockFetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: async () => ({ id: 99, topic_id: 12345, post_number: 7 }),
-      text: async () => "",
-    } as Response);
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse({ id: 103, topic_id: 12345, post_number: 11 })
+    );
 
-    await reportToDiscourse("https://example.com", "https://example.com", null, null);
+    await reportToDiscourse(
+      "https://example.com",
+      "https://example.com",
+      null,
+      null,
+      null
+    );
 
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    const postInit = mockFetch.mock.calls[0]![1] as RequestInit;
-    const postBody = JSON.parse(postInit.body as string);
+    const postBody = JSON.parse(mockFetch.mock.calls[0]![1]?.body as string);
     expect(postBody.raw).not.toContain("radar.cloudflare.com");
     expect(postBody.raw).not.toContain("urlscan.io");
-    expect(postBody.raw).not.toContain("Identified by");
+    expect(postBody.raw).not.toContain("![");
+  });
+
+  it("logs enqueued moderation-queue responses as submitted with pending_post_id", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
+
+    mockFetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 43,
+          short_url: "upload://abc123.png",
+          width: 800,
+          height: 600,
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          action: "enqueued",
+          success: true,
+          pending_count: 1,
+          pending_post: { id: 1001 },
+        })
+      );
+
+    const outcome = await reportToDiscourse(
+      "https://example.com",
+      "https://example.com",
+      SAMPLE_PNG,
+      "cf-1",
+      "us-1"
+    );
+
+    expect(outcome.status).toBe("submitted");
+    expect(outcome.externalId).toBe("1001");
+    expect(outcome.externalUrl).toBeNull();
+    expect(outcome.metadata).toMatchObject({
+      enqueued: true,
+      pending_post_id: 1001,
+      topic_id: 12345,
+      post_number: null,
+      screenshot_source: "discourse_upload",
+      upload_id: 43,
+    });
   });
 });

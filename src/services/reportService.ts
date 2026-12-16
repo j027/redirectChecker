@@ -1161,7 +1161,16 @@ export async function reportSite(
   reports.push(sendMessageToDiscord(site, redirect, options?.signals, options?.confidenceScore, enrichedContext));
 
   // report to Discourse
-  reports.push(reportToDiscourse(site, redirect, cloudflareScanId, urlscanUuid, enrichedContext));
+  reports.push(
+    reportToDiscourse(
+      site,
+      redirect,
+      screenshot,
+      cloudflareScanId,
+      urlscanUuid,
+      enrichedContext
+    )
+  );
 
   // MSRC reporting for Microsoft-hosted scam URLs
   try {

@@ -4,6 +4,9 @@ import {
   DEFAULT_HUNTER_PACING,
   DEFAULT_REDIRECT_PACING,
   getHunterPacingWindow,
+  isPopunderHunter,
+  POPUNDER_HUNTERS,
+  selectCycleHunters,
   validateHunterPacingConfig,
 } from "../../src/utils/hunterSchedule.js";
 
@@ -254,6 +257,115 @@ describe("hunterSchedule", () => {
       );
       expect(clamped.clampedToPeakOpen).toBe(true);
       expect(clamped.delaySec).toBe(900);
+    });
+  });
+
+  describe("selectCycleHunters (rotating shared popunder slot)", () => {
+    const ordered = [
+      { hunterName: "search" },
+      { hunterName: "typosquat" },
+      { hunterName: "pornhub" },
+      { hunterName: "adspyglass" },
+      { hunterName: "exoclick" },
+      { hunterName: "trafficstars" },
+      { hunterName: "adsense" },
+      { hunterName: "taboola" },
+    ];
+
+    it("identifies popunder hunters consistently", () => {
+      expect(POPUNDER_HUNTERS).toEqual(["adspyglass", "exoclick", "trafficstars"]);
+      expect(isPopunderHunter("adspyglass")).toBe(true);
+      expect(isPopunderHunter("exoclick")).toBe(true);
+      expect(isPopunderHunter("trafficstars")).toBe(true);
+      expect(isPopunderHunter("typosquat")).toBe(false);
+      expect(isPopunderHunter("taboola")).toBe(false);
+    });
+
+    it("returns only non-popunder hunters when no popunder hunter is enabled", () => {
+      const result = selectCycleHunters(ordered, ["typosquat", "taboola"], 0);
+      expect(result.hunters.map((h) => h.hunterName)).toEqual([
+        "typosquat",
+        "taboola",
+      ]);
+      expect(result.selectedPopunder).toBeNull();
+      expect(result.enabledPopunderHunters).toEqual([]);
+      expect(result.nextPopunderRotationIndex).toBe(0);
+    });
+
+    it("runs the single enabled popunder hunter every cycle in its slot", () => {
+      const enabled = ["typosquat", "exoclick", "taboola"];
+      const c1 = selectCycleHunters(ordered, enabled, 0);
+      const c2 = selectCycleHunters(ordered, enabled, c1.nextPopunderRotationIndex);
+
+      expect(c1.hunters.map((h) => h.hunterName)).toEqual([
+        "typosquat",
+        "exoclick",
+        "taboola",
+      ]);
+      expect(c1.selectedPopunder).toBe("exoclick");
+      expect(c1.nextPopunderRotationIndex).toBe(0);
+      expect(c2.hunters.map((h) => h.hunterName)).toEqual([
+        "typosquat",
+        "exoclick",
+        "taboola",
+      ]);
+    });
+
+    it("rotates round-robin across 3 enabled popunder hunters in a single shared slot", () => {
+      const enabled = [
+        "typosquat",
+        "adspyglass",
+        "exoclick",
+        "trafficstars",
+        "taboola",
+      ];
+
+      let cursor = 0;
+      const picked: Array<string | null> = [];
+      const schedules: string[][] = [];
+
+      for (let i = 0; i < 4; i++) {
+        const res = selectCycleHunters(ordered, enabled, cursor);
+        picked.push(res.selectedPopunder);
+        schedules.push(res.hunters.map((h) => h.hunterName));
+        cursor = res.nextPopunderRotationIndex;
+      }
+
+      expect(picked).toEqual([
+        "adspyglass",
+        "exoclick",
+        "trafficstars",
+        "adspyglass",
+      ]);
+      expect(schedules).toEqual([
+        ["typosquat", "adspyglass", "taboola"],
+        ["typosquat", "exoclick", "taboola"],
+        ["typosquat", "trafficstars", "taboola"],
+        ["typosquat", "adspyglass", "taboola"],
+      ]);
+    });
+
+    it("alternates cleanly when 2 popunder hunters are enabled", () => {
+      const enabled = ["typosquat", "adspyglass", "trafficstars", "adsense"];
+      const c1 = selectCycleHunters(ordered, enabled, 0);
+      const c2 = selectCycleHunters(ordered, enabled, c1.nextPopunderRotationIndex);
+      const c3 = selectCycleHunters(ordered, enabled, c2.nextPopunderRotationIndex);
+
+      expect(c1.hunters.map((h) => h.hunterName)).toEqual([
+        "typosquat",
+        "adspyglass",
+        "adsense",
+      ]);
+      expect(c2.hunters.map((h) => h.hunterName)).toEqual([
+        "typosquat",
+        "trafficstars",
+        "adsense",
+      ]);
+      expect(c3.hunters.map((h) => h.hunterName)).toEqual([
+        "typosquat",
+        "adspyglass",
+        "adsense",
+      ]);
     });
   });
 });

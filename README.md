@@ -33,6 +33,8 @@ Each hunter can be individually enabled or disabled under `hunters` in `config.j
 
 Legacy hunters remain in the codebase so historical database rows (`ads`, `search_ads`, `hunter_events`) stay queryable via `/ads` and `/hunterlogs`, and can still be re-enabled in `config.json` at any time.
 
+Enabled popunder hunters (**AdSpyGlass**, **ExoClick**, **TrafficStars**) automatically share a single scheduler slot and rotate round-robin across cycles so each mobile IP only visits one popunder network per cycle.
+
 ## Tech Stack & Prerequisites
 
 - **Stack:** Node.js 24, TypeScript, PostgreSQL 18, Patchright (Chrome), ONNX Runtime, Discord.js, Vitest

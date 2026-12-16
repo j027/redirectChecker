@@ -2,10 +2,13 @@ import "dotenv/config";
 import {promises as fs} from "fs";
 import {
   DEFAULT_REDIRECT_PACING,
+  POPUNDER_HUNTERS,
   type HunterPacingConfig,
+  type PopunderHunterName,
   validateHunterPacingConfig,
 } from "./utils/hunterSchedule.js";
 
+export { POPUNDER_HUNTERS, type PopunderHunterName };
 export type { HunterPacingConfig };
 
 export const HUNTER_NAMES = [

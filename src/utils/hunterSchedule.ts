@@ -264,3 +264,88 @@ export function computeNextHunterDelay(
     window,
   };
 }
+
+/**
+ * Popunder hunters share one scheduler slot per cycle and rotate round-robin
+ * across whichever of them are enabled, keeping cycle length and per-IP
+ * popunder traffic flat as additional networks are added.
+ */
+export const POPUNDER_HUNTERS = [
+  "adspyglass",
+  "exoclick",
+  "trafficstars",
+] as const;
+
+export type PopunderHunterName = (typeof POPUNDER_HUNTERS)[number];
+
+const POPUNDER_HUNTER_SET = new Set<string>(POPUNDER_HUNTERS);
+
+export function isPopunderHunter(hunterName: string): hunterName is PopunderHunterName {
+  return POPUNDER_HUNTER_SET.has(hunterName);
+}
+
+export interface CycleHunterSelection<T extends { hunterName: string }> {
+  hunters: T[];
+  selectedPopunder: PopunderHunterName | null;
+  enabledPopunderHunters: PopunderHunterName[];
+  nextPopunderRotationIndex: number;
+}
+
+/**
+ * Selects the hunters to run in a single scheduler cycle.
+ *
+ * Non-popunder hunters run every cycle in their canonical order. All enabled
+ * popunder hunters share a single slot (at the position of the first enabled
+ * popunder hunter) and rotate strictly round-robin across cycles.
+ */
+export function selectCycleHunters<T extends { hunterName: string }>(
+  orderedHunters: readonly T[],
+  enabledHunters: readonly string[],
+  popunderRotationIndex: number
+): CycleHunterSelection<T> {
+  const enabledSet = new Set(enabledHunters);
+  const enabledPopunderEntries = orderedHunters.filter(
+    (entry) => enabledSet.has(entry.hunterName) && isPopunderHunter(entry.hunterName)
+  );
+  const enabledPopunderHunters = enabledPopunderEntries.map(
+    (entry) => entry.hunterName as PopunderHunterName
+  );
+
+  let selectedPopunderEntry: T | null = null;
+  let nextPopunderRotationIndex = popunderRotationIndex;
+
+  if (enabledPopunderEntries.length > 0) {
+    const safeIndex =
+      ((popunderRotationIndex % enabledPopunderEntries.length) +
+        enabledPopunderEntries.length) %
+      enabledPopunderEntries.length;
+    selectedPopunderEntry = enabledPopunderEntries[safeIndex]!;
+    nextPopunderRotationIndex = (safeIndex + 1) % enabledPopunderEntries.length;
+  }
+
+  const hunters: T[] = [];
+  let popunderSlotInserted = false;
+
+  for (const entry of orderedHunters) {
+    if (!enabledSet.has(entry.hunterName)) continue;
+
+    if (isPopunderHunter(entry.hunterName)) {
+      if (!popunderSlotInserted && selectedPopunderEntry != null) {
+        hunters.push(selectedPopunderEntry);
+        popunderSlotInserted = true;
+      }
+      continue;
+    }
+
+    hunters.push(entry);
+  }
+
+  return {
+    hunters,
+    selectedPopunder: selectedPopunderEntry
+      ? (selectedPopunderEntry.hunterName as PopunderHunterName)
+      : null,
+    enabledPopunderHunters,
+    nextPopunderRotationIndex,
+  };
+}

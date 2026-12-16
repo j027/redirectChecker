@@ -20,6 +20,8 @@ import {
   computeNextHunterDelay,
   DEFAULT_REDIRECT_PACING,
   getHunterPacingWindow,
+  isPopunderHunter,
+  selectCycleHunters,
   type HunterPacingMode,
 } from "../utils/hunterSchedule.js";
 import { fetch, ProxyAgent } from "undici";
@@ -390,9 +392,19 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
   if (isRunning.adHunter) return;
   isRunning.adHunter = true;
   adHunterAbortController = new AbortController();
-  console.log(`Starting ad hunter service (enabled: ${enabledHunters.join(", ") || "none"})`);
+  const enabledPopunderOrder = HUNTER_NAMES.filter(
+    (name) => enabledHunters.includes(name) && isPopunderHunter(name)
+  );
+  const rotationSuffix =
+    enabledPopunderOrder.length > 1
+      ? ` | popunder slot rotation: ${enabledPopunderOrder.join(" -> ")}`
+      : "";
+  console.log(
+    `Starting ad hunter service (enabled: ${enabledHunters.join(", ") || "none"}${rotationSuffix})`
+  );
 
   let isHuntingInProgress = false;
+  let popunderRotationIndex = 0;
   const activeHunts = new Set<Promise<unknown>>();
 
   const hunterClosers: Partial<
@@ -515,22 +527,9 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
         console.warn("Could not read hunterPacing config before cycle, using previous/defaults:", error);
       }
 
-      const cycleWindow = getHunterPacingWindow(lastHunterPacingConfig);
-      await logHunterEvent("scheduler", "cycle_start", "Starting hunting cycle", {
-        enabled_hunters: enabledHunters,
-        pacing_mode: cycleWindow.mode,
-      });
-
-      console.log("Starting hunting cycle...");
-
-      const TIMEOUT_MS = 120000; // 2 minutes
-      const cycleStartTime = Date.now();
-
-      // Log current hunter proxy IP at the start of each cycle
-      await logHunterProxyIp();
-
       // Run hunt operations sequentially with staggered delays (2-8s between each)
-      // This looks more realistic than parallel requests from the same IP
+      // This looks more realistic than parallel requests from the same IP.
+      // Enabled popunder hunters share one slot and rotate round-robin per cycle.
       const allHunters: {
         hunterName: HunterName;
         name: string;
@@ -548,7 +547,30 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
         { hunterName: "adsense" as const, name: "AdSense ad hunting", type: "adsense" as const, fn: () => adsenseHunter.huntAdsenseAds(), cancel: () => cancelHunt("adsense"), timeoutMs: 150000 },
         { hunterName: "taboola" as const, name: "Taboola ad hunting", type: "taboola" as const, fn: () => taboolaHunter.huntTaboolaAds(), cancel: () => cancelHunt("taboola"), timeoutMs: 180000 },
       ];
-      const hunters = allHunters.filter(hunter => enabledHunters.includes(hunter.hunterName));
+      const {
+        hunters,
+        selectedPopunder,
+        nextPopunderRotationIndex,
+      } = selectCycleHunters(allHunters, enabledHunters, popunderRotationIndex);
+      popunderRotationIndex = nextPopunderRotationIndex;
+
+      const cycleWindow = getHunterPacingWindow(lastHunterPacingConfig);
+      await logHunterEvent("scheduler", "cycle_start", "Starting hunting cycle", {
+        enabled_hunters: enabledHunters,
+        scheduled_hunters: hunters.map((h) => h.hunterName),
+        popunder_hunter: selectedPopunder,
+        pacing_mode: cycleWindow.mode,
+      });
+
+      console.log(
+        `Starting hunting cycle... (${hunters.map((h) => h.hunterName).join(", ") || "none"})`
+      );
+
+      const TIMEOUT_MS = 120000; // 2 minutes
+      const cycleStartTime = Date.now();
+
+      // Log current hunter proxy IP at the start of each cycle
+      await logHunterProxyIp();
 
       for (let i = 0; i < hunters.length; i++) {
         const hunter = hunters[i];

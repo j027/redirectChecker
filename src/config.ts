@@ -19,6 +19,7 @@ export const HUNTER_NAMES = [
   "exoclick",
   "trafficstars",
   "clickadilla",
+  "hilltopads",
   "adsense",
   "taboola",
 ] as const;
@@ -161,6 +162,10 @@ export type Config = {
    * Optional publisher target URLs/configs overriding clickadilla.json.
    */
   clickadillaTargets?: PopunderTargetConfig[];
+  /**
+   * Optional publisher target URLs/configs overriding hilltopads.json.
+   */
+  hilltopadsTargets?: PopunderTargetConfig[];
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -346,6 +351,10 @@ export async function readConfig(): Promise<Config> {
     validatePopunderTargets(config.clickadillaTargets, "clickadillaTargets");
   }
 
+  if (config.hilltopadsTargets !== undefined) {
+    validatePopunderTargets(config.hilltopadsTargets, "hilltopadsTargets");
+  }
+
   return config;
 }
 
@@ -493,6 +502,7 @@ const DEFAULT_DISABLED_HUNTERS = new Set<HunterName>([
   "exoclick",
   "trafficstars",
   "clickadilla",
+  "hilltopads",
 ]);
 
 /** A hunter is enabled unless explicitly disabled in config. */

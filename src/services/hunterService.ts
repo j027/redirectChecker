@@ -27,6 +27,7 @@ import { AdSpyGlassHunter } from "./adSpyGlassHunter.js";
 import { ExoClickHunter } from "./exoclickHunter.js";
 import { TrafficStarsHunter } from "./trafficStarsHunter.js";
 import { ClickAdillaHunter } from "./clickadillaHunter.js";
+import { HilltopAdsHunter } from "./hilltopadsHunter.js";
 import { AdsenseHunter } from "./adsenseHunter.js";
 import { TaboolaHunter } from "./taboolaHunter.js";
 import { createSignalService, DetectedSignals, createEmptySignals } from "./signalService.js";
@@ -55,6 +56,7 @@ export const adSpyGlassHunter = new AdSpyGlassHunter();
 export const exoclickHunter = new ExoClickHunter();
 export const trafficStarsHunter = new TrafficStarsHunter();
 export const clickadillaHunter = new ClickAdillaHunter();
+export const hilltopAdsHunter = new HilltopAdsHunter();
 export const adsenseHunter = new AdsenseHunter();
 export const taboolaHunter = new TaboolaHunter();
 
@@ -88,6 +90,9 @@ export class HunterService {
     }
     if (huntersToInit.includes("clickadilla")) {
       await clickadillaHunter.init();
+    }
+    if (huntersToInit.includes("hilltopads")) {
+      await hilltopAdsHunter.init();
     }
     if (huntersToInit.includes("adsense")) {
       await adsenseHunter.init();
@@ -174,6 +179,10 @@ export class HunterService {
 
   public async huntClickAdillaAds() {
     return await clickadillaHunter.huntClickAdillaAds();
+  }
+
+  public async huntHilltopAdsAds() {
+    return await hilltopAdsHunter.huntHilltopAdsAds();
   }
 
   public async huntAdsenseAds() {
@@ -617,6 +626,7 @@ export class HunterService {
     await exoclickHunter.close();
     await trafficStarsHunter.close();
     await clickadillaHunter.close();
+    await hilltopAdsHunter.close();
     await adsenseHunter.close();
     await taboolaHunter.close();
   }

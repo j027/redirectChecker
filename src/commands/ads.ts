@@ -31,6 +31,7 @@ export const adsCommand: CommandDefinition = {
           { name: "ExoClick", value: "exoclick" },
           { name: "TrafficStars", value: "trafficstars" },
           { name: "ClickAdilla", value: "clickadilla" },
+          { name: "HilltopAds", value: "hilltopads" },
           { name: "AdSense", value: "adsense" },
           { name: "Taboola", value: "taboola" }
         )

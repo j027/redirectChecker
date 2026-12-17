@@ -34,19 +34,20 @@ import { trySightingAdd } from "./redirectAddService.js";
 export interface PopunderHunterConfig {
   hunterType: Extract<
     HunterType,
-    "adspyglass" | "exoclick" | "trafficstars" | "clickadilla"
+    "adspyglass" | "exoclick" | "trafficstars" | "clickadilla" | "hilltopads"
   >;
   displayName: string;
   alertType: Extract<
     AlertType,
-    "adspyglass" | "exoclick" | "trafficstars" | "clickadilla"
+    "adspyglass" | "exoclick" | "trafficstars" | "clickadilla" | "hilltopads"
   >;
   targetsFile: string;
   configTargetsKey:
     | "adspyglassTargets"
     | "exoclickTargets"
     | "trafficstarsTargets"
-    | "clickadillaTargets";
+    | "clickadillaTargets"
+    | "hilltopadsTargets";
   fallbackTargets: PopunderTargetConfig[];
 }
 

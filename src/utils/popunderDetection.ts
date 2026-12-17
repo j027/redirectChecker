@@ -4,7 +4,8 @@ export type PopunderNetwork =
   | "adspyglass"
   | "exoclick"
   | "trafficstars"
-  | "clickadilla";
+  | "clickadilla"
+  | "hilltopads";
 
 export interface PopunderTarget {
   name: string;
@@ -41,6 +42,11 @@ export const FALLBACK_TRAFFICSTARS_TARGETS: PopunderTargetConfig[] = [
 export const FALLBACK_CLICKADILLA_TARGETS: PopunderTargetConfig[] = [
   { url: "https://www.iranian.sex/", triggerOnHomepage: true },
   { url: "https://balbums.st/", triggerOnHomepage: true },
+];
+
+export const FALLBACK_HILLTOPADS_TARGETS: PopunderTargetConfig[] = [
+  { url: "https://javdoe.sh/", triggerOnHomepage: true },
+  { url: "https://ansuko.net/", triggerOnHomepage: true },
 ];
 
 export type PopupClassification =
@@ -163,6 +169,27 @@ const CLICKADILLA_MARKERS: { label: string; pattern: RegExp }[] = [
   { label: "clickadilla.com", pattern: /\bclickadilla\.com\b/i },
 ];
 
+const HILLTOPADS_MARKERS: { label: string; pattern: RegExp }[] = [
+  { label: "hilltopads.com", pattern: /\bhilltopads\.com\b/i },
+  { label: "hilltopads.net", pattern: /\bhilltopads\.net\b/i },
+  {
+    label: "hilltopads-site-verification",
+    pattern: /\bhilltopads-site-verification\b/i,
+  },
+  { label: "unlawfuldamage.com", pattern: /\bunlawfuldamage\.com\b/i },
+  { label: "juvenileconstant.com", pattern: /\bjuvenileconstant\.com\b/i },
+  { label: "unselfish-husband.com", pattern: /\bunselfish-husband\.com\b/i },
+  { label: "icky-rough.com", pattern: /\bicky-rough\.com\b/i },
+  { label: "bruisedpollution.com", pattern: /\bbruisedpollution\.com\b/i },
+  { label: "kindlynet.com", pattern: /\bkindlynet\.com\b/i },
+  { label: "rsrc=popscript_popunder", pattern: /rsrc=popscript_popunder/i },
+  {
+    label: "hilltopads-inline-loader",
+    pattern:
+      /\.settings\s*=\s*\w+\s*\|\|\s*\{\}[\s\S]{0,400}referrerPolicy\s*=\s*['"]no-referrer-when-downgrade['"]/i,
+  },
+];
+
 export interface PopunderNetworkDetection {
   networks: PopunderNetwork[];
   matches: Record<PopunderNetwork, string[]>;
@@ -170,7 +197,8 @@ export interface PopunderNetworkDetection {
 
 /**
  * Inspects HTML (or concatenated script URLs) for AdSpyGlass, direct ExoClick,
- * direct TrafficStars, and direct ClickAdilla integration fingerprints.
+ * direct TrafficStars, direct ClickAdilla, and direct HilltopAds integration
+ * fingerprints.
  */
 export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
   const adspyglassMatches = ADSPYGLASS_MARKERS.filter((m) =>
@@ -185,12 +213,16 @@ export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
   const clickadillaMatches = CLICKADILLA_MARKERS.filter((m) =>
     m.pattern.test(html),
   ).map((m) => m.label);
+  const hilltopadsMatches = HILLTOPADS_MARKERS.filter((m) =>
+    m.pattern.test(html),
+  ).map((m) => m.label);
 
   const networks: PopunderNetwork[] = [];
   if (adspyglassMatches.length > 0) networks.push("adspyglass");
   if (exoclickMatches.length > 0) networks.push("exoclick");
   if (trafficstarsMatches.length > 0) networks.push("trafficstars");
   if (clickadillaMatches.length > 0) networks.push("clickadilla");
+  if (hilltopadsMatches.length > 0) networks.push("hilltopads");
 
   return {
     networks,
@@ -199,6 +231,7 @@ export function detectPopunderNetworks(html: string): PopunderNetworkDetection {
       exoclick: exoclickMatches,
       trafficstars: trafficstarsMatches,
       clickadilla: clickadillaMatches,
+      hilltopads: hilltopadsMatches,
     },
   };
 }

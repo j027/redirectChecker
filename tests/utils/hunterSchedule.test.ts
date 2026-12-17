@@ -269,6 +269,7 @@ describe("hunterSchedule", () => {
       { hunterName: "exoclick" },
       { hunterName: "trafficstars" },
       { hunterName: "clickadilla" },
+      { hunterName: "hilltopads" },
       { hunterName: "adsense" },
       { hunterName: "taboola" },
     ];
@@ -279,11 +280,13 @@ describe("hunterSchedule", () => {
         "exoclick",
         "trafficstars",
         "clickadilla",
+        "hilltopads",
       ]);
       expect(isPopunderHunter("adspyglass")).toBe(true);
       expect(isPopunderHunter("exoclick")).toBe(true);
       expect(isPopunderHunter("trafficstars")).toBe(true);
       expect(isPopunderHunter("clickadilla")).toBe(true);
+      expect(isPopunderHunter("hilltopads")).toBe(true);
       expect(isPopunderHunter("typosquat")).toBe(false);
       expect(isPopunderHunter("taboola")).toBe(false);
     });

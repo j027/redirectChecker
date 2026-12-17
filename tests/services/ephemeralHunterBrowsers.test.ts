@@ -9,6 +9,7 @@ import {
   exoclickHunter,
   trafficStarsHunter,
   clickadillaHunter,
+  hilltopAdsHunter,
   searchAdHunter,
   pornhubAdHunter,
 } from "../../src/services/hunterService.js";
@@ -30,6 +31,7 @@ describe("ephemeral hunter browser lifecycle", () => {
     await exoclickHunter.init();
     await trafficStarsHunter.init();
     await clickadillaHunter.init();
+    await hilltopAdsHunter.init();
     await searchAdHunter.init();
     await pornhubAdHunter.init();
 
@@ -40,6 +42,7 @@ describe("ephemeral hunter browser lifecycle", () => {
       "exoclick",
       "trafficstars",
       "clickadilla",
+      "hilltopads",
     ]);
 
     expect(createSpy).not.toHaveBeenCalled();

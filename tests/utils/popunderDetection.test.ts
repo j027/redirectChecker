@@ -105,6 +105,18 @@ describe("detectPopunderNetworks", () => {
     expect(result.matches.clickadilla).toContain("data-admpid");
   });
 
+  it("detects HilltopAds markers cleanly", () => {
+    const html = `
+      <meta name="hilltopads-site-verification" content="abc123" />
+      <script>(function(x){var d=document,s=d.createElement('script'),l=d.scripts[d.scripts.length-1];s.settings=x||{};s.src="//bruisedpollution.com/b.js";s.referrerPolicy='no-referrer-when-downgrade';l.parentNode.insertBefore(s,l);})({})</script>
+    `;
+    const result = detectPopunderNetworks(html);
+    expect(result.networks).toEqual(["hilltopads"]);
+    expect(result.matches.hilltopads).toContain("hilltopads-site-verification");
+    expect(result.matches.hilltopads).toContain("bruisedpollution.com");
+    expect(result.matches.hilltopads).toContain("hilltopads-inline-loader");
+  });
+
   it("detects both networks when present and returns empty on clean HTML", () => {
     const both = detectPopunderNetworks(
       '<script src="//cdn.tapioni.com/v2-banner.js"></script><script src="//a.realsrv.com/ad.js"></script>',
@@ -206,6 +218,7 @@ describe("AdSpyGlass target resolution and validation", () => {
     expect(isHunterEnabled(minimalConfig, "exoclick")).toBe(false);
     expect(isHunterEnabled(minimalConfig, "trafficstars")).toBe(false);
     expect(isHunterEnabled(minimalConfig, "clickadilla")).toBe(false);
+    expect(isHunterEnabled(minimalConfig, "hilltopads")).toBe(false);
     expect(isHunterEnabled(minimalConfig, "search")).toBe(false);
     expect(isHunterEnabled(minimalConfig, "pornhub")).toBe(false);
     expect(
@@ -221,6 +234,12 @@ describe("AdSpyGlass target resolution and validation", () => {
       isHunterEnabled(
         { hunters: { clickadilla: true } } as Config,
         "clickadilla",
+      ),
+    ).toBe(true);
+    expect(
+      isHunterEnabled(
+        { hunters: { hilltopads: true } } as Config,
+        "hilltopads",
       ),
     ).toBe(true);
   });

@@ -365,4 +365,80 @@ describe("Discourse reporting", () => {
       upload_id: 43,
     });
   });
+
+  it("keeps URLScan and Cloudflare Radar links with a warning note for strict-redirect URLs", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
+
+    mockFetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 44,
+          short_url: "upload://strictUpload.png",
+          width: 1280,
+          height: 720,
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 101, topic_id: 12345, post_number: 9 })
+      );
+
+    const outcome = await reportToDiscourse(
+      "https://scam.example/win/1/?lp_key=abc123",
+      "https://cloaker.example/click?key=xyz",
+      SAMPLE_PNG,
+      "cf-scan-strict",
+      "urlscan-uuid-strict",
+      undefined,
+      { strictRedirectToken: true }
+    );
+
+    expect(outcome.status).toBe("success");
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const postBody = JSON.parse(mockFetch.mock.calls[1]![1]?.body as string);
+    expect(postBody.raw).toContain(
+      "![screenshot|1280x720](upload://strictUpload.png)"
+    );
+    expect(postBody.raw).toContain(
+      "[View scan on URLScan](https://urlscan.io/result/urlscan-uuid-strict/)"
+    );
+    expect(postBody.raw).toContain(
+      "[View scan on Cloudflare Radar](https://radar.cloudflare.com/scan/cf-scan-strict)"
+    );
+    expect(postBody.raw).toContain(
+      "Opening the URL directly or via external scanners may show a blank or decoy page — this site only loads through the redirect and may require a US residential IP."
+    );
+  });
+
+  it("does not fall back to URLScan screenshot embed on strict-redirect URLs when native upload fails", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
+
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ errors: ["upload failed"] }, 500, "Error"))
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 102, topic_id: 12345, post_number: 10 })
+      );
+
+    const outcome = await reportToDiscourse(
+      "https://scam.example/win/1/?lp_key=abc123",
+      "https://cloaker.example/click?key=xyz",
+      SAMPLE_PNG,
+      "cf-scan-strict",
+      "urlscan-uuid-strict",
+      undefined,
+      { strictRedirectToken: true, urlscanPollIntervalMs: 0, urlscanPollMaxAttempts: 2 }
+    );
+
+    expect(outcome.status).toBe("success");
+    expect(outcome.metadata).toMatchObject({ screenshot_source: "none" });
+    // Only failed upload + post (no URLScan screenshot HEAD polling)
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const postBody = JSON.parse(mockFetch.mock.calls[1]![1]?.body as string);
+    expect(postBody.raw).not.toContain("urlscan.io/screenshots/");
+    expect(postBody.raw).toContain(
+      "[View scan on URLScan](https://urlscan.io/result/urlscan-uuid-strict/)"
+    );
+    expect(postBody.raw).toContain(
+      "Opening the URL directly or via external scanners may show a blank or decoy page — this site only loads through the redirect and may require a US residential IP."
+    );
+  });
 });

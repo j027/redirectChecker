@@ -42,6 +42,8 @@ interface DiscoursePostResponse {
 export interface DiscourseReportOptions {
   urlscanPollIntervalMs?: number;
   urlscanPollMaxAttempts?: number;
+  /** True when the reported URL carries a session/IP-bound redirect token (e.g. lp_key). */
+  strictRedirectToken?: boolean;
 }
 
 function getDiscourseHeaders(
@@ -160,6 +162,7 @@ function buildPostRaw(params: {
   includeUrlscanScreenshot: boolean;
   cloudflareScanId: string | null;
   urlscanUuid: string | null;
+  strictRedirectToken: boolean;
 }): string {
   const {
     site,
@@ -168,6 +171,7 @@ function buildPostRaw(params: {
     includeUrlscanScreenshot,
     cloudflareScanId,
     urlscanUuid,
+    strictRedirectToken,
   } = params;
 
   const lines = [
@@ -201,6 +205,11 @@ function buildPostRaw(params: {
   if (cloudflareScanId) {
     attachments.push(
       `[View scan on Cloudflare Radar](https://radar.cloudflare.com/scan/${cloudflareScanId})`
+    );
+  }
+  if (strictRedirectToken && (urlscanUuid || cloudflareScanId)) {
+    attachments.push(
+      "*(Note: Opening the URL directly or via external scanners may show a blank or decoy page — this site only loads through the redirect and may require a US residential IP.)*"
     );
   }
 
@@ -255,8 +264,14 @@ export async function reportToDiscourse(
         );
       }
 
+      const strictRedirectToken = options?.strictRedirectToken === true;
+
       let includeUrlscanScreenshot = false;
-      if (uploadedScreenshot == null && urlscanUuid != null) {
+      if (
+        !strictRedirectToken &&
+        uploadedScreenshot == null &&
+        urlscanUuid != null
+      ) {
         includeUrlscanScreenshot = await isUrlscanScreenshotAvailable(
           urlscanUuid,
           options?.urlscanPollIntervalMs ?? URLSCAN_SCREENSHOT_POLL_INTERVAL_MS,
@@ -277,6 +292,7 @@ export async function reportToDiscourse(
         includeUrlscanScreenshot,
         cloudflareScanId,
         urlscanUuid,
+        strictRedirectToken,
       });
 
       const response = await fetch(`${baseUrl}/posts.json`, {

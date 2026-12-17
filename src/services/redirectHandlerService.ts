@@ -3,6 +3,40 @@ import { readConfig } from "../config.js";
 import { RedirectType } from "../redirectType.js";
 import { userAgentService } from "./userAgentService.js";
 import { browserRedirectService } from "./browserRedirectService.js";
+import type { ClassifyUrlOptions } from "./aiClassifierService.js";
+
+/**
+ * Maps a redirect strategy to the matching in-place classification options
+ * (same proxy + referer, media/font blocked, and redirect-settle wait) for
+ * session/IP-bound landing pages such as Binom `lp_key` destinations.
+ */
+export function getInPlaceClassifyOptions(
+  redirectType: RedirectType
+): ClassifyUrlOptions {
+  switch (redirectType) {
+    case RedirectType.BrowserRedirectPornhub:
+      return {
+        proxy: "main",
+        referer: "https://www.pornhub.com/",
+        blockMediaAndFonts: true,
+        waitForRedirectSettle: true,
+      };
+    case RedirectType.BrowserRedirectHunterProxy:
+      return {
+        proxy: "hunter",
+        blockMediaAndFonts: true,
+        waitForRedirectSettle: true,
+      };
+    case RedirectType.BrowserRedirect:
+    case RedirectType.HTTP:
+    default:
+      return {
+        proxy: "main",
+        blockMediaAndFonts: true,
+        waitForRedirectSettle: true,
+      };
+  }
+}
 
 export async function handleRedirect(
   redirectUrl: string,

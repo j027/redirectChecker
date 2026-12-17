@@ -69,6 +69,28 @@ export async function blockPageResources(page: Page) {
   }
 }
 
+/**
+ * Blocks heavy media (scareware audio/video) and web fonts while keeping
+ * stylesheets and images so visual classifiers (ONNX + Drex) and screenshots
+ * render accurately with minimal proxy bandwidth.
+ */
+export async function blockMediaAndFonts(page: Page) {
+  try {
+    await page.route("**/*", (route) => {
+      switch (route.request().resourceType()) {
+        case "font":
+        case "media":
+          route.abort();
+          break;
+        default:
+          route.continue();
+      }
+    });
+  } catch (error) {
+    console.error(`Failed to set up media/font blocking: ${error}`);
+  }
+}
+
 export type ProxyTarget = "main" | "hunter" | "classifier";
 
 export async function parseProxy(target: ProxyTarget = "main"): Promise<{server: string, username?: string, password?: string}> {

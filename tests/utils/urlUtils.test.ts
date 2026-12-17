@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   canonicalizeAdDestinationForDedupe,
+  cleanCloakerUrl,
   extractAdDestinationUrl,
+  hasStrictRedirectToken,
   redactIpFromUrl,
   unwrapYahooClickUrl,
 } from "../../src/utils/urlUtils.js";
@@ -303,5 +305,47 @@ describe("unwrapYahooClickUrl", () => {
 
   it("returns null for malformed URLs", () => {
     expect(unwrapYahooClickUrl("not a url")).toBeNull();
+  });
+});
+
+describe("hasStrictRedirectToken", () => {
+  it("detects Binom lp_key and lpkey query parameters case-insensitively", () => {
+    expect(
+      hasStrictRedirectToken(
+        "https://landing.example/win/1/?lp_key=1797497b0868ba400569&convid=abc"
+      )
+    ).toBe(true);
+    expect(
+      hasStrictRedirectToken("https://landing.example/?LPKEY=deadbeef")
+    ).toBe(true);
+  });
+
+  it("returns false for empty token values, normal URLs, and malformed URLs", () => {
+    expect(hasStrictRedirectToken("https://landing.example/?lp_key=")).toBe(
+      false
+    );
+    expect(
+      hasStrictRedirectToken("https://landing.example/win/1/?convid=abc")
+    ).toBe(false);
+    expect(hasStrictRedirectToken("not a url")).toBe(false);
+  });
+});
+
+describe("cleanCloakerUrl", () => {
+  it("strips ephemeral Binom challenge params while preserving campaign key", () => {
+    const raw =
+      "https://tracker.example/click?key=71336a377518432d&__bcid=abc123&__bjs=eyJhIjoxfQ%3D%3D&__originalReferer=https%3A%2F%2Fsite.example";
+    expect(cleanCloakerUrl(raw)).toBe(
+      "https://tracker.example/click?key=71336a377518432d"
+    );
+  });
+
+  it("leaves non-Binom URLs byte-for-byte unchanged", () => {
+    const raw = "https://cloaker.example/go?ID=99&sub=test";
+    expect(cleanCloakerUrl(raw)).toBe(raw);
+  });
+
+  it("returns malformed URLs unchanged", () => {
+    expect(cleanCloakerUrl("not a url")).toBe("not a url");
   });
 });

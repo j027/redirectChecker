@@ -6,8 +6,12 @@ import pool from "../dbPool.js";
 import {
   spoofWindowsChrome,
   blockGoogleAnalytics,
+  blockMailtoLinks,
+  blockMediaAndFonts,
   parseProxy,
+  ProxyTarget,
   redactIpAddressesFromPage,
+  simulateRandomMouseMovements,
 } from "../utils/playwrightUtilities.js";
 import crypto from "crypto";
 import sharp from "sharp";
@@ -50,6 +54,17 @@ export interface ClassificationResult {
   bombDetected: boolean;
   /** Advisory target probability from the configured decision model. */
   decisionModel?: DecisionModelResult | null;
+}
+
+export interface ClassifyUrlOptions {
+  /** Proxy profile to route through. Defaults to the free "classifier" proxy. */
+  proxy?: ProxyTarget;
+  /** Optional Referer header for cloakers that require a specific referrer. */
+  referer?: string;
+  /** Abort heavy media/font requests while keeping CSS + images for visual classification. */
+  blockMediaAndFonts?: boolean;
+  /** Wait briefly after load so JS-challenge cloakers (e.g. Binom) can finish redirecting. */
+  waitForRedirectSettle?: boolean;
 }
 
 export class AiClassifierService {
@@ -163,8 +178,13 @@ export class AiClassifierService {
     return browser;
   }
 
-  async classifyUrl(url: string): Promise<ClassificationResult | null> {
-    return this.enqueueClassification(() => this.classifyUrlInternal(url));
+  async classifyUrl(
+    url: string,
+    options?: ClassifyUrlOptions
+  ): Promise<ClassificationResult | null> {
+    return this.enqueueClassification(() =>
+      this.classifyUrlInternal(url, options)
+    );
   }
 
   /**
@@ -197,7 +217,8 @@ export class AiClassifierService {
   }
 
   private async classifyUrlInternal(
-    url: string
+    url: string,
+    options?: ClassifyUrlOptions
   ): Promise<ClassificationResult | null> {
     if (!this.model) {
       console.error("Classifier model not initialized");
@@ -217,12 +238,17 @@ export class AiClassifierService {
     const bombGuard = new BombGuard();
 
     // Setup page and navigation
+    const proxyTarget: ProxyTarget = options?.proxy ?? "classifier";
     const context = await browser.newContext({
-      proxy: await parseProxy("classifier"),
+      proxy: await parseProxy(proxyTarget),
       viewport: null,
     });
     const page = await context.newPage();
     await blockGoogleAnalytics(page);
+    if (options?.blockMediaAndFonts) {
+      await blockMailtoLinks(page);
+      await blockMediaAndFonts(page);
+    }
 
     // Attach signal listeners before navigation
     await signalService.attachApiListeners(page);
@@ -233,7 +259,9 @@ export class AiClassifierService {
       await spoofWindowsChrome(context, page);
       
       // Navigate with timeout monitoring for frozen page detection
-      const navigationPromise = page.goto(url);
+      const navigationPromise = options?.referer
+        ? page.goto(url, { referer: options.referer })
+        : page.goto(url);
       const loadMonitorPromise = signalService.monitorPageLoad(page, 30000);
 
       const response = await navigationPromise;
@@ -246,6 +274,36 @@ export class AiClassifierService {
         return null;
       }
 
+      if (options?.waitForRedirectSettle) {
+        let startHostname: string | null = null;
+        try {
+          startHostname = new URL(url).hostname.toLowerCase();
+        } catch {}
+
+        await simulateRandomMouseMovements(page);
+
+        if (startHostname != null) {
+          let currentHost: string | null = null;
+          try {
+            currentHost = new URL(page.url()).hostname.toLowerCase();
+          } catch {}
+          if (currentHost === startHostname) {
+            await page
+              .waitForURL(
+                (targetUrl) =>
+                  targetUrl.hostname.toLowerCase() !== startHostname,
+                { timeout: 4000 }
+              )
+              .catch(() => {});
+          }
+        }
+
+        await page
+          .waitForLoadState("load", { timeout: 10000 })
+          .catch(() => {});
+        await page.waitForTimeout(2000);
+      }
+
       if (!/^https?:/i.test(page.url())) {
         console.warn(
           `Discarding classification for ${url}: landed on non-http page ${page.url()}`
@@ -253,7 +311,11 @@ export class AiClassifierService {
         return null;
       }
 
-      await page.mouse.click(0, 0);
+      if (options?.waitForRedirectSettle) {
+        await page.mouse.click(0, 0).catch(() => {});
+      } else {
+        await page.mouse.click(0, 0);
+      }
 
       // Redact server IPs from the rendered page before capturing
       await redactIpAddressesFromPage(page);

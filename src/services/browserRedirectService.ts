@@ -124,6 +124,7 @@ export class BrowserRedirectService {
       ReturnType<Awaited<ReturnType<Browser["newContext"]>>["newPage"]>
     > | null = null;
     let loopDetected = false;
+    let settledTrapUrl: string | null = null;
 
     try {
       context = await browser.newContext({
@@ -141,21 +142,77 @@ export class BrowserRedirectService {
 
       const redirectTracker = await trackRedirectionPath(page, redirectUrl);
 
-      // Loop detection: track hostname frequency across navigations.
-      // If any hostname appears too many times, abort by closing the page.
+      // Loop detection:
+      // - Count cross-hostname bounces (a.com -> b.com -> a.com) toward
+      //   MAX_HOSTNAME_HITS so real redirect loops abort cleanly.
+      // - Allow repeated same-host navigations on a *different* landed
+      //   hostname (e.g. scam history.pushState back-button traps) to settle
+      //   and return the landed destination instead of aborting to null.
+      // - Still abort if the starting hostname loops on itself indefinitely.
       const MAX_HOSTNAME_HITS = 4;
-      const hostnameHits = new Map<string, number>();
+      const MAX_SAME_HOST_TRAP_HITS = 4;
+      const MAX_START_SELF_HITS = 8;
+      let startHostname: string | null = null;
+      try {
+        startHostname = new URL(redirectUrl).hostname.toLowerCase();
+      } catch {}
+
+      const crossHostVisits = new Map<string, number>();
+      let lastHostname: string | null = null;
+      let lastNonHashUrl: string | null = null;
+      let consecutiveSameHostHits = 0;
 
       page.on("framenavigated", (frame) => {
         if (frame !== page!.mainFrame()) return;
+        if (loopDetected || settledTrapUrl != null) return;
         try {
-          const hostname = new URL(frame.url()).hostname;
-          const count = (hostnameHits.get(hostname) ?? 0) + 1;
-          hostnameHits.set(hostname, count);
-          if (count >= MAX_HOSTNAME_HITS) {
-            loopDetected = true;
+          const frameUrl = frame.url();
+          const parsed = new URL(frameUrl);
+          const hostname = parsed.hostname.toLowerCase();
+          const urlWithoutHash = `${parsed.origin}${parsed.pathname}${parsed.search}`;
+
+          if (hostname !== lastHostname) {
+            lastHostname = hostname;
+            lastNonHashUrl = frameUrl;
+            consecutiveSameHostHits = 1;
+            const count = (crossHostVisits.get(hostname) ?? 0) + 1;
+            crossHostVisits.set(hostname, count);
+            if (count >= MAX_HOSTNAME_HITS) {
+              loopDetected = true;
+              console.log(
+                `Redirect loop detected: ${hostname} visited ${count} times across hosts — aborting`,
+              );
+              page!.close().catch(() => {});
+            }
+            return;
+          }
+
+          // Same hostname navigated again. Keep the previous URL if only the
+          // fragment/no-op state changed (typical history.pushState trap).
+          let prevWithoutHash: string | null = null;
+          if (lastNonHashUrl != null) {
+            try {
+              const prevParsed = new URL(lastNonHashUrl);
+              prevWithoutHash = `${prevParsed.origin}${prevParsed.pathname}${prevParsed.search}`;
+            } catch {}
+          }
+          if (prevWithoutHash !== urlWithoutHash) {
+            lastNonHashUrl = frameUrl;
+          }
+
+          consecutiveSameHostHits++;
+          if (startHostname != null && hostname === startHostname) {
+            if (consecutiveSameHostHits >= MAX_START_SELF_HITS) {
+              loopDetected = true;
+              console.log(
+                `Redirect self-loop detected on ${hostname} (${consecutiveSameHostHits} hits) — aborting`,
+              );
+              page!.close().catch(() => {});
+            }
+          } else if (consecutiveSameHostHits >= MAX_SAME_HOST_TRAP_HITS) {
+            settledTrapUrl = lastNonHashUrl ?? frameUrl;
             console.log(
-              `Redirect loop detected: ${hostname} appeared ${count} times — aborting`,
+              `Same-host navigation trap detected on ${hostname} (${consecutiveSameHostHits} hits) — returning landed destination`,
             );
             page!.close().catch(() => {});
           }
@@ -171,6 +228,10 @@ export class BrowserRedirectService {
       // then wait to ensure the new page loads
       await simulateRandomMouseMovements(page);
       await page.waitForTimeout(2000);
+
+      if (settledTrapUrl != null) {
+        return settledTrapUrl !== redirectUrl ? settledTrapUrl : null;
+      }
 
       let destinationUrl = page.url();
 
@@ -200,6 +261,9 @@ export class BrowserRedirectService {
 
       return destinationUrl != redirectUrl ? destinationUrl : null;
     } catch (error) {
+      if (settledTrapUrl != null && !loopDetected) {
+        return settledTrapUrl !== redirectUrl ? settledTrapUrl : null;
+      }
       if (loopDetected) {
         console.log(`Redirect loop aborted for ${redirectUrl}`);
       } else {

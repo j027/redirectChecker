@@ -1,5 +1,9 @@
 import pool from "../dbPool.js";
-import { handleRedirect } from "./redirectHandlerService.js";
+import {
+  getInPlaceClassifyOptions,
+  handleRedirect,
+} from "./redirectHandlerService.js";
+import { hasStrictRedirectToken } from "../utils/urlUtils.js";
 import { RedirectType } from "../redirectType.js";
 import { reportSite } from "./reportService.js";
 import { initTakedownStatusForDestination } from "./takedownMonitorService.js";
@@ -120,12 +124,58 @@ async function processRedirectEntry(
       });
     }
 
-    // Classify the redirect destination
-    const classificationResult = await aiClassifierService.classifyUrl(redirectDestination);
+    // Classify the redirect destination. For session/IP-bound landing pages
+    // (e.g. Binom lp_key), re-opening the destination on classifierProxy fails
+    // IP validation, so classify in-place through the cloaker on the redirect's
+    // own proxy with media/fonts blocked.
+    let effectiveDestination = redirectDestination;
+    let classificationResult: ClassificationResult | null;
+
+    if (hasStrictRedirectToken(redirectDestination)) {
+      console.log(
+        `Strict redirect token detected on ${redirectDestination}; classifying in-place via ${redirectType}`
+      );
+      classificationResult = await aiClassifierService.classifyUrl(
+        sourceUrl,
+        getInPlaceClassifyOptions(redirectType)
+      );
+
+      if (classificationResult != null) {
+        let sourceHostname: string | null = null;
+        let landedHostname: string | null = null;
+        try {
+          sourceHostname = new URL(sourceUrl).hostname.toLowerCase();
+          landedHostname = new URL(classificationResult.url).hostname.toLowerCase();
+        } catch {}
+
+        if (
+          sourceHostname != null &&
+          landedHostname != null &&
+          landedHostname === sourceHostname
+        ) {
+          console.warn(
+            `In-place classification for ${sourceUrl} stayed on cloaker host (${landedHostname}); rolling back so next cycle retries`
+          );
+          await logRedirectEvent("error", `In-place classification stayed on cloaker host`, sourceUrl, {
+            destination: redirectDestination,
+            landed_url: classificationResult.url,
+          });
+          await client.query("ROLLBACK");
+          return;
+        }
+
+        if (landedHostname === canonicalDestination.toLowerCase()) {
+          effectiveDestination = classificationResult.url;
+        }
+      }
+    } else {
+      classificationResult = await aiClassifierService.classifyUrl(redirectDestination);
+    }
+
     if (classificationResult == null) {
       console.log("Could not get a classification result - giving up");
       await logRedirectEvent("error", `Classification failed`, sourceUrl, {
-        destination: redirectDestination
+        destination: effectiveDestination
       });
       await client.query('ROLLBACK'); // Roll back transaction
       return;
@@ -148,8 +198,8 @@ async function processRedirectEntry(
             : decision.reason
       : decision.reason;
 
-    await logRedirectEvent("classification", `Classified ${redirectDestination}: ${isScam ? "SCAM" : "clean"}`, sourceUrl, {
-      destination: redirectDestination,
+    await logRedirectEvent("classification", `Classified ${effectiveDestination}: ${isScam ? "SCAM" : "clean"}`, sourceUrl, {
+      destination: effectiveDestination,
       classifier_is_scam: classifierIsScam,
       confidence: confidenceScore,
       has_signal: decision.hasSignal,
@@ -186,7 +236,7 @@ async function processRedirectEntry(
          WHERE id = $1`,
         [
           existingDestination.id,
-          redirectDestination,
+          effectiveDestination,
           isScam,
           classifierIsScam,
           confidenceScore,
@@ -202,13 +252,13 @@ async function processRedirectEntry(
 
       await initTakedownStatusForDestination(existingDestination.id, isScam, client);
 
-      await logRedirectEvent("new_destination", `Destination reactivated: ${redirectDestination} (${isScam ? "SCAM" : "clean"})`, sourceUrl, {
-        destination: redirectDestination, hostname: canonicalDestination, is_scam: isScam, confidence: confidenceScore
+      await logRedirectEvent("new_destination", `Destination reactivated: ${effectiveDestination} (${isScam ? "SCAM" : "clean"})`, sourceUrl, {
+        destination: effectiveDestination, hostname: canonicalDestination, is_scam: isScam, confidence: confidenceScore
       });
 
       if (isScam) {
         await reportScamDestination(
-          redirectDestination,
+          effectiveDestination,
           sourceUrl,
           classificationResult,
           signals,
@@ -239,7 +289,7 @@ async function processRedirectEntry(
        RETURNING id, (xmax = 0) AS inserted`,
       [
         redirectId, 
-        redirectDestination, 
+        effectiveDestination, 
         canonicalDestination, 
         isScam,
         classifierIsScam,
@@ -268,14 +318,14 @@ async function processRedirectEntry(
     const destinationId = insertResult.rows[0].id;
     await initTakedownStatusForDestination(destinationId, isScam, client);
 
-    await logRedirectEvent("new_destination", `New destination: ${redirectDestination} (${isScam ? "SCAM" : "clean"})`, sourceUrl, {
-      destination: redirectDestination, hostname: canonicalDestination, is_scam: isScam, confidence: confidenceScore
+    await logRedirectEvent("new_destination", `New destination: ${effectiveDestination} (${isScam ? "SCAM" : "clean"})`, sourceUrl, {
+      destination: effectiveDestination, hostname: canonicalDestination, is_scam: isScam, confidence: confidenceScore
     });
 
     // If it's a scam site, report it with the screenshot and HTML
     if (isScam) {
       await reportScamDestination(
-        redirectDestination,
+        effectiveDestination,
         sourceUrl,
         classificationResult,
         signals,

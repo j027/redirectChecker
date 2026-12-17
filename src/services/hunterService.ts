@@ -8,9 +8,16 @@ import {
   trackRedirectionPath,
   redactIpAddressesFromPage,
 } from "../utils/playwrightUtilities.js";
-import { aiClassifierService } from "./aiClassifierService.js";
+import {
+  aiClassifierService,
+  ClassificationResult,
+} from "./aiClassifierService.js";
 import pool from "../dbPool.js";
-import { handleRedirect } from "../services/redirectHandlerService.js";
+import {
+  getInPlaceClassifyOptions,
+  handleRedirect,
+} from "../services/redirectHandlerService.js";
+import { cleanCloakerUrl, hasStrictRedirectToken } from "../utils/urlUtils.js";
 import { RedirectType } from "../redirectType.js";
 import { BrowserManagerService } from "./browserManagerService.js";
 import { SearchAdHunter } from "./searchAdHunter.js";
@@ -275,6 +282,7 @@ export class HunterService {
   public async tryAddToRedirectChecker(
     url: string
   ): Promise<AddToRedirectCheckerResult> {
+    url = cleanCloakerUrl(url);
     console.log(`Attempting to add ${url} to redirect checker automatically`);
 
     // Extract domain from the incoming URL
@@ -334,6 +342,33 @@ export class HunterService {
       RedirectType.BrowserRedirectHunterProxy
     ];
 
+    const evaluateClassification = (result: ClassificationResult) => {
+      const decision = decideScam(
+        result.isScam,
+        result.confidenceScore,
+        result.signals
+      );
+      const isScam = result.decisionModel?.finalIsScam ?? decision.isScam;
+      const reason = result.decisionModel?.applied
+        ? result.decisionModel.action === "rescue"
+          ? "drex_rescue"
+          : result.decisionModel.action === "affiliate_suppression"
+            ? "affiliate_veto"
+            : result.decisionModel.action === "veto"
+              ? "drex_veto"
+              : decision.reason
+        : decision.reason;
+      return { isScam, reason };
+    };
+
+    const leftSourceHost = (landedUrl: string): boolean => {
+      try {
+        return new URL(landedUrl).hostname.toLowerCase() !== domain;
+      } catch {
+        return false;
+      }
+    };
+
     for (const redirectType of redirectTypesToTry) {
       try {
         console.log(`Trying ${redirectType} for ${url}`);
@@ -344,27 +379,60 @@ export class HunterService {
 
           // Classify the destination URL
           try {
-            const classificationResult =
-              await aiClassifierService.classifyUrl(redirectDestination);
-            if (classificationResult == null) {
+            let classificationResult: ClassificationResult | null = null;
+            let evaluated: { isScam: boolean; reason: string | null } | null =
+              null;
+
+            if (hasStrictRedirectToken(redirectDestination)) {
+              console.log(
+                `Strict redirect token detected on ${redirectDestination}; classifying in-place via ${redirectType}`
+              );
+              const inPlaceResult = await aiClassifierService.classifyUrl(
+                url,
+                getInPlaceClassifyOptions(redirectType)
+              );
+              if (inPlaceResult != null && leftSourceHost(inPlaceResult.url)) {
+                classificationResult = inPlaceResult;
+                evaluated = evaluateClassification(inPlaceResult);
+              }
+            } else {
+              classificationResult =
+                await aiClassifierService.classifyUrl(redirectDestination);
+              if (classificationResult != null) {
+                evaluated = evaluateClassification(classificationResult);
+              }
+
+              // Fallback: if classifierProxy returned null/clean for a cloaker
+              // already seen serving a scam, try one media-blocked in-place load
+              // on this strategy's proxy in case the landing page is IP-bound.
+              if (evaluated == null || !evaluated.isScam) {
+                console.log(
+                  `Destination ${redirectDestination} returned ${evaluated == null ? "no result" : `clean (reason=${evaluated.reason ?? "none"})`} over classifier proxy; trying in-place fallback via ${redirectType}`
+                );
+                const inPlaceResult = await aiClassifierService.classifyUrl(
+                  url,
+                  getInPlaceClassifyOptions(redirectType)
+                );
+                if (inPlaceResult != null && leftSourceHost(inPlaceResult.url)) {
+                  classificationResult = inPlaceResult;
+                  evaluated = evaluateClassification(inPlaceResult);
+                }
+              }
+            }
+
+            if (classificationResult == null || evaluated == null) {
               console.log("Failed to get classification result");
               continue; // Try next redirect type
             }
 
-            const decision = decideScam(
-              classificationResult.isScam,
-              classificationResult.confidenceScore,
-              classificationResult.signals
-            );
-
-            if (!decision.isScam) {
+            if (!evaluated.isScam) {
               console.log(
-                `Destination ${redirectDestination} not classified as scam (reason=${decision.reason ?? "none"}), trying next redirect type`
+                `Destination ${classificationResult.url} not classified as scam (reason=${evaluated.reason ?? "none"}), trying next redirect type`
               );
               continue; // Try next redirect type
             }
             console.log(
-              `Destination ${redirectDestination} classified as scam via ${decision.reason ?? "unknown"}`
+              `Destination ${classificationResult.url} classified as scam via ${evaluated.reason ?? "unknown"}`
             );
 
             // Found a working redirect that leads to a scam, add to database
@@ -509,7 +577,22 @@ export class HunterService {
           const redirectHostname = new URL(redirectUrl).hostname;
 
           if (redirectHostname !== finalHostname) {
-            return redirectUrl;
+            // Walk backward across contiguous hops on the same cloaker hostname
+            // so we pick the clean entry URL before tracker JS-challenge self-redirects
+            // (e.g. Binom's __bcid / __bjs hop).
+            let candidate = redirectUrl;
+            for (let j = i - 1; j >= 0; j--) {
+              try {
+                if (new URL(redirectionPath[j]).hostname === redirectHostname) {
+                  candidate = redirectionPath[j];
+                } else {
+                  break;
+                }
+              } catch {
+                break;
+              }
+            }
+            return cleanCloakerUrl(candidate);
           }
         } catch (e) {
           console.error(`Invalid URL in redirect path: ${redirectionPath[i]}`);

@@ -1,5 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { Browser } from "patchright";
+
+vi.mock("../../src/utils/playwrightUtilities.js", () => ({
+  blockGoogleAnalytics: vi.fn().mockResolvedValue(undefined),
+  blockMailtoLinks: vi.fn().mockResolvedValue(undefined),
+  blockPageResources: vi.fn().mockResolvedValue(undefined),
+  spoofWindowsChrome: vi.fn().mockResolvedValue(undefined),
+  parseProxy: vi.fn().mockResolvedValue({ server: "http://proxy.test:8080" }),
+  simulateRandomMouseMovements: vi.fn().mockResolvedValue(undefined),
+  trackRedirectionPath: vi
+    .fn()
+    .mockResolvedValue({ getPath: () => [] as string[] }),
+}));
+
 import { BrowserRedirectService } from "../../src/services/browserRedirectService.js";
 import { BrowserManagerService } from "../../src/services/browserManagerService.js";
 
@@ -96,5 +109,140 @@ describe("BrowserRedirectService cycle vs ephemeral browsers", () => {
 
     expect(closeSpy).toHaveBeenCalledTimes(2);
     expect(closeSpy).toHaveBeenLastCalledWith(cycleFake.browser);
+  });
+});
+
+function createInteractiveFakeBrowser(navigations: string[]) {
+  let closed = false;
+  let currentUrl = navigations[0] ?? "about:blank";
+  const listeners = new Map<string, Array<(...args: any[]) => void>>();
+
+  const mainFrame = {
+    url: () => currentUrl,
+  };
+
+  const page = {
+    mainFrame: () => mainFrame,
+    url: () => currentUrl,
+    on: (event: string, handler: (...args: any[]) => void) => {
+      const list = listeners.get(event) ?? [];
+      list.push(handler);
+      listeners.set(event, list);
+    },
+    goto: vi.fn().mockImplementation(async () => {
+      for (const nextUrl of navigations) {
+        if (closed) {
+          throw new Error("Target page, context or browser has been closed");
+        }
+        currentUrl = nextUrl;
+        for (const handler of listeners.get("framenavigated") ?? []) {
+          handler(mainFrame);
+        }
+      }
+      if (closed) {
+        throw new Error("Target page, context or browser has been closed");
+      }
+    }),
+    waitForURL: vi.fn().mockImplementation(async () => {
+      if (closed) {
+        throw new Error("Target page, context or browser has been closed");
+      }
+    }),
+    waitForTimeout: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockImplementation(async () => {
+      closed = true;
+    }),
+  };
+
+  const context = {
+    newPage: vi.fn().mockResolvedValue(page),
+    close: vi.fn().mockResolvedValue(undefined),
+  };
+
+  const browser = {
+    isConnected: vi.fn().mockReturnValue(true),
+    newContext: vi.fn().mockResolvedValue(context),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as Browser;
+
+  return { browser, page, context };
+}
+
+describe("BrowserRedirectService navigation loop vs pushState trap handling", () => {
+  let service: BrowserRedirectService;
+
+  beforeEach(() => {
+    service = new BrowserRedirectService();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("returns the landed destination when a scam page runs a same-host history.pushState trap", async () => {
+    const startUrl = "https://cloaker.example/click?key=abc";
+    const landedUrl = "https://scam.example/win/1/?lp_key=deadbeef";
+    const fake = createInteractiveFakeBrowser([
+      startUrl,
+      "https://cloaker.example/click?key=abc&__bcid=1",
+      landedUrl,
+      `${landedUrl}#trap1`,
+      `${landedUrl}#trap2`,
+      `${landedUrl}#trap3`,
+      `${landedUrl}#trap4`,
+    ]);
+
+    vi.spyOn(BrowserManagerService, "createBrowser").mockResolvedValue(
+      fake.browser
+    );
+    vi.spyOn(BrowserManagerService, "closeBrowser").mockResolvedValue(
+      undefined
+    );
+
+    const dest = await service.handleRedirect(startUrl);
+    expect(dest).toBe(landedUrl);
+  });
+
+  it("aborts and returns null on a true cross-hostname redirect loop", async () => {
+    const startUrl = "https://loop-a.example/start";
+    const fake = createInteractiveFakeBrowser([
+      "https://loop-a.example/start",
+      "https://loop-b.example/hop",
+      "https://loop-a.example/hop",
+      "https://loop-b.example/hop",
+      "https://loop-a.example/hop",
+      "https://loop-b.example/hop",
+      "https://loop-a.example/hop",
+    ]);
+
+    vi.spyOn(BrowserManagerService, "createBrowser").mockResolvedValue(
+      fake.browser
+    );
+    vi.spyOn(BrowserManagerService, "closeBrowser").mockResolvedValue(
+      undefined
+    );
+
+    const dest = await service.handleRedirect(startUrl);
+    expect(dest).toBeNull();
+  });
+
+  it("aborts and returns null if the starting hostname loops on itself indefinitely", async () => {
+    const startUrl = "https://cloaker.example/click?key=abc";
+    const fake = createInteractiveFakeBrowser(
+      Array.from(
+        { length: 9 },
+        (_, i) => `https://cloaker.example/click?key=abc&step=${i}`
+      )
+    );
+
+    vi.spyOn(BrowserManagerService, "createBrowser").mockResolvedValue(
+      fake.browser
+    );
+    vi.spyOn(BrowserManagerService, "closeBrowser").mockResolvedValue(
+      undefined
+    );
+
+    const dest = await service.handleRedirect(startUrl);
+    expect(dest).toBeNull();
   });
 });

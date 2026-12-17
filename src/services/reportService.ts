@@ -12,7 +12,7 @@ import { formatSignals, formatConfidence, SignalData } from '../utils/discordFor
 import { isMicrosoftHosted } from '../utils/hostingDetection.js';
 import { reportToMsrc } from './msrcReportService.js';
 import { getMatchingXarfProvider, sendXarfReport } from './xarfReportService.js';
-import { redactIpFromUrl } from '../utils/urlUtils.js';
+import { hasStrictRedirectToken, redactIpFromUrl } from '../utils/urlUtils.js';
 import { reportToDiscourse } from './discourseReportService.js';
 import { createNetcraftFollowup } from './netcraftFollowupService.js';
 import { createWebRiskFollowup } from './webRiskFollowupService.js';
@@ -1161,6 +1161,7 @@ export async function reportSite(
   reports.push(sendMessageToDiscord(site, redirect, options?.signals, options?.confidenceScore, enrichedContext));
 
   // report to Discourse
+  const strictRedirectToken = hasStrictRedirectToken(site);
   reports.push(
     reportToDiscourse(
       site,
@@ -1168,7 +1169,8 @@ export async function reportSite(
       screenshot,
       cloudflareScanId,
       urlscanUuid,
-      enrichedContext
+      enrichedContext,
+      strictRedirectToken ? { strictRedirectToken: true } : undefined
     )
   );
 

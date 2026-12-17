@@ -362,3 +362,61 @@ export function redactIpFromUrl(url: string): string {
     return url;
   }
 }
+
+/** Query parameter names indicating a session/IP-bound landing-page token (e.g. Binom LP Protect). */
+const STRICT_REDIRECT_TOKEN_PARAMS = new Set(["lp_key", "lpkey"]);
+
+/** Ephemeral Binom JS-challenge parameters that should not be persisted on saved cloaker entry URLs. */
+const EPHEMERAL_CLOAKER_PARAMS = new Set([
+  "__bcid",
+  "__bjs",
+  "__originalreferer",
+]);
+
+/**
+ * Returns true when the URL carries a session/IP-bound redirect token such as
+ * Binom's `lp_key`. Re-opening such a URL on a different proxy/IP fails the
+ * landing page's server-side validation and yields a decoy/blank response.
+ */
+export function hasStrictRedirectToken(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    for (const [key, value] of parsed.searchParams) {
+      if (
+        STRICT_REDIRECT_TOKEN_PARAMS.has(key.toLowerCase()) &&
+        value.trim() !== ""
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strips ephemeral tracker JS-challenge parameters (such as Binom's `__bcid`,
+ * `__bjs`, and `__originalReferer`) from a cloaker URL while keeping campaign
+ * entry parameters (such as `key`) intact.
+ */
+export function cleanCloakerUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const keysToDelete: string[] = [];
+    for (const key of parsed.searchParams.keys()) {
+      if (EPHEMERAL_CLOAKER_PARAMS.has(key.toLowerCase())) {
+        keysToDelete.push(key);
+      }
+    }
+    if (keysToDelete.length === 0) {
+      return rawUrl;
+    }
+    for (const key of keysToDelete) {
+      parsed.searchParams.delete(key);
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}

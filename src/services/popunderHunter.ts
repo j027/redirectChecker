@@ -783,6 +783,7 @@ export class PopunderHunter {
         : decision.reason;
 
       const client = await pool.connect();
+      let preservedConfirmedScam = false;
 
       try {
         await client.query("BEGIN");
@@ -837,20 +838,23 @@ export class PopunderHunter {
           );
         } else {
           persistedAdId = existingDestId;
-          await client.query(
+          // Never downgrade an already-confirmed scam back to clean when a
+          // follow-up revisit (e.g. a decoy/unkeyed popup) loads clean.
+          const updateResult = await client.query(
             `UPDATE ads SET
                last_seen = CURRENT_TIMESTAMP,
-               classifier_is_scam = $2,
-               confidence_score = $3,
-               is_scam = $4,
-               signal_fullscreen = $5,
-               signal_keyboard_lock = $6,
-               signal_pointer_lock = $7,
-               signal_third_party_hosting = $8,
-               signal_ip_address = $9,
-               signal_page_frozen = $10,
-               signal_worker_bomb = $11
-             WHERE id = $1`,
+               classifier_is_scam = CASE WHEN is_scam AND NOT $4 THEN classifier_is_scam ELSE $2 END,
+               confidence_score = CASE WHEN is_scam AND NOT $4 THEN confidence_score ELSE $3 END,
+               is_scam = is_scam OR $4,
+               signal_fullscreen = CASE WHEN is_scam AND NOT $4 THEN signal_fullscreen ELSE $5 END,
+               signal_keyboard_lock = CASE WHEN is_scam AND NOT $4 THEN signal_keyboard_lock ELSE $6 END,
+               signal_pointer_lock = CASE WHEN is_scam AND NOT $4 THEN signal_pointer_lock ELSE $7 END,
+               signal_third_party_hosting = CASE WHEN is_scam AND NOT $4 THEN signal_third_party_hosting ELSE $8 END,
+               signal_ip_address = CASE WHEN is_scam AND NOT $4 THEN signal_ip_address ELSE $9 END,
+               signal_page_frozen = CASE WHEN is_scam AND NOT $4 THEN signal_page_frozen ELSE $10 END,
+               signal_worker_bomb = CASE WHEN is_scam AND NOT $4 THEN signal_worker_bomb ELSE $11 END
+             WHERE id = $1
+             RETURNING is_scam`,
             [
               existingDestId,
               rawIsScam,
@@ -865,6 +869,8 @@ export class PopunderHunter {
               signals.workerBombDetected,
             ],
           );
+          preservedConfirmedScam =
+            !finalIsScam && updateResult.rows[0]?.is_scam === true;
 
           console.log(
             `Updated last_seen for existing destination: ${finalUrl}`,
@@ -884,7 +890,7 @@ export class PopunderHunter {
         client.release();
       }
 
-      if (persistedAdId != null) {
+      if (persistedAdId != null && !preservedConfirmedScam) {
         await decisionModelService.updateAdSummary(
           persistedAdId,
           savedDecisionModel,

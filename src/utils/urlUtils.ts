@@ -420,3 +420,80 @@ export function cleanCloakerUrl(rawUrl: string): string {
     return rawUrl;
   }
 }
+
+/**
+ * Extracts the click-through URL from a Pornhub `_xa/ads_batch` `full_html`
+ * payload. Supports both standard HTML image banners (`<a href="...">`) and
+ * VAST 2.0 `video_banner` XML (`<ClickThrough><![CDATA[...]]></ClickThrough>`).
+ * Returns null for third-party iframe creatives or unparseable payloads.
+ */
+export function extractPornhubClickUrl(fullHtml: string): string | null {
+  if (typeof fullHtml !== "string" || fullHtml.trim() === "") {
+    return null;
+  }
+
+  // VAST 2.0 XML (`media_type: "video_banner"`)
+  const vastMatch = fullHtml.match(
+    /<ClickThrough\b[^>]*>([\s\S]*?)<\/ClickThrough>/i
+  );
+  if (vastMatch?.[1]) {
+    const raw = vastMatch[1]
+      .replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/i, "$1")
+      .trim()
+      .replace(/&amp;/g, "&");
+    if (raw !== "") {
+      return raw;
+    }
+  }
+
+  // Standard HTML banner (`media_type: "image"`)
+  const anchorMatch = fullHtml.match(
+    /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i
+  );
+  if (anchorMatch?.[1]) {
+    const raw = anchorMatch[1].trim().replace(/&amp;/g, "&");
+    if (raw !== "") {
+      return raw;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Unwraps the inner `url` query parameter from a Pornhub/TrafficJunky
+ * `_xa/deep_click` redirect link, iteratively URI-decoding double-encoded
+ * destinations and stripping the `vf` parameter.
+ */
+export function canonicalizePornhubAdUrl(clickUrl: string): string | null {
+  try {
+    let adDestination = new URL(clickUrl).searchParams.get("url");
+    if (adDestination == null || adDestination.trim() === "") {
+      return null;
+    }
+
+    // Decode until the string stops changing (some TJ creatives double-encode).
+    let prevValue = "";
+    const maxIterations = 5;
+    for (let i = 0; i < maxIterations && adDestination !== prevValue; i++) {
+      prevValue = adDestination;
+      try {
+        adDestination = decodeURIComponent(adDestination);
+      } catch {
+        break;
+      }
+    }
+
+    const adUrl = new URL(adDestination);
+    if (adUrl.protocol !== "http:" && adUrl.protocol !== "https:") {
+      return null;
+    }
+
+    // Remove unique parameter that the click redirect strips anyway.
+    adUrl.searchParams.delete("vf");
+
+    return adUrl.toString();
+  } catch {
+    return null;
+  }
+}

@@ -44,6 +44,11 @@ const FAILURE_SCREENSHOT_DIR = path.join(process.cwd(), "data", "yahoo");
 const PAGE_LOAD_TIMEOUT_MS = 45_000;
 const LOGIN_TIMEOUT_MS = 45_000;
 const CAPTURE_WINDOW_MS = 35_000;
+const CAPTURE_POLL_INTERVAL_MS = 500;
+const CAPTURE_QUIET_AFTER_FIRST_MS = 6_000;
+const CAPTURE_SETTLE_AFTER_TARGET_MS = 1_000;
+const TARGET_CAPTURES_PER_CYCLE = 2;
+const PENDING_CAPTURE_DRAIN_MS = 2_000;
 const CYCLE_BUDGET_MS = 75_000;
 const MAX_ADS_PER_CYCLE = 2;
 /** Minimum time needed for one navigation + classification attempt. */
@@ -75,6 +80,63 @@ export interface TaboolaHuntOptions {
   patternOnly?: boolean;
   maxAds?: number;
   captureWindowMs?: number;
+  /** Exit the capture window early once target responses settle (default: true). */
+  earlyExit?: boolean;
+}
+
+export type TaboolaCaptureExitReason =
+  | "target_captures"
+  | "quiet_after_capture"
+  | "timeout";
+
+export interface TaboolaCaptureWindowState {
+  now: number;
+  windowDeadline: number;
+  captureCount: number;
+  lastCapturedAt: number | null;
+  pendingCount: number;
+}
+
+export interface TaboolaCaptureWindowPolicy {
+  targetCaptures: number;
+  quietAfterCaptureMs: number;
+  settleAfterTargetMs: number;
+  earlyExit: boolean;
+}
+
+/**
+ * Pure decision rule for ending the Taboola capture window early while
+ * preserving multi-response captures and avoiding races with in-flight reads.
+ */
+export function evaluateTaboolaCaptureExit(
+  state: TaboolaCaptureWindowState,
+  policy: TaboolaCaptureWindowPolicy
+): TaboolaCaptureExitReason | null {
+  if (state.now >= state.windowDeadline) {
+    return "timeout";
+  }
+
+  if (
+    !policy.earlyExit ||
+    state.pendingCount > 0 ||
+    state.lastCapturedAt == null
+  ) {
+    return null;
+  }
+
+  const idleMs = state.now - state.lastCapturedAt;
+  if (
+    state.captureCount >= policy.targetCaptures &&
+    idleMs >= policy.settleAfterTargetMs
+  ) {
+    return "target_captures";
+  }
+
+  if (state.captureCount >= 1 && idleMs >= policy.quietAfterCaptureMs) {
+    return "quiet_after_capture";
+  }
+
+  return null;
 }
 
 export type TaboolaHuntStatus =
@@ -788,12 +850,25 @@ export class TaboolaHunter {
     }
 
     const captureWindowMs = options.captureWindowMs ?? CAPTURE_WINDOW_MS;
+    const maxAds = options.maxAds ?? MAX_ADS_PER_CYCLE;
+    const capturePolicy: TaboolaCaptureWindowPolicy = {
+      targetCaptures: Math.max(TARGET_CAPTURES_PER_CYCLE, maxAds),
+      quietAfterCaptureMs: CAPTURE_QUIET_AFTER_FIRST_MS,
+      settleAfterTargetMs: CAPTURE_SETTLE_AFTER_TARGET_MS,
+      earlyExit: options.earlyExit ?? true,
+    };
     const captures: TaboolaAuctionCapture[] = [];
+    const pendingCaptures = new Set<Promise<void>>();
     let context: BrowserContext | null = null;
     let page: Page | null = null;
 
     const onResponse = (response: Response) => {
-      void this.captureAuctionResponse(response, captures);
+      const task = this.captureAuctionResponse(response, captures).finally(
+        () => {
+          pendingCaptures.delete(task);
+        }
+      );
+      pendingCaptures.add(task);
     };
 
     try {
@@ -841,19 +916,64 @@ export class TaboolaHunter {
 
       await this.waitForInbox(page);
 
+      const captureStartAt = Date.now();
+      const captureDeadline = captureStartAt + captureWindowMs;
+
       // Give the top-right/top-rail and inbox slots time to request and refresh ads.
       await page.mouse.move(900, 400).catch(() => {});
       await page.waitForTimeout(3_000);
       await page.mouse.wheel(0, 700).catch(() => {});
       await page.waitForTimeout(1_500);
       await page.mouse.wheel(0, -700).catch(() => {});
-      await page.waitForTimeout(Math.max(0, captureWindowMs - 4_500));
+
+      let captureExitReason: TaboolaCaptureExitReason = "timeout";
+      while (true) {
+        const lastCapturedAt =
+          captures.length > 0 ? captures[captures.length - 1]!.capturedAt : null;
+        const exitReason = evaluateTaboolaCaptureExit(
+          {
+            now: Date.now(),
+            windowDeadline: captureDeadline,
+            captureCount: captures.length,
+            lastCapturedAt,
+            pendingCount: pendingCaptures.size,
+          },
+          capturePolicy
+        );
+        if (exitReason != null) {
+          captureExitReason = exitReason;
+          break;
+        }
+        const remainingMs = Math.max(0, captureDeadline - Date.now());
+        await page.waitForTimeout(
+          Math.min(CAPTURE_POLL_INTERVAL_MS, remainingMs)
+        );
+      }
 
       page.off("response", onResponse);
 
+      if (pendingCaptures.size > 0) {
+        await Promise.race([
+          Promise.allSettled(pendingCaptures),
+          page.waitForTimeout(PENDING_CAPTURE_DRAIN_MS).catch(() => {}),
+        ]);
+      }
+
+      const captureWaitMs = Date.now() - captureStartAt;
+
       if (captures.length === 0) {
-        console.log("Taboola hunter: no Taboola responses captured");
-        await logHunterEvent("taboola", "ad_skipped", "no Taboola responses captured");
+        console.log(
+          `Taboola hunter: no Taboola responses captured (wait=${captureWaitMs}ms, exit=${captureExitReason})`
+        );
+        await logHunterEvent(
+          "taboola",
+          "ad_skipped",
+          "no Taboola responses captured",
+          {
+            capture_wait_ms: captureWaitMs,
+            capture_exit_reason: captureExitReason,
+          }
+        );
         return { status: "no_fill", target: "yahoo_mail" };
       }
 
@@ -865,11 +985,13 @@ export class TaboolaHunter {
           Number(b.destination?.requiresClick ?? true)
       );
       console.log(
-        `Taboola hunter: ${captures.length} Taboola response(s), ${bids.length} bid(s)`
+        `Taboola hunter: ${captures.length} Taboola response(s), ${bids.length} bid(s) (capture=${captureWaitMs}ms, exit=${captureExitReason})`
       );
       await logHunterEvent("taboola", "ads_found", `Found ${bids.length} Taboola bids`, {
         response_count: captures.length,
         bid_count: bids.length,
+        capture_wait_ms: captureWaitMs,
+        capture_exit_reason: captureExitReason,
         bids: bids.slice(0, 10).map((bid) => ({
           adomain: bid.advertiserDomains.join(","),
           cid: bid.campaignId,
@@ -888,7 +1010,6 @@ export class TaboolaHunter {
       }
 
       const deadline = Date.now() + CYCLE_BUDGET_MS;
-      const maxAds = options.maxAds ?? MAX_ADS_PER_CYCLE;
       let processed = 0;
 
       for (const bid of bids.slice(0, maxAds)) {

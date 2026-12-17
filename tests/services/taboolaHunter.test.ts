@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 // hunterService must load first: the hunter modules import each other.
 import "../../src/services/hunterService.js";
 import {
+  evaluateTaboolaCaptureExit,
   extractTaboolaCreative,
   findTaboolaCloakerCandidate,
   findWhitelistedBidTarget,
@@ -384,6 +385,129 @@ describe("findWhitelistedBidTarget", () => {
           "unrelated.example",
         ]),
         isNortonWhitelisted
+      )
+    ).toBeNull();
+  });
+});
+
+describe("evaluateTaboolaCaptureExit", () => {
+  const defaultPolicy = {
+    targetCaptures: 2,
+    quietAfterCaptureMs: 6_000,
+    settleAfterTargetMs: 1_000,
+    earlyExit: true,
+  };
+
+  it("keeps waiting when no responses have arrived before deadline, then times out", () => {
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 10_000,
+          windowDeadline: 35_000,
+          captureCount: 0,
+          lastCapturedAt: null,
+          pendingCount: 0,
+        },
+        defaultPolicy
+      )
+    ).toBeNull();
+
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 35_000,
+          windowDeadline: 35_000,
+          captureCount: 0,
+          lastCapturedAt: null,
+          pendingCount: 0,
+        },
+        defaultPolicy
+      )
+    ).toBe("timeout");
+  });
+
+  it("holds open while an in-flight response body is still being read", () => {
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 15_000,
+          windowDeadline: 35_000,
+          captureCount: 2,
+          lastCapturedAt: 5_000,
+          pendingCount: 1,
+        },
+        defaultPolicy
+      )
+    ).toBeNull();
+  });
+
+  it("exits with target_captures after the brief settle once target count is met", () => {
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 5_500,
+          windowDeadline: 35_000,
+          captureCount: 2,
+          lastCapturedAt: 5_000,
+          pendingCount: 0,
+        },
+        defaultPolicy
+      )
+    ).toBeNull();
+
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 6_000,
+          windowDeadline: 35_000,
+          captureCount: 2,
+          lastCapturedAt: 5_000,
+          pendingCount: 0,
+        },
+        defaultPolicy
+      )
+    ).toBe("target_captures");
+  });
+
+  it("exits with quiet_after_capture after quiet period with one response", () => {
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 10_500,
+          windowDeadline: 35_000,
+          captureCount: 1,
+          lastCapturedAt: 5_000,
+          pendingCount: 0,
+        },
+        defaultPolicy
+      )
+    ).toBeNull();
+
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 11_000,
+          windowDeadline: 35_000,
+          captureCount: 1,
+          lastCapturedAt: 5_000,
+          pendingCount: 0,
+        },
+        defaultPolicy
+      )
+    ).toBe("quiet_after_capture");
+  });
+
+  it("waits until timeout when earlyExit is disabled", () => {
+    expect(
+      evaluateTaboolaCaptureExit(
+        {
+          now: 20_000,
+          windowDeadline: 35_000,
+          captureCount: 3,
+          lastCapturedAt: 5_000,
+          pendingCount: 0,
+        },
+        { ...defaultPolicy, earlyExit: false }
       )
     ).toBeNull();
   });

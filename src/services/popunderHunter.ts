@@ -6,6 +6,7 @@ import { readConfig, type PopunderTargetConfig } from "../config.js";
 import {
   blockGoogleAnalytics,
   blockMailtoLinks,
+  createWindowsChromeContext,
   parseProxy,
   spoofWindowsChrome,
   trackRedirectionPath,
@@ -411,15 +412,18 @@ export class PopunderHunter {
     let activePage: Page | null = null;
 
     try {
-      context = await browser.newContext({
+      const spoofed = await createWindowsChromeContext(browser, {
         proxy: await parseProxy("hunter"),
         viewport: null,
       });
+      context = spoofed.context;
+      const userAgent = spoofed.userAgent;
 
       activePage = await context.newPage();
-      const userAgent = await activePage.evaluate(() => navigator.userAgent);
 
-      await spoofWindowsChrome(context, activePage);
+      await spoofWindowsChrome(context, activePage, userAgent, {
+        skipWebGL: true,
+      });
       await blockGoogleAnalytics(activePage);
       await blockMailtoLinks(activePage);
 
@@ -464,6 +468,14 @@ export class PopunderHunter {
       context.on("page", (newPage: Page) => {
         const task = (async () => {
           try {
+            // Attach high-entropy CDP Client Hints immediately; context-level
+            // userAgent, Sec-CH-UA-Platform, navigator.platform, and WebGL are
+            // already active from the first packet via createWindowsChromeContext.
+            if (context != null) {
+              void spoofWindowsChrome(context, newPage, userAgent, {
+                skipWebGL: true,
+              }).catch(() => undefined);
+            }
             const initialNewUrl = newPage.url();
             const newPageTracker = await trackRedirectionPath(
               newPage,
@@ -527,9 +539,9 @@ export class PopunderHunter {
             activePage = newPage;
 
             if (context != null) {
-              await spoofWindowsChrome(context, activePage, userAgent).catch(
-                () => undefined,
-              );
+              await spoofWindowsChrome(context, activePage, userAgent, {
+                skipWebGL: true,
+              }).catch(() => undefined);
             }
             await blockGoogleAnalytics(activePage).catch(() => undefined);
             await blockMailtoLinks(activePage).catch(() => undefined);
@@ -610,9 +622,9 @@ export class PopunderHunter {
     const redirectTracker =
       existingTracker ?? (await trackRedirectionPath(page, initialPopupUrl));
 
-    await spoofWindowsChrome(page.context(), page, userAgent).catch(
-      () => undefined,
-    );
+    await spoofWindowsChrome(page.context(), page, userAgent, {
+      skipWebGL: true,
+    }).catch(() => undefined);
     await blockGoogleAnalytics(page).catch(() => undefined);
     await blockMailtoLinks(page).catch(() => undefined);
 

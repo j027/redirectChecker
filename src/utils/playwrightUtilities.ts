@@ -201,18 +201,36 @@ function generateBrandData(version: string): Array<{brand: string, version: stri
 }
 
 
-export async function spoofWebGL(
-  page: Page,
-  config?: WebGLConfig
-): Promise<void> {
-  // If no specific config is provided, pick a random one
-  const webGLConfig = config || getRandomWebGLConfig();
+/**
+ * Derives Chrome's reduced Windows desktop User-Agent string directly from
+ * `browser.version()`, failing closed if the version cannot be parsed.
+ *
+ * Passing this string to `browser.newContext({ userAgent })` ensures Chrome
+ * sends both the Windows `User-Agent` and `Sec-CH-UA-Platform: "Windows"` on
+ * the very first HTTP packet of newly spawned popup tabs before any per-page
+ * CDP hook can attach.
+ */
+export function buildWindowsUserAgentFromBrowser(
+  browser: Pick<Browser, "version">
+): string {
+  const version =
+    typeof browser?.version === "function" ? browser.version() : "";
+  const match = version.match(/(?:^|\/)(\d+)(?:\.\d+)*/);
+  if (!match || !match[1]) {
+    throw new Error(
+      `Could not determine Chrome major version from browser version "${version}"`
+    );
+  }
 
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${match[1]}.0.0.0 Safari/537.36`;
+}
+
+export function buildWebGLSpoofScript(webGLConfig: WebGLConfig): string {
   // Injected as a string on purpose: bundlers (esbuild keepNames) wrap
   // object-property function expressions with a __name helper that does not
   // exist in the page when addInitScript serializes the function, which aborts
   // the payload before anything is patched.
-  const script = `(function () {
+  return `(function () {
     var vendor = ${JSON.stringify(webGLConfig.vendor)};
     var renderer = ${JSON.stringify(webGLConfig.renderer)};
 
@@ -235,11 +253,74 @@ export async function spoofWebGL(
     patch(typeof WebGLRenderingContext !== 'undefined' ? WebGLRenderingContext.prototype : null);
     patch(typeof WebGL2RenderingContext !== 'undefined' ? WebGL2RenderingContext.prototype : null);
   })();`;
-
-  await page.addInitScript(script);
 }
 
-export async function spoofWindowsChrome(context: BrowserContext, page: Page, providedUserAgent?: string): Promise<void> {
+export function buildWindowsPlatformSpoofScript(): string {
+  return `(function () {
+    try {
+      var proto = typeof Navigator !== 'undefined' ? Navigator.prototype : null;
+      if (proto != null) {
+        Object.defineProperty(proto, 'platform', {
+          get: function () { return 'Win32'; },
+          configurable: true
+        });
+      }
+    } catch (e) {}
+  })();`;
+}
+
+export async function spoofWebGL(
+  page: Page,
+  config?: WebGLConfig
+): Promise<void> {
+  // If no specific config is provided, pick a random one
+  const webGLConfig = config || getRandomWebGLConfig();
+  await page.addInitScript(buildWebGLSpoofScript(webGLConfig));
+}
+
+export interface WindowsChromeContext {
+  context: BrowserContext;
+  userAgent: string;
+  webGLConfig: WebGLConfig;
+}
+
+/**
+ * Creates a BrowserContext pre-configured to appear as Windows Chrome across
+ * all pages, iframes, and newly spawned popup tabs from the very first packet:
+ * - Context-level `userAgent` sets both `User-Agent` and `Sec-CH-UA-Platform: "Windows"`
+ *   natively in Chromium before any popup request leaves the browser.
+ * - Context-level init scripts set `navigator.platform = "Win32"` and a single
+ *   consistent Windows WebGL GPU across the publisher tab and all popup tabs.
+ */
+export async function createWindowsChromeContext(
+  browser: Browser,
+  options?: Parameters<Browser["newContext"]>[0]
+): Promise<WindowsChromeContext> {
+  const userAgent = buildWindowsUserAgentFromBrowser(browser);
+  const webGLConfig = getRandomWebGLConfig();
+  const context = await browser.newContext({
+    ...options,
+    userAgent,
+    locale: options?.locale ?? "en-US",
+  });
+
+  try {
+    await context.addInitScript(buildWindowsPlatformSpoofScript());
+    await context.addInitScript(buildWebGLSpoofScript(webGLConfig));
+  } catch (error) {
+    await context.close().catch(() => undefined);
+    throw error;
+  }
+
+  return { context, userAgent, webGLConfig };
+}
+
+export async function spoofWindowsChrome(
+  context: BrowserContext,
+  page: Page,
+  providedUserAgent?: string,
+  options?: { skipWebGL?: boolean }
+): Promise<void> {
   const actualUserAgent = providedUserAgent ?? await page.evaluate(() => navigator.userAgent);
   
   // Process the user agent to ensure it shows as Windows
@@ -278,8 +359,11 @@ export async function spoofWindowsChrome(context: BrowserContext, page: Page, pr
     console.error("Failed to set user agent override via CDP:", error);
   }
   
-  // Add WebGL spoofing with a random Windows-compatible configuration
-  await spoofWebGL(page);
+  // Add WebGL spoofing with a random Windows-compatible configuration unless
+  // already installed at the context level via createWindowsChromeContext().
+  if (!options?.skipWebGL) {
+    await spoofWebGL(page);
+  }
 }
 
 export async function simulateRandomMouseMovements(

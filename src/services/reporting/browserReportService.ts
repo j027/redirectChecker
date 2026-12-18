@@ -36,8 +36,17 @@ type StorageState = NonNullable<
   Parameters<Browser["newContext"]>[0]
 >["storageState"];
 
+// How long to wait for the WDSI landing page (report form or Sign In button).
+const SMARTSCREEN_READY_TIMEOUT_MS = 10_000;
 // How long to keep clearing optional Microsoft login prompts before giving up.
 const LOGIN_SETTLE_TIMEOUT_MS = 25000;
+
+const MICROSOFT_AUTH_HOSTS = [
+  "login.live.com",
+  "login.microsoftonline.com",
+  "login.microsoft.com",
+  "account.live.com",
+];
 
 export type SafeBrowsingReportStatus = "success" | "captcha" | "blocked" | "error";
 
@@ -227,7 +236,8 @@ export class BrowserReportService {
           await spoofWindowsChrome(browserContext, page);
           await page.goto(SMARTSCREEN_REPORT_URL);
 
-          if (!(await this.isReportFormAvailable(page))) {
+          const landingState = await this.waitForSmartScreenLandingState(page);
+          if (landingState === "sign_in") {
             const signedIn = await this.signIn(page);
             if (signedIn) {
               await this.saveSession(browserContext);
@@ -236,12 +246,14 @@ export class BrowserReportService {
 
           // Fill out the report form. The form fields are custom widgets that only
           // update their model on real keystrokes, so keep pressSequentially here.
-          await page.getByLabel("Which site do you want to report?").pressSequentially(url, { delay: 20 });
+          await this.smartScreenFormField(page).pressSequentially(url, { delay: 20 });
           await page.getByText("Malware or other threats").check();
           await page.getByRole("button", { name: "Submit" }).click();
 
           // ensure that the submission was successful
           await page.getByText("Thank you for your submission").waitFor({ timeout: 30000 });
+          // Persist refreshed cookies (such as WDSI's .AspNet.Cookies) before idle close.
+          await this.saveSession(browserContext);
           console.log(`Successfully reported to microsoft smartscreen: ${url}`);
           return { status: "success" };
         } catch (error) {
@@ -600,47 +612,186 @@ export class BrowserReportService {
     );
   }
 
+  private smartScreenFormField(page: Page): Locator {
+    return page.getByLabel("Which site do you want to report?");
+  }
+
+  private smartScreenSignInButton(page: Page): Locator {
+    // exact: true avoids colliding with the Universal Header's "ME Sign In" button.
+    return page.getByRole("button", { name: "Sign In", exact: true });
+  }
+
+  private isMicrosoftAuthUrl(rawUrl: string): boolean {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      return MICROSOFT_AUTH_HOSTS.some(
+        (authHost) => host === authHost || host.endsWith(`.${authHost}`),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Waits for the WDSI landing page to render either the signed-in report form
+   * or the Sign In gate, surfacing underlying locator errors instead of masking them.
+   */
+  private async waitForSmartScreenLandingState(
+    page: Page,
+    timeoutMs: number = SMARTSCREEN_READY_TIMEOUT_MS,
+  ): Promise<"form" | "sign_in"> {
+    const formReady = this.smartScreenFormField(page)
+      .waitFor({ state: "visible", timeout: timeoutMs })
+      .then(() => "form" as const);
+
+    const signInReady = this.smartScreenSignInButton(page)
+      .waitFor({ state: "visible", timeout: timeoutMs })
+      .then(() => "sign_in" as const);
+
+    try {
+      return await Promise.any([formReady, signInReady]);
+    } catch (error) {
+      const reasons =
+        error instanceof AggregateError
+          ? error.errors.map((e) => String(e)).join("; ")
+          : String(error);
+      throw new Error(
+        `Unable to sign in to report to smartscreen (page: "${await this.pageTitle(page)}"): ${reasons}`,
+      );
+    }
+  }
+
   /** Returns true when the report form is already available (signed in). */
   private async isReportFormAvailable(page: Page): Promise<boolean> {
-    return await page
-      .getByLabel("Which site do you want to report?")
+    return await this.smartScreenFormField(page)
       .isVisible()
       .catch(() => false);
   }
 
   /**
-   * Signs in to the Microsoft account used for reporting. Sign-in is only
-   * needed when the stored session is missing or expired.
-   * Returns true when a fresh sign-in has to be persisted.
+   * Signs in to the Microsoft account used for reporting. Sign-in is needed
+   * when the stored session is missing or when WDSI's short-lived app cookie
+   * has expired (in which case clicking Sign In may silently SSO back to the
+   * form using long-lived login.live.com cookies).
+   * Returns true when a refreshed session should be persisted.
    */
   private async signIn(page: Page): Promise<boolean> {
-    const signInButton = page.getByRole("button", { name: "Sign In" });
+    const signInButton = this.smartScreenSignInButton(page);
 
-    if (!(await signInButton.isVisible().catch(() => false))) {
+    try {
+      await signInButton.waitFor({
+        state: "visible",
+        timeout: SMARTSCREEN_READY_TIMEOUT_MS,
+      });
+    } catch (error) {
       throw new Error(
-        `Unable to sign in to report to smartscreen (page: "${await this.pageTitle(page)}")`,
+        `Unable to sign in to report to smartscreen (page: "${await this.pageTitle(page)}"): ${error}`,
       );
     }
 
     await signInButton.click();
 
-    const loginField = page.getByPlaceholder("Email, phone, or Skype");
-    await loginField.fill((await readConfig()).microsoftUsername);
-    await loginField.press("Enter");
+    const nextStep = await this.waitForPostSignInStep(page);
+    if (nextStep === "form") {
+      console.log("SmartScreen silent SSO re-authentication succeeded");
+      return true;
+    }
 
+    if (nextStep === "email") {
+      const loginField = await this.findVisibleEmailField(page);
+      if (loginField == null) {
+        throw new Error(
+          `Unable to find Microsoft email input (page: "${await this.pageTitle(page)}")`,
+        );
+      }
+      await loginField.fill((await readConfig()).microsoftUsername);
+      await loginField.press("Enter");
+    }
+
+    await this.enterMicrosoftPassword(page);
+    await this.clearLoginInterruptions(page);
+
+    return true;
+  }
+
+  private async findVisibleEmailField(page: Page): Promise<Locator | null> {
+    const candidates = [
+      page.getByPlaceholder("Email, phone, or Skype"),
+      page.getByPlaceholder("Email or phone"),
+    ];
+    for (const candidate of candidates) {
+      if (await candidate.isVisible().catch(() => false)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private async findVisiblePasswordPrompt(page: Page): Promise<boolean> {
+    const candidates = [
+      page.getByRole("button", { name: "Use your password" }),
+      page.getByPlaceholder("Password"),
+      page.getByRole("textbox", { name: "Password" }),
+    ];
+    for (const candidate of candidates) {
+      if (await candidate.isVisible().catch(() => false)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * After clicking WDSI's Sign In button, Microsoft either silently re-auths
+   * straight back to the report form (using persistent SSO cookies), shows an
+   * intermediate SSO prompt (Stay signed in / account confirmation), or asks
+   * for email and/or password.
+   */
+  private async waitForPostSignInStep(
+    page: Page,
+  ): Promise<"form" | "email" | "password"> {
+    const deadline = Date.now() + LOGIN_SETTLE_TIMEOUT_MS;
+
+    while (Date.now() < deadline) {
+      if (await this.isReportFormAvailable(page)) {
+        return "form";
+      }
+      if ((await this.findVisibleEmailField(page)) != null) {
+        return "email";
+      }
+      if (await this.findVisiblePasswordPrompt(page)) {
+        return "password";
+      }
+      if (
+        this.isMicrosoftAuthUrl(page.url()) &&
+        (await this.clickFirstVisible(page, this.loginInterruptionLocators(page)))
+      ) {
+        continue;
+      }
+      await setTimeout(250);
+    }
+
+    throw new Error(
+      `Timed out waiting for Microsoft sign-in or report form (page: "${await this.pageTitle(page)}", url: "${page.url()}")`,
+    );
+  }
+
+  private async enterMicrosoftPassword(page: Page): Promise<void> {
     // Microsoft may show a sign-in method picker - use the password instead
     const usePasswordButton = page.getByRole("button", { name: "Use your password" });
     const passwordField = page.getByPlaceholder("Password");
     await Promise.race([
-      usePasswordButton.waitFor({ state: "visible", timeout: 15000 }).then(() => usePasswordButton.click()),
+      usePasswordButton
+        .waitFor({ state: "visible", timeout: 15000 })
+        .then(() => usePasswordButton.click()),
       passwordField.waitFor({ state: "visible", timeout: 15000 }),
     ]).catch(() => {});
 
     const activePasswordField = await Promise.any([
       page
-        .getByRole('textbox', { name: 'Password' })
+        .getByRole("textbox", { name: "Password" })
         .waitFor({ state: "visible", timeout: 10000 })
-        .then(() => page.getByRole('textbox', { name: 'Password' })),
+        .then(() => page.getByRole("textbox", { name: "Password" })),
       page
         .getByPlaceholder("Password")
         .waitFor({ state: "visible", timeout: 10000 })
@@ -649,16 +800,6 @@ export class BrowserReportService {
 
     await activePasswordField.fill((await readConfig()).microsoftPassword);
     await activePasswordField.press("Enter");
-
-    await this.clearLoginInterruptions(page);
-
-    // Microsoft may ask whether the report is about this account
-    const confirmation = page.getByRole("button", { name: "Yes" });
-    if (await confirmation.isVisible().catch(() => false)) {
-      await confirmation.click();
-    }
-
-    return true;
   }
 
   /**
@@ -682,12 +823,14 @@ export class BrowserReportService {
 
   private loginInterruptionLocators(page: Page): Locator[] {
     return [
+      // Microsoft may ask "Stay signed in?" or confirm the reporting account
+      page.getByRole("button", { name: "Yes", exact: true }),
       // Microsoft may fail to create a passkey and show an error dialog
-      page.getByRole("button", { name: "Cancel" }),
+      page.getByRole("button", { name: "Cancel", exact: true }),
       // Microsoft may ask "Is your security info still accurate?"
       page.getByRole("button", { name: "Looks good!" }),
       // Updated terms of use must be acknowledged before the account can be used
-      page.getByRole("button", { name: "Next" }),
+      page.getByRole("button", { name: "Next", exact: true }),
     ];
   }
 

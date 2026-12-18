@@ -30,6 +30,7 @@ Each hunter can be individually enabled or disabled under `hunters` in `config.j
 | **HilltopAds** | `hilltopads.json` | Opt-in | Triggers popunder/tabunder ads across direct HilltopAds publisher sites |
 | **AdSense** | `adsenseTargets` (default: 123Greetings) | Enabled | Scans GPT/AdSense ad slots, unwraps click URLs, and follows landing pages |
 | **Taboola** | Yahoo Mail | Opt-in | Signs into a configured mailbox and follows native ad placements |
+| **Web Push** | Organic push traps (FCM inbox) | Opt-in | Discovers browser-notification push traps organically, subscribes via a persistent Chrome FCM inbox, extracts click URLs from Service Workers, and follows them during peak hours |
 | **Search Ad** *(legacy)* | Third-party search ad portals | Opt-in | Follows sponsored links from syndicated search widgets — largely defunct after Google restricted/retired AFS/AFD third-party search arbitrage |
 | **Pornhub Ad** *(legacy)* | Pornhub / TrafficJunky | Opt-in | Fetches and follows adult ad redirects — low/zero recent scam yield after upstream moderation tightened |
 

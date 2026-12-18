@@ -30,6 +30,7 @@ import { ClickAdillaHunter } from "./clickadillaHunter.js";
 import { HilltopAdsHunter } from "./hilltopadsHunter.js";
 import { AdsenseHunter } from "./adsenseHunter.js";
 import { TaboolaHunter } from "./taboolaHunter.js";
+import { WebPushHunter } from "./webPushHunter.js";
 import { createSignalService, DetectedSignals, createEmptySignals } from "../classification/signalService.js";
 import { decideScam } from "../classification/scamDecision.js";
 import { HUNTER_NAMES, HunterName } from "../../config.js";
@@ -59,6 +60,7 @@ export const clickadillaHunter = new ClickAdillaHunter();
 export const hilltopAdsHunter = new HilltopAdsHunter();
 export const adsenseHunter = new AdsenseHunter();
 export const taboolaHunter = new TaboolaHunter();
+export const webPushHunter = new WebPushHunter();
 
 export class HunterService {
   private browser: Browser | null = null;
@@ -99,6 +101,9 @@ export class HunterService {
     }
     if (huntersToInit.includes("taboola")) {
       await taboolaHunter.init();
+    }
+    if (huntersToInit.includes("webpush")) {
+      await webPushHunter.init();
     }
   }
 
@@ -191,6 +196,10 @@ export class HunterService {
 
   public async huntTaboolaAds() {
     return await taboolaHunter.huntTaboolaAds();
+  }
+
+  public async huntWebPush() {
+    return await webPushHunter.huntWebPush();
   }
 
   public async processAd(
@@ -629,6 +638,7 @@ export class HunterService {
     await hilltopAdsHunter.close();
     await adsenseHunter.close();
     await taboolaHunter.close();
+    await webPushHunter.close();
   }
 }
 

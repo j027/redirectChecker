@@ -27,6 +27,7 @@ import { browserReportService } from "./services/reporting/browserReportService.
 import { browserRedirectService} from "./services/redirects/browserRedirectService.js";
 import { aiClassifierService } from "./services/classification/aiClassifierService.js";
 import { hunterService } from "./services/hunters/hunterService.js";
+import { webPushInboxService } from "./services/hunters/webPushInboxService.js";
 import { BrowserManagerService } from "./services/browser/browserManagerService.js";
 import { initializeGoogleWebRiskClient } from "./services/reporting/webRiskClientService.js";
 import { initSafeBrowsingV5 } from "./services/takedowns/safeBrowsingV5Service.js";
@@ -138,6 +139,7 @@ async function shutdownServices() {
   closes.push(browserReportService.close());
   closes.push(browserRedirectService.close());
   closes.push(hunterService.close());
+  closes.push(webPushInboxService.stop());
   closes.push(closePool());
 
   await Promise.all(closes);

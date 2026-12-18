@@ -14,7 +14,8 @@ export type AlertType =
   | "clickadilla"
   | "hilltopads"
   | "adsense"
-  | "taboola";
+  | "taboola"
+  | "webpush";
 
 export interface AlertPayload {
   type: AlertType;
@@ -103,6 +104,11 @@ function getAlertConfig(type: AlertType, isNew: boolean): { emoji: string; title
     taboola: {
       newTitle: "NEW TABOOLA AD SCAM DETECTED",
       existingTitle: "EXISTING TABOOLA AD NOW MARKED AS SCAM",
+      color: 0xff0000, // Red
+    },
+    webpush: {
+      newTitle: "NEW WEB PUSH AD SCAM DETECTED",
+      existingTitle: "EXISTING WEB PUSH AD NOW MARKED AS SCAM",
       color: 0xff0000, // Red
     },
   };
@@ -266,14 +272,16 @@ export async function sendAlert(payload: AlertPayload): Promise<void> {
       );
     }
 
-    // Add ad text for search and Taboola ad alerts
+    // Add ad/notification text for search, Taboola, and Web Push alerts
     if (
-      (payload.type === "adScam" || payload.type === "taboola") &&
+      (payload.type === "adScam" ||
+        payload.type === "taboola" ||
+        payload.type === "webpush") &&
       payload.adText
     ) {
       const formattedAdText = payload.adText.replace(/\s+/g, " ").trim();
       embed.addFields({
-        name: "Ad Text",
+        name: payload.type === "webpush" ? "Notification Text" : "Ad Text",
         value: truncate(formattedAdText, EMBED_FIELD_VALUE_LIMIT),
         inline: false,
       });

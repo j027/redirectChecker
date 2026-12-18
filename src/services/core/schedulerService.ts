@@ -1,6 +1,7 @@
 import { checkRedirects } from "../redirects/redirectMonitorService.js";
 import { monitorTakedownStatus } from "../takedowns/takedownMonitorService.js";
-import { searchAdHunter, typosquatHunter, pornhubAdHunter, adSpyGlassHunter, exoclickHunter, trafficStarsHunter, clickadillaHunter, hilltopAdsHunter, adsenseHunter, taboolaHunter, hunterService } from "../hunters/hunterService.js";
+import { searchAdHunter, typosquatHunter, pornhubAdHunter, adSpyGlassHunter, exoclickHunter, trafficStarsHunter, clickadillaHunter, hilltopAdsHunter, adsenseHunter, taboolaHunter, webPushHunter, hunterService } from "../hunters/hunterService.js";
+import { webPushInboxService } from "../hunters/webPushInboxService.js";
 import { pruneOldRedirects } from "../redirects/redirectPruningService.js";
 import { browserRedirectService } from "../redirects/browserRedirectService.js";
 import { browserReportService } from "../reporting/browserReportService.js";
@@ -132,9 +133,12 @@ async function logHunterProxyIp(): Promise<void> {
 
 /** Triggers hunter proxy IP rotation if a rotation URL is configured */
 async function rotateHunterProxyIp(reason: string): Promise<void> {
-  // Let any in-flight Safe Browsing report finish before the oroxy rotates,
-  // otherwise the submission is cut mid-flight.
-  await browserReportService.pauseForRotation();
+  // Let any in-flight Safe Browsing report or Web Push subscription visit finish
+  // before the proxy rotates, otherwise requests are cut mid-flight.
+  await Promise.all([
+    browserReportService.pauseForRotation(),
+    webPushInboxService.pauseForRotation(),
+  ]);
 
   try {
     const config = await readConfig();
@@ -152,6 +156,7 @@ async function rotateHunterProxyIp(reason: string): Promise<void> {
     await logProxyEvent("error", `Proxy rotation failed: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
     browserReportService.resume();
+    webPushInboxService.resume();
   }
 }
 
@@ -403,6 +408,12 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
     `Starting ad hunter service (enabled: ${enabledHunters.join(", ") || "none"}${rotationSuffix})`
   );
 
+  if (enabledHunters.includes("webpush")) {
+    webPushInboxService.start().catch((err) => {
+      console.error("[webpush] Failed to start persistent FCM inbox:", err);
+    });
+  }
+
   let isHuntingInProgress = false;
   let popunderRotationIndex = 0;
   const activeHunts = new Set<Promise<unknown>>();
@@ -420,6 +431,7 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
     hilltopads: { name: "HilltopAdsHunter", close: () => hilltopAdsHunter.close() },
     adsense: { name: "AdsenseHunter", close: () => adsenseHunter.close() },
     taboola: { name: "TaboolaHunter", close: () => taboolaHunter.close() },
+    webpush: { name: "WebPushHunter", close: () => webPushHunter.close() },
   };
 
   /**
@@ -460,6 +472,9 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
         break;
       case "taboola":
         cancellations.push(taboolaHunter.cancel());
+        break;
+      case "webpush":
+        cancellations.push(webPushHunter.cancel());
         break;
     }
 
@@ -556,6 +571,7 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
         { hunterName: "hilltopads" as const, name: "HilltopAds ad hunting", type: "hilltopads" as const, fn: () => hilltopAdsHunter.huntHilltopAdsAds(), cancel: () => cancelHunt("hilltopads") },
         { hunterName: "adsense" as const, name: "AdSense ad hunting", type: "adsense" as const, fn: () => adsenseHunter.huntAdsenseAds(), cancel: () => cancelHunt("adsense"), timeoutMs: 150000 },
         { hunterName: "taboola" as const, name: "Taboola ad hunting", type: "taboola" as const, fn: () => taboolaHunter.huntTaboolaAds(), cancel: () => cancelHunt("taboola"), timeoutMs: 180000 },
+        { hunterName: "webpush" as const, name: "Web Push hunting", type: "webpush" as const, fn: () => webPushHunter.huntWebPush(), cancel: () => cancelHunt("webpush"), timeoutMs: 180000 },
       ];
       const {
         hunters,
@@ -705,6 +721,9 @@ export function stopAdHunter() {
       clearTimeout(adHunterInterval);
       adHunterInterval = null;
     }
+    void webPushInboxService.stop().catch((err) => {
+      console.error("[webpush] Error stopping persistent inbox:", err);
+    });
     console.log("Ad hunter service stopped");
   }
 

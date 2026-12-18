@@ -15,6 +15,7 @@ import {
   selectTyposquatFromPool,
   type TyposquatSelection,
 } from "./typosquatPoolService.js";
+import { maybeEnqueuePushCandidate } from "./webPushInboxService.js";
 
 export class TyposquatHunter {
   private typosquatDomains: string[] = [];
@@ -293,6 +294,17 @@ export class TyposquatHunter {
           persistedAdId,
           savedDecisionModel
         );
+      }
+
+      if (!finalIsScam) {
+        maybeEnqueuePushCandidate({
+          finalUrl,
+          initialUrl: typosquat,
+          html,
+          signals,
+          sourceHunter: "typosquat",
+          isScam: finalIsScam,
+        });
       }
 
       // Alerting and adding happen outside the transaction: adding involves

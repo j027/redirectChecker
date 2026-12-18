@@ -16,6 +16,8 @@ export interface DetectedSignals {
   isIpAddress: boolean;
   pageLoadFrozen: boolean;      // Advisory: page took too long to load
   workerBombDetected: boolean;  // Many web workers spawned rapidly (scam tactic to freeze browser)
+  notificationPermissionRequested?: boolean; // Strictly advisory: page called Notification.requestPermission()
+  pushSubscribeRequested?: boolean;          // Strictly advisory: page called PushManager.subscribe()
 }
 
 /**
@@ -30,6 +32,8 @@ export function createEmptySignals(): DetectedSignals {
     isIpAddress: false,
     pageLoadFrozen: false,
     workerBombDetected: false,
+    notificationPermissionRequested: false,
+    pushSubscribeRequested: false,
   };
 }
 
@@ -145,6 +149,8 @@ export class SignalService {
           el.setAttribute('data-worker-bomb', 'false');
           el.setAttribute('data-worker-count', '0');
           el.setAttribute('data-page-frozen', 'false');
+          el.setAttribute('data-notif-permission', 'false');
+          el.setAttribute('data-push-subscribe', 'false');
           // Append to documentElement to work before body exists
           (document.documentElement || document.body || document).appendChild(el);
         }
@@ -152,7 +158,16 @@ export class SignalService {
       };
 
       // Helper to set a signal
-      const setSignal = (type: 'fullscreen' | 'keyboard' | 'pointer' | 'worker-bomb' | 'page-frozen') => {
+      const setSignal = (
+        type:
+          | 'fullscreen'
+          | 'keyboard'
+          | 'pointer'
+          | 'worker-bomb'
+          | 'page-frozen'
+          | 'notif-permission'
+          | 'push-subscribe'
+      ) => {
         try {
           const el = getOrCreateSignalElement();
           el.setAttribute(`data-${type}`, 'true');
@@ -372,6 +387,36 @@ export class SignalService {
       } catch {
         // API not available
       }
+
+      // Advisory hooks for organic Web Push trap discovery (never grants permission
+      // and never influences scam classification decisions).
+      try {
+        if (typeof Notification !== 'undefined' && typeof Notification.requestPermission === 'function') {
+          const originalRequestPermission = Notification.requestPermission;
+          Notification.requestPermission = new Proxy(originalRequestPermission, {
+            apply(target, ctx, args) {
+              setSignal('notif-permission');
+              return Reflect.apply(target, ctx, args);
+            }
+          });
+        }
+      } catch {
+        // API not available
+      }
+
+      try {
+        if (typeof PushManager !== 'undefined' && PushManager.prototype && typeof PushManager.prototype.subscribe === 'function') {
+          const originalSubscribe = PushManager.prototype.subscribe;
+          PushManager.prototype.subscribe = new Proxy(originalSubscribe, {
+            apply(target, ctx, args) {
+              setSignal('push-subscribe');
+              return Reflect.apply(target, ctx, args);
+            }
+          });
+        }
+      } catch {
+        // API not available
+      }
     }, this.bindingName);
 
     this.apiCallListenerAttached = true;
@@ -415,7 +460,16 @@ export class SignalService {
       const signals = await page.evaluate((id: string) => {
         const el = document.getElementById(id);
         if (!el) {
-          return { fullscreen: false, keyboard: false, pointer: false, workerBomb: false, pageFrozen: false, hasUnloadHandler: false };
+          return {
+            fullscreen: false,
+            keyboard: false,
+            pointer: false,
+            workerBomb: false,
+            pageFrozen: false,
+            hasUnloadHandler: false,
+            notifPermission: false,
+            pushSubscribe: false,
+          };
         }
         return {
           fullscreen: el.getAttribute('data-fullscreen') === 'true',
@@ -424,6 +478,8 @@ export class SignalService {
           workerBomb: el.getAttribute('data-worker-bomb') === 'true',
           pageFrozen: el.getAttribute('data-page-frozen') === 'true',
           hasUnloadHandler: el.getAttribute('data-has-unload-handler') === 'true',
+          notifPermission: el.getAttribute('data-notif-permission') === 'true',
+          pushSubscribe: el.getAttribute('data-push-subscribe') === 'true',
         };
       }, elementId);
 
@@ -432,6 +488,8 @@ export class SignalService {
       this.signals.pointerLockRequested = signals.pointer;
       this.signals.workerBombDetected = signals.workerBomb;
       this.signals.pageLoadFrozen = signals.pageFrozen;
+      this.signals.notificationPermissionRequested = signals.notifPermission;
+      this.signals.pushSubscribeRequested = signals.pushSubscribe;
     } catch {
       // Ignore errors - element may not exist yet
     }

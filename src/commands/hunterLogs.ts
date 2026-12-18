@@ -22,6 +22,7 @@ export const hunterLogsCommand: CommandDefinition = {
           { name: "HilltopAds", value: "hilltopads" },
           { name: "AdSense", value: "adsense" },
           { name: "Taboola", value: "taboola" },
+          { name: "Web Push", value: "webpush" },
           { name: "Scheduler", value: "scheduler" }
         )
     )

@@ -33,7 +33,8 @@ export const adsCommand: CommandDefinition = {
           { name: "ClickAdilla", value: "clickadilla" },
           { name: "HilltopAds", value: "hilltopads" },
           { name: "AdSense", value: "adsense" },
-          { name: "Taboola", value: "taboola" }
+          { name: "Taboola", value: "taboola" },
+          { name: "Web Push", value: "webpush" }
         )
     )
     .addIntegerOption((option) =>

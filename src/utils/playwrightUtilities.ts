@@ -146,28 +146,6 @@ export function processUserAgent(userAgent: string): string {
   return ua;
 }
 
-
-function getChromeVersion(userAgent: string, browser: Browser): string {
-  // Try to extract from user agent first
-  const uaMatch = userAgent.match(/Chrome\/([\d|.]+)/);
-  if (uaMatch && uaMatch[1]) {
-    return uaMatch[1];
-  }
-
-  // Fallback to browser version
-  const version = browser.version();
-  const versionMatch = version.match(/\/([\d|.]+)/);
-  if (versionMatch && versionMatch[1]) {
-    return versionMatch[1];
-  }
-
-  // Fail hard: stamping a stale hardcoded version into the fingerprint
-  // is worse than skipping the page (fail-closed upstream).
-  throw new Error(
-    `Could not determine Chrome version from user agent "${userAgent}" or browser version "${version}"`
-  );
-}
-
 function generateBrandData(version: string): Array<{brand: string, version: string}> {
   const majorVersion = version.split('.')[0];
   
@@ -315,6 +293,59 @@ export async function createWindowsChromeContext(
   return { context, userAgent, webGLConfig };
 }
 
+export interface WindowsUserAgentOverride {
+  userAgent: string;
+  platform: string;
+  acceptLanguage: string;
+  userAgentMetadata: {
+    brands: Array<{ brand: string; version: string }>;
+    fullVersion: string;
+    platform: string;
+    platformVersion: string;
+    architecture: string;
+    model: string;
+    mobile: boolean;
+  };
+}
+
+/**
+ * Builds the CDP `Network.setUserAgentOverride` payload matching Windows Chrome.
+ * Shared between page-level `spoofWindowsChrome()` and Service Worker CDP
+ * overrides so tabs and background Service Workers expose identical UA and
+ * Client Hints metadata.
+ */
+export function buildWindowsUserAgentOverride(
+  actualUserAgent: string,
+  fallbackBrowserVersion?: string
+): WindowsUserAgentOverride {
+  const userAgent = processUserAgent(actualUserAgent);
+  const uaMatch = userAgent.match(/Chrome\/([\d|.]+)/);
+  const versionMatch = fallbackBrowserVersion?.match(/(?:^|\/)([\d|.]+)/);
+  const chromeVersion = uaMatch?.[1] ?? versionMatch?.[1];
+  if (!chromeVersion) {
+    throw new Error(
+      `Could not determine Chrome version from user agent "${userAgent}" or browser version "${fallbackBrowserVersion ?? ""}"`
+    );
+  }
+
+  const brands = generateBrandData(chromeVersion);
+  return {
+    userAgent,
+    platform: "Win32",
+    acceptLanguage: "en-US,en",
+    userAgentMetadata: {
+      brands,
+      fullVersion: chromeVersion,
+      platform: "Windows",
+      // from https://textslashplain.com/2021/09/21/determining-os-platform-version/#:~:text=19%2E0%2E0
+      platformVersion: "19.0.0",
+      architecture: "x86",
+      model: "",
+      mobile: false,
+    },
+  };
+}
+
 export async function spoofWindowsChrome(
   context: BrowserContext,
   page: Page,
@@ -322,10 +353,6 @@ export async function spoofWindowsChrome(
   options?: { skipWebGL?: boolean }
 ): Promise<void> {
   const actualUserAgent = providedUserAgent ?? await page.evaluate(() => navigator.userAgent);
-  
-  // Process the user agent to ensure it shows as Windows
-  const userAgent = processUserAgent(actualUserAgent);
-  
   const browser = context.browser();
 
   if (browser == null) {
@@ -333,28 +360,14 @@ export async function spoofWindowsChrome(
     return;
   }
 
-  // Extract Chrome version from the user agent
-  const chromeVersion = getChromeVersion(userAgent, browser);
-  const brands = generateBrandData(chromeVersion);
+  const override = buildWindowsUserAgentOverride(
+    actualUserAgent,
+    browser.version()
+  );
 
   try {
     const cdpSession = await context.newCDPSession(page);
-    
-    await cdpSession.send('Network.setUserAgentOverride', {
-      userAgent,
-      platform: "Win32",
-      acceptLanguage: 'en-US,en',
-      userAgentMetadata: {
-        brands: brands,
-        fullVersion: chromeVersion,
-        platform: "Windows",
-        // from https://textslashplain.com/2021/09/21/determining-os-platform-version/#:~:text=19%2E0%2E0
-        platformVersion: "19.0.0",
-        architecture: "x86",
-        model: "",
-        mobile: false
-      }
-    });
+    await cdpSession.send('Network.setUserAgentOverride', override);
   } catch (error) {
     console.error("Failed to set user agent override via CDP:", error);
   }

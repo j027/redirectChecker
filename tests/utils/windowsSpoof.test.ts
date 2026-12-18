@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import type { Browser, BrowserContext, Page } from "patchright";
 import {
   buildWindowsUserAgentFromBrowser,
+  buildWindowsUserAgentOverride,
   createWindowsChromeContext,
   spoofWindowsChrome,
 } from "../../src/utils/playwrightUtilities.js";
@@ -120,5 +121,31 @@ describe("spoofWindowsChrome skipWebGL option", () => {
       })
     );
     expect(addInitScript).not.toHaveBeenCalled();
+  });
+});
+
+describe("buildWindowsUserAgentOverride", () => {
+  it("converts a Linux Chrome UA into a full Windows CDP Network.setUserAgentOverride payload", () => {
+    const override = buildWindowsUserAgentOverride(
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    );
+    expect(override.userAgent).toBe(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    );
+    expect(override.platform).toBe("Win32");
+    expect(override.userAgentMetadata.platform).toBe("Windows");
+    expect(override.userAgentMetadata.fullVersion).toBe("159.0.0.0");
+    expect(override.userAgentMetadata.brands).toEqual(
+      expect.arrayContaining([
+        { brand: "Chromium", version: "159" },
+        { brand: "Google Chrome", version: "159" },
+      ])
+    );
+  });
+
+  it("fails closed when Chrome version cannot be parsed", () => {
+    expect(() =>
+      buildWindowsUserAgentOverride("Mozilla/5.0 (X11; Linux x86_64)", "")
+    ).toThrow(/Could not determine Chrome version/);
   });
 });

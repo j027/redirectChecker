@@ -13,6 +13,7 @@ import {
 import { SlashCommandBuilder, EmbedBuilder, ChatInputCommandInteraction } from "discord.js";
 import pool from "../dbPool.js";
 import { getRedirectCheckerPacingStatus } from "../services/core/schedulerService.js";
+import { webPushInboxService } from "../services/hunters/webPushInboxService.js";
 import { formatPacingStatus } from "./proxy.js";
 
 export const statusCommand: CommandDefinition = {
@@ -64,21 +65,91 @@ export const statusCommand: CommandDefinition = {
       `;
       const result = await client.query(query);
 
-      if (result.rows.length === 0) {
-        await interaction.editReply("No redirects found.");
-        return;
+      // Build Web Push metrics block (safe if tables are empty or not yet migrated)
+      let webPushSummary: string | null = null;
+      try {
+        const [subStatsRes, notifStatsRes] = await Promise.all([
+          client.query<{
+            active: string;
+            pending: string;
+            failed: string;
+            pruned: string;
+          }>(
+            `SELECT
+               COUNT(*) FILTER (WHERE status = 'active')::text AS active,
+               COUNT(*) FILTER (WHERE status = 'pending')::text AS pending,
+               COUNT(*) FILTER (WHERE status = 'failed')::text AS failed,
+               COUNT(*) FILTER (WHERE status = 'pruned')::text AS pruned
+             FROM webpush_subscriptions`
+          ),
+          client.query<{
+            total: string;
+            last_24h: string;
+            extracted: string;
+            queued: string;
+            processed: string;
+            expired: string;
+            scams: string;
+          }>(
+            `SELECT
+               COUNT(*)::text AS total,
+               COUNT(*) FILTER (WHERE received_at > NOW() - INTERVAL '24 hours')::text AS last_24h,
+               COUNT(*) FILTER (WHERE click_url IS NOT NULL AND click_url <> '')::text AS extracted,
+               COUNT(*) FILTER (WHERE status = 'queued')::text AS queued,
+               COUNT(*) FILTER (WHERE status = 'processed')::text AS processed,
+               COUNT(*) FILTER (WHERE status = 'expired')::text AS expired,
+               COUNT(*) FILTER (WHERE is_scam IS TRUE)::text AS scams
+             FROM webpush_notifications`
+          ),
+        ]);
+
+        const sub = subStatsRes.rows[0];
+        const notif = notifStatsRes.rows[0];
+        const totalPushes = parseInt(notif?.total ?? "0", 10);
+        const extractedPushes = parseInt(notif?.extracted ?? "0", 10);
+        const extractionPct =
+          totalPushes > 0
+            ? `${((extractedPushes / totalPushes) * 100).toFixed(0)}%`
+            : "n/a";
+        const inboxStatus = webPushInboxService.isRunning()
+          ? `Running (candidate queue: ${webPushInboxService.getQueueLength()})`
+          : "Stopped";
+
+        webPushSummary =
+          `**Inbox:** ${inboxStatus}\n` +
+          `**Subscriptions:** ${sub?.active ?? "0"} active · ${sub?.pending ?? "0"} pending · ${sub?.failed ?? "0"} failed · ${sub?.pruned ?? "0"} pruned\n` +
+          `**Pushes:** ${notif?.last_24h ?? "0"} (24h) / ${totalPushes} total · **Click Extraction:** ${extractionPct}\n` +
+          `**Queue:** ${notif?.queued ?? "0"} queued · ${notif?.processed ?? "0"} processed · ${notif?.expired ?? "0"} expired · **Scams:** ${notif?.scams ?? "0"}`;
+      } catch {
+        webPushSummary = null;
       }
 
-      const embeds: EmbedBuilder[] = [];
-      let currentEmbed = new EmbedBuilder()
-        .setTitle("Redirects Status")
+      const summaryEmbed = new EmbedBuilder()
+        .setTitle("System & Redirects Status")
         .setDescription(
           `Pacing: ${formatPacingStatus(getRedirectCheckerPacingStatus(), "Redirect checker")}`
         )
         .setColor(0x00ae86);
 
-      // Keep track of current embed's field count
-      let currentFieldCount = 0;
+      if (webPushSummary) {
+        summaryEmbed.addFields({
+          name: "Web Push Hunter",
+          value: webPushSummary,
+          inline: false,
+        });
+      }
+
+      if (result.rows.length === 0) {
+        summaryEmbed.addFields({
+          name: "Redirects",
+          value: "No active redirects found.",
+          inline: false,
+        });
+        await interaction.editReply({ embeds: [summaryEmbed] });
+        return;
+      }
+
+      const embeds: EmbedBuilder[] = [];
 
       // Group rows by redirect_id
       const redirects = new Map<number, { 
@@ -289,7 +360,9 @@ export const statusCommand: CommandDefinition = {
         }
       }
 
-      // Send each embed as a follow-up message
+      // Show summary embed (pacing + Web Push metrics) in the primary reply,
+      // then follow up with individual redirect embeds.
+      await interaction.editReply({ embeds: [summaryEmbed] });
       for (const embed of embeds) {
         await interaction.followUp({ embeds: [embed], flags: "Ephemeral"});
       }

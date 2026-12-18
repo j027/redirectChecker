@@ -29,6 +29,7 @@ import {
   createEmptySignals,
 } from "../classification/signalService.js";
 import { decideScam } from "../classification/scamDecision.js";
+import { maybeEnqueuePushCandidate } from "./webPushInboxService.js";
 import { logHunterEvent, type HunterType } from "../logging/hunterEventLogger.js";
 import { trySightingAdd } from "../redirects/redirectAddService.js";
 
@@ -912,6 +913,17 @@ export class PopunderHunter {
 
       // Alerting and adding happen outside the DB transaction so browser work
       // never holds Postgres locks.
+      if (!finalIsScam) {
+        maybeEnqueuePushCandidate({
+          finalUrl,
+          initialUrl: adUrl,
+          html,
+          signals,
+          sourceHunter: hunterType,
+          isScam: finalIsScam,
+        });
+      }
+
       if (finalIsScam) {
         const cloakerCandidate = hunterService.findCloakerCandidate(
           redirectionPath,

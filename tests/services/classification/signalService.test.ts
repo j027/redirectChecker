@@ -200,6 +200,19 @@ describe("SignalService", () => {
       expect(hasWeightedSignal(signals)).toBe(false);
     });
 
+    it("should treat notificationPermissionRequested and pushSubscribeRequested as strictly advisory", () => {
+      const empty = createEmptySignals();
+      expect(empty.notificationPermissionRequested).toBe(false);
+      expect(empty.pushSubscribeRequested).toBe(false);
+
+      const pushSignals = {
+        ...empty,
+        notificationPermissionRequested: true,
+        pushSubscribeRequested: true,
+      };
+      expect(hasWeightedSignal(pushSignals)).toBe(false);
+    });
+
     it("should return true when pageLoadFrozen is combined with a weighted signal", () => {
       const signals = { ...createEmptySignals(), pageLoadFrozen: true, isIpAddress: true };
       expect(hasWeightedSignal(signals)).toBe(true);

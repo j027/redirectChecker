@@ -22,6 +22,7 @@ export const HUNTER_NAMES = [
   "hilltopads",
   "adsense",
   "taboola",
+  "webpush",
 ] as const;
 
 export type HunterName = (typeof HUNTER_NAMES)[number];
@@ -57,6 +58,55 @@ export type PopunderTargetConfig =
     };
 
 export type AdSpyGlassTargetConfig = PopunderTargetConfig;
+
+export interface WebPushConfig {
+  /** Persistent Chrome profile directory for FCM push subscriptions. */
+  profileDir?: string;
+  /** Maximum active subscribed push origins kept in the inbox profile. */
+  maxSubscriptions?: number;
+  /** Maximum queued push click URLs followed per hunter cycle. */
+  maxClicksPerCycle?: number;
+  /** Queued notifications older than this many minutes are expired instead of clicked. */
+  maxNotificationAgeMin?: number;
+  /** When false (default), subscribe/log 24/7 but only follow click URLs during peak hours. */
+  offPeakProcess?: boolean;
+}
+
+export interface ResolvedWebPushConfig {
+  profileDir: string;
+  maxSubscriptions: number;
+  maxClicksPerCycle: number;
+  maxNotificationAgeMin: number;
+  offPeakProcess: boolean;
+}
+
+export const DEFAULT_WEBPUSH_CONFIG: ResolvedWebPushConfig = {
+  profileDir: "data/webpush-profile",
+  maxSubscriptions: 50,
+  maxClicksPerCycle: 3,
+  maxNotificationAgeMin: 60,
+  offPeakProcess: false,
+};
+
+export function resolveWebPushConfig(
+  config?: WebPushConfig
+): ResolvedWebPushConfig {
+  return {
+    profileDir:
+      typeof config?.profileDir === "string" && config.profileDir.trim() !== ""
+        ? config.profileDir.trim()
+        : DEFAULT_WEBPUSH_CONFIG.profileDir,
+    maxSubscriptions:
+      config?.maxSubscriptions ?? DEFAULT_WEBPUSH_CONFIG.maxSubscriptions,
+    maxClicksPerCycle:
+      config?.maxClicksPerCycle ?? DEFAULT_WEBPUSH_CONFIG.maxClicksPerCycle,
+    maxNotificationAgeMin:
+      config?.maxNotificationAgeMin ??
+      DEFAULT_WEBPUSH_CONFIG.maxNotificationAgeMin,
+    offPeakProcess:
+      config?.offPeakProcess ?? DEFAULT_WEBPUSH_CONFIG.offPeakProcess,
+  };
+}
 
 export interface DecisionModelActions {
   /** Allow a strong target verdict to rescue a non-scam page. */
@@ -166,6 +216,10 @@ export type Config = {
    * Optional publisher target URLs/configs overriding hilltopads.json.
    */
   hilltopadsTargets?: PopunderTargetConfig[];
+  /**
+   * Optional settings for the Web Push notification inbox & hunter.
+   */
+  webpush?: WebPushConfig;
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -355,7 +409,61 @@ export async function readConfig(): Promise<Config> {
     validatePopunderTargets(config.hilltopadsTargets, "hilltopadsTargets");
   }
 
+  if (config.webpush !== undefined) {
+    validateWebPushConfig(config.webpush);
+  }
+
   return config;
+}
+
+export function validateWebPushConfig(webpush: unknown): void {
+  if (webpush === null || typeof webpush !== "object" || Array.isArray(webpush)) {
+    throw new Error("config.json webpush must be an object.");
+  }
+
+  const obj = webpush as Record<string, unknown>;
+  if (
+    obj.profileDir !== undefined &&
+    (typeof obj.profileDir !== "string" || obj.profileDir.trim() === "")
+  ) {
+    throw new Error("config.json webpush.profileDir must be a non-empty string.");
+  }
+  if (
+    obj.maxSubscriptions !== undefined &&
+    (!Number.isInteger(obj.maxSubscriptions) ||
+      (obj.maxSubscriptions as number) <= 0 ||
+      (obj.maxSubscriptions as number) > 500)
+  ) {
+    throw new Error(
+      "config.json webpush.maxSubscriptions must be an integer between 1 and 500."
+    );
+  }
+  if (
+    obj.maxClicksPerCycle !== undefined &&
+    (!Number.isInteger(obj.maxClicksPerCycle) ||
+      (obj.maxClicksPerCycle as number) <= 0 ||
+      (obj.maxClicksPerCycle as number) > 25)
+  ) {
+    throw new Error(
+      "config.json webpush.maxClicksPerCycle must be an integer between 1 and 25."
+    );
+  }
+  if (
+    obj.maxNotificationAgeMin !== undefined &&
+    (!Number.isInteger(obj.maxNotificationAgeMin) ||
+      (obj.maxNotificationAgeMin as number) <= 0 ||
+      (obj.maxNotificationAgeMin as number) > 1440)
+  ) {
+    throw new Error(
+      "config.json webpush.maxNotificationAgeMin must be an integer between 1 and 1440."
+    );
+  }
+  if (
+    obj.offPeakProcess !== undefined &&
+    typeof obj.offPeakProcess !== "boolean"
+  ) {
+    throw new Error("config.json webpush.offPeakProcess must be a boolean.");
+  }
 }
 
 export function validateAdsenseTargets(targets: unknown): void {
@@ -503,6 +611,7 @@ const DEFAULT_DISABLED_HUNTERS = new Set<HunterName>([
   "trafficstars",
   "clickadilla",
   "hilltopads",
+  "webpush",
 ]);
 
 /** A hunter is enabled unless explicitly disabled in config. */

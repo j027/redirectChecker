@@ -1,6 +1,6 @@
 import pool from "../../dbPool.js";
 
-export type HunterType = "search" | "typosquat" | "pornhub" | "adspyglass" | "exoclick" | "trafficstars" | "clickadilla" | "hilltopads" | "adsense" | "taboola" | "scheduler" | "classifier";
+export type HunterType = "search" | "typosquat" | "pornhub" | "adspyglass" | "exoclick" | "trafficstars" | "clickadilla" | "hilltopads" | "adsense" | "taboola" | "webpush" | "scheduler" | "classifier";
 
 export type HunterEventType =
   | "cycle_start"

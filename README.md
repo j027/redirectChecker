@@ -92,7 +92,6 @@ For production builds outside Docker: `yarn build && yarn start`.
 | `/report_followups` | Check provider-tracked report status (Netcraft, Web Risk, CRDF Labs, URLScan, Cloudflare) |
 | `/report_issue_review` | Review and approve/reject Netcraft misclassification issue candidates |
 | `/abuse-reports` | View recent MSRC and XARF hosting abuse reports |
-| `/drex` | Review and label candidates evaluated by the optional decision model |
 
 ### Stats & Diagnostics
 

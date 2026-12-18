@@ -17,7 +17,6 @@ import { reportStatsCommand } from "./reportStats.js";
 import { reportFollowupsCommand } from "./reportFollowups.js";
 import { reportIssueReviewCommand } from "./reportIssueReview.js";
 import { proxyCommand } from "./proxy.js";
-import { drexCommand } from "./drex.js";
 
 export type CommandDefinition = {
   execute(interaction: ChatInputCommandInteraction): Promise<void>;
@@ -39,6 +38,5 @@ export const commands: CommandDefinition[] = [
   reportStatsCommand,
   reportFollowupsCommand,
   reportIssueReviewCommand,
-  proxyCommand,
-  drexCommand
+  proxyCommand
 ];

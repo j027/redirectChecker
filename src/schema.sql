@@ -674,28 +674,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     execution_ms INTEGER
 );
 
--- Advisory decision-model audit storage. Latest result columns live on ads and
--- redirect_destinations; this section stores the image and per-call history.
--- One image row per screenshot hash. Repeated sightings reference the same row.
-CREATE TABLE IF NOT EXISTS decision_model_images (
-    id               BIGSERIAL PRIMARY KEY,
-    screenshot_hash  TEXT NOT NULL UNIQUE,
-    screenshot_path  TEXT NOT NULL,
-    image_width      INTEGER,
-    image_height     INTEGER,
-    first_seen       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    last_seen        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    occurrence_count INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE INDEX IF NOT EXISTS idx_decision_model_images_last_seen
-    ON decision_model_images (last_seen DESC);
-
--- Every decision-model call. image_id is nullable so normal classifications can
--- be logged without retaining an image.
+-- Decision-model classification telemetry. Latest result columns live on ads
+-- and redirect_destinations; this table stores per-call telemetry history.
 CREATE TABLE IF NOT EXISTS decision_model_checks (
     id                                BIGSERIAL PRIMARY KEY,
-    image_id                          BIGINT REFERENCES decision_model_images(id) ON DELETE SET NULL,
     screenshot_hash                   TEXT NOT NULL,
 
     source_type                       TEXT NOT NULL,
@@ -724,24 +706,16 @@ CREATE TABLE IF NOT EXISTS decision_model_checks (
     decision_model_mode               TEXT,
 
     verdict_diff                      BOOLEAN,
-    review_reason                     TEXT,
-    reviewed_at                       TIMESTAMPTZ,
-    reviewed_label                    TEXT,
-    notes                             TEXT,
 
     created_at                        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_decision_model_checks_image
-    ON decision_model_checks (image_id);
 CREATE INDEX IF NOT EXISTS idx_decision_model_checks_hash
     ON decision_model_checks (screenshot_hash);
 CREATE INDEX IF NOT EXISTS idx_decision_model_checks_created
     ON decision_model_checks (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_decision_model_checks_diff
     ON decision_model_checks (verdict_diff) WHERE verdict_diff IS TRUE;
-CREATE INDEX IF NOT EXISTS idx_decision_model_checks_review
-    ON decision_model_checks (review_reason) WHERE review_reason IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_decision_model_checks_action
     ON decision_model_checks (decision_model_action, created_at DESC);
 

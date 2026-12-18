@@ -128,8 +128,6 @@ export interface DecisionModelConfig {
   timeoutMs: number;
   maxRetries?: number;
   maxImageSide?: number;
-  auditDailyLimit?: number;
-  auditSampleRate?: number;
 }
 
 export type Config = {

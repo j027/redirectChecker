@@ -407,8 +407,7 @@ export class AiClassifierService {
           decisionModel
         );
         decisionModel = policyResult.result;
-        await decisionModelService.recordAudit({
-          screenshot,
+        await decisionModelService.recordCheck({
           screenshotHash: hashScreenshot(screenshot),
           url: currentUrl,
           sourceType: "classifier",
@@ -718,8 +717,7 @@ export class AiClassifierService {
         );
         decisionModel = policyResult.result;
       }
-      await decisionModelService.recordAudit({
-        screenshot,
+      await decisionModelService.recordCheck({
         screenshotHash: hashScreenshot(screenshot),
         url,
         sourceType: auditContext?.sourceType,

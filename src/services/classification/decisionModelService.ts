@@ -1,6 +1,4 @@
 import crypto from "crypto";
-import { promises as fs } from "fs";
-import path from "path";
 import sharp from "sharp";
 import pool from "../../dbPool.js";
 import {
@@ -70,8 +68,7 @@ export interface DecisionModelResult {
   mode?: DecisionModelMode;
 }
 
-export interface DecisionModelAuditInput {
-  screenshot: Buffer;
+export interface DecisionModelCheckInput {
   screenshotHash: string;
   url: string;
   sourceType?: string;
@@ -84,75 +81,13 @@ export interface DecisionModelAuditInput {
   result: DecisionModelResult;
 }
 
-export interface AuditDecision {
-  reason: string | null;
-  verdictDiff: boolean;
-  action: DecisionModelAction;
-}
-
 type CachedResult = {
   expiresAt: number;
   result: DecisionModelResult;
 };
 
-type DecisionThresholds = Pick<
-  DecisionModelConfig,
-  "strongThreshold" | "reviewThreshold" | "negativeThreshold" | "auditSampleRate"
->;
-
 function sha256(value: Buffer): string {
   return crypto.createHash("sha256").update(value).digest("hex");
-}
-
-export function getAuditDecision(
-  targetProbability: number | null,
-  onnxEffectiveIsScam: boolean,
-  thresholds: DecisionThresholds,
-  randomValue: number = Math.random(),
-  affiliateProbability: number | null = null
-): AuditDecision {
-  if (targetProbability == null) {
-    return { reason: null, verdictDiff: false, action: "none" };
-  }
-
-  const negativeThreshold = thresholds.negativeThreshold ?? 0.1;
-  const strong = targetProbability >= thresholds.strongThreshold;
-  const negative = targetProbability <= negativeThreshold;
-  const uncertain =
-    targetProbability >= thresholds.reviewThreshold &&
-    targetProbability < thresholds.strongThreshold;
-  const affiliateStrong =
-    affiliateProbability != null &&
-    affiliateProbability >= thresholds.strongThreshold;
-
-  const verdictDiff =
-    (strong && !onnxEffectiveIsScam) ||
-    (affiliateStrong && negative && onnxEffectiveIsScam) ||
-    (negative && onnxEffectiveIsScam);
-
-  let reason: string | null = null;
-  let action: DecisionModelAction = "none";
-
-  if (strong && !onnxEffectiveIsScam) {
-    reason = "drex_rescue";
-    action = "rescue";
-  } else if (affiliateStrong && negative && onnxEffectiveIsScam) {
-    reason = "affiliate_veto";
-    action = "affiliate_suppression";
-  } else if (negative && onnxEffectiveIsScam) {
-    reason = "drex_veto";
-    action = "veto";
-  } else if (uncertain) {
-    reason = "drex_uncertain";
-    action = "uncertain";
-  } else if (randomValue < (thresholds.auditSampleRate ?? 0)) {
-    reason = "random_audit";
-    action = strong && onnxEffectiveIsScam ? "agree" : "none";
-  } else if (strong && onnxEffectiveIsScam) {
-    action = "agree";
-  }
-
-  return { reason, verdictDiff, action };
 }
 
 export class DecisionModelService {
@@ -367,12 +302,12 @@ export class DecisionModelService {
     };
   }
 
-  public async recordAudit(input: DecisionModelAuditInput): Promise<void> {
+  public async recordCheck(input: DecisionModelCheckInput): Promise<void> {
     let config: Config;
     try {
       config = await this.getConfig();
     } catch (error) {
-      console.error("[DecisionModel] Could not read config for audit:", error);
+      console.error("[DecisionModel] Could not read config for telemetry:", error);
       return;
     }
 
@@ -386,33 +321,31 @@ export class DecisionModelService {
       const affiliateProbability = input.result.affiliateProbability ?? null;
       if (input.onnxEffectiveIsScam == null) {
         console.warn(
-          "[DecisionModel] Audit missing effective ONNX verdict; treating raw ONNX as effective"
+          "[DecisionModel] Check missing effective ONNX verdict; treating raw ONNX as effective"
         );
       }
       const onnxEffectiveIsScam =
         input.onnxEffectiveIsScam ?? input.onnxIsScam;
-      const decision = getAuditDecision(
-        probability,
-        onnxEffectiveIsScam,
-        settings,
-        Math.random(),
-        affiliateProbability
+      const assessment = assessDecisionModel(
+        {
+          isScam: onnxEffectiveIsScam,
+          reason: null,
+          hasSignal: false,
+          hasStrongSignals: false,
+          activeSignalCount: 0,
+        },
+        {
+          targetProbability: probability,
+          affiliateProbability,
+        },
+        settings
       );
-      const action = input.result.action ?? decision.action;
+      const action = input.result.action ?? assessment.action;
       const applied = input.result.applied ?? false;
-      const shouldStoreImage =
-        (decision.reason != null ||
-          (action !== "none" && action !== "agree")) &&
-        (await this.underDailyAuditLimit(settings.auditDailyLimit ?? 100));
-
-      let imageId: string | null = null;
-      if (shouldStoreImage) {
-        imageId = await this.storeImage(input.screenshot, input.screenshotHash);
-      }
 
       await pool.query(
         `INSERT INTO decision_model_checks (
-           image_id, screenshot_hash, source_type, source_id, source_url,
+           screenshot_hash, source_type, source_id, source_url,
            ad_id, redirect_destination_id,
            onnx_is_scam, onnx_effective_is_scam, onnx_confidence, onnx_verdict,
            decision_model_target_probability,
@@ -423,22 +356,22 @@ export class DecisionModelService {
            decision_model_prompt_version, decision_model_latency_ms,
            decision_model_cost, decision_model_error,
            decision_model_action, decision_model_applied, decision_model_mode,
-           verdict_diff, review_reason
+           verdict_diff
          ) VALUES (
-           $1, $2, $3, $4, $5,
-           $6, $7,
-           $8, $9, $10, $11,
-           $12, $13,
-           $14,
-           $15, $16,
-           $17,
-           $18, $19,
-           $20, $21,
-           $22, $23, $24,
-           $25, $26
+           $1, $2, $3, $4,
+           $5, $6,
+           $7, $8, $9, $10,
+           $11,
+           $12,
+           $13,
+           $14, $15,
+           $16,
+           $17, $18,
+           $19, $20,
+           $21, $22, $23,
+           $24
          )`,
         [
-          imageId,
           input.screenshotHash,
           input.sourceType ?? "classifier",
           input.sourceId ?? null,
@@ -462,14 +395,13 @@ export class DecisionModelService {
           action,
           applied,
           input.result.mode ?? settings.mode,
-          decision.verdictDiff,
-          decision.reason,
+          assessment.wouldChange,
         ]
       );
 
       await this.updateSummary(input, settings);
     } catch (error) {
-      console.error("[DecisionModel] Could not record audit:", error);
+      console.error("[DecisionModel] Could not record telemetry:", error);
     }
   }
 
@@ -498,7 +430,7 @@ export class DecisionModelService {
   }
 
   private async updateSummary(
-    input: DecisionModelAuditInput,
+    input: DecisionModelCheckInput,
     settings: DecisionModelConfig
   ): Promise<void> {
     if (input.redirectDestinationId != null) {
@@ -564,50 +496,6 @@ export class DecisionModelService {
         error
       );
     }
-  }
-
-  private async underDailyAuditLimit(limit: number): Promise<boolean> {
-    const result = await pool.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count
-       FROM decision_model_checks
-       WHERE review_reason IS NOT NULL
-         AND created_at >= CURRENT_DATE`
-    );
-    return Number(result.rows[0]?.count ?? 0) < limit;
-  }
-
-  private async storeImage(
-    screenshot: Buffer,
-    screenshotHash: string
-  ): Promise<string> {
-    const prepared = await this.prepareImage(screenshot);
-    const directory = path.join(
-      process.cwd(),
-      "data",
-      "screenshots",
-      "decision_model"
-    );
-    await fs.mkdir(directory, { recursive: true });
-    const filePath = path.join(directory, `${screenshotHash}.jpg`);
-
-    try {
-      await fs.access(filePath);
-    } catch {
-      await fs.writeFile(filePath, prepared.jpeg);
-    }
-
-    const result = await pool.query<{ id: string }>(
-      `INSERT INTO decision_model_images (
-         screenshot_hash, screenshot_path, image_width, image_height
-       ) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (screenshot_hash) DO UPDATE SET
-         last_seen = NOW(),
-         occurrence_count = decision_model_images.occurrence_count + 1
-       RETURNING id`,
-      [screenshotHash, filePath, prepared.width, prepared.height]
-    );
-
-    return result.rows[0]?.id ?? "";
   }
 
   private async prepareImage(

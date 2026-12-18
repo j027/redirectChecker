@@ -23,7 +23,7 @@ flowchart LR
 
 1. **ONNX Screenshot Classifier (`aiClassifierService.ts`):** A ResNet18 ONNX model scores each captured screenshot (`is_scam`, `confidence_score`).
 2. **Behavioral Signals (`signalService.ts` + `scamDecision.ts`):** Tracks fullscreen requests, keyboard/pointer lock, page freezes, worker bombs, third-party hosting, and raw IP destinations. By default, a scam verdict requires high classifier confidence (≥ 90%) combined with weighted signals.
-3. **Optional Decision Model (`decisionModelService.ts`):** An OpenRouter vision model can run in `advisory` or `active` mode (configured under `decisionModel` in `config.json`) to rescue missed scams or veto false positives (such as affiliate scareware). Candidates are reviewed and labeled with `/drex`.
+3. **Optional Decision Model (`decisionModelService.ts`):** An OpenRouter vision model can run in `advisory` or `active` mode (configured under `decisionModel` in `config.json`) to rescue missed scams or veto false positives (such as affiliate scareware), logging telemetry to `decision_model_checks`.
 
 ## Proxies & Pacing
 

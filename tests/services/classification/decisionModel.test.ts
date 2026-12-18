@@ -1,47 +1,136 @@
-import { describe, expect, it } from "vitest";
-import { getAuditDecision } from "../../../src/services/classification/decisionModelService.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const thresholds = {
-  strongThreshold: 0.9,
-  reviewThreshold: 0.5,
-  negativeThreshold: 0.1,
-  auditSampleRate: 0.02,
-};
+vi.mock("../../../src/dbPool.js", () => ({
+  default: {
+    query: vi.fn(),
+  },
+}));
 
-describe("decision model audit decisions", () => {
-  it("marks a strong Drex target that ONNX rejected as a rescue", () => {
-    const decision = getAuditDecision(0.95, false, thresholds, 0.99);
-    expect(decision.reason).toBe("drex_rescue");
-    expect(decision.verdictDiff).toBe(true);
+vi.mock("../../../src/config.js", async () => {
+  const actual = await vi.importActual<typeof import("../../../src/config.js")>(
+    "../../../src/config.js"
+  );
+  return {
+    ...actual,
+    readConfig: vi.fn(),
+  };
+});
+
+import pool from "../../../src/dbPool.js";
+import { readConfig, type Config } from "../../../src/config.js";
+import {
+  DecisionModelService,
+  type DecisionModelResult,
+} from "../../../src/services/classification/decisionModelService.js";
+
+const mockPoolQuery = vi.mocked(pool.query);
+const mockReadConfig = vi.mocked(readConfig);
+
+function makeResult(
+  overrides: Partial<DecisionModelResult> = {}
+): DecisionModelResult {
+  return {
+    targetProbability: 0.96,
+    affiliateProbability: 0.01,
+    threshold: 0.9,
+    isTarget: true,
+    isAffiliateScareware: false,
+    model: "nace-ai/drex-max",
+    promptVersion: "target-v2-affiliate-v1",
+    latencyMs: 320,
+    cost: 0.0012,
+    action: "agree",
+    applied: false,
+    finalIsScam: true,
+    mode: "active",
+    ...overrides,
+  };
+}
+
+describe("DecisionModelService.recordCheck", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPoolQuery.mockResolvedValue({ rowCount: 1, rows: [] } as never);
+    mockReadConfig.mockResolvedValue({
+      decisionModel: {
+        enabled: true,
+        mode: "active",
+        actions: { rescue: true, affiliateVeto: true, blanketVeto: true },
+        model: "nace-ai/drex-max",
+        strongThreshold: 0.9,
+        reviewThreshold: 0.5,
+        negativeThreshold: 0.1,
+        timeoutMs: 10000,
+      },
+    } as Config);
   });
 
-  it("marks a strong Drex negative that ONNX accepted as a veto", () => {
-    const decision = getAuditDecision(0.05, true, thresholds, 0.99);
-    expect(decision.reason).toBe("drex_veto");
-    expect(decision.verdictDiff).toBe(true);
+  it("records lightweight telemetry to decision_model_checks without review columns or image storage", async () => {
+    const service = new DecisionModelService();
+    await service.recordCheck({
+      screenshotHash: "abc123",
+      url: "https://scam.example/win",
+      sourceType: "typosquat",
+      sourceId: "http://gogle.com",
+      onnxIsScam: false,
+      onnxEffectiveIsScam: false,
+      onnxConfidence: 0.42,
+      result: makeResult({
+        targetProbability: 0.95,
+        action: "rescue",
+        applied: true,
+        finalIsScam: true,
+      }),
+    });
+
+    expect(mockPoolQuery).toHaveBeenCalledTimes(1);
+    const [sql, params] = mockPoolQuery.mock.calls[0];
+    expect(String(sql)).toContain("INSERT INTO decision_model_checks");
+    expect(String(sql)).not.toContain("image_id");
+    expect(String(sql)).not.toContain("review_reason");
+    expect(String(sql)).not.toContain("decision_model_images");
+    // action, applied, mode, verdict_diff
+    expect(params?.slice(20)).toEqual(["rescue", true, "active", true]);
   });
 
-  it("marks the middle band as uncertain without a verdict diff", () => {
-    const decision = getAuditDecision(0.7, true, thresholds, 0.99);
-    expect(decision.reason).toBe("drex_uncertain");
-    expect(decision.verdictDiff).toBe(false);
+  it("marks agreement with verdict_diff = false and updates ad summary when adId is provided", async () => {
+    const service = new DecisionModelService();
+    await service.recordCheck({
+      screenshotHash: "def456",
+      url: "https://scam.example/win",
+      sourceType: "webpush",
+      adId: "00000000-0000-0000-0000-000000000001",
+      onnxIsScam: true,
+      onnxEffectiveIsScam: true,
+      onnxConfidence: 0.99,
+      result: makeResult({
+        targetProbability: 0.98,
+        action: "agree",
+        applied: false,
+      }),
+    });
+
+    expect(mockPoolQuery).toHaveBeenCalledTimes(2);
+    const [, insertParams] = mockPoolQuery.mock.calls[0];
+    expect(insertParams?.slice(20)).toEqual(["agree", false, "active", false]);
+    expect(String(mockPoolQuery.mock.calls[1][0])).toContain("UPDATE ads SET");
   });
 
-  it("does not mark agreement as a diff", () => {
-    const decision = getAuditDecision(0.95, true, thresholds, 0.99);
-    expect(decision.reason).toBeNull();
-    expect(decision.verdictDiff).toBe(false);
-  });
+  it("does nothing when decisionModel is disabled in config", async () => {
+    mockReadConfig.mockResolvedValue({
+      decisionModel: { enabled: false },
+    } as Config);
 
-  it("takes a random audit sample when both models agree", () => {
-    const decision = getAuditDecision(0.95, true, thresholds, 0.01);
-    expect(decision.reason).toBe("random_audit");
-    expect(decision.verdictDiff).toBe(false);
-  });
+    const service = new DecisionModelService();
+    await service.recordCheck({
+      screenshotHash: "xyz",
+      url: "https://example.com",
+      onnxIsScam: false,
+      onnxEffectiveIsScam: false,
+      onnxConfidence: 0.1,
+      result: makeResult(),
+    });
 
-  it("handles a missing probability", () => {
-    const decision = getAuditDecision(null, true, thresholds);
-    expect(decision.reason).toBeNull();
-    expect(decision.verdictDiff).toBe(false);
+    expect(mockPoolQuery).not.toHaveBeenCalled();
   });
 });

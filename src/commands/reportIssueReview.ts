@@ -12,7 +12,7 @@ import pool from "../dbPool.js";
 import {
   rejectNetcraftIssueCandidate,
   submitNetcraftIssue,
-} from "../services/netcraftIssueService.js";
+} from "../services/followups/netcraftIssueService.js";
 import { formatUrl } from "../utils/discordFormatting.js";
 
 const MAX_INLINE_SCREENSHOT_BYTES = 8 * 1024 * 1024;

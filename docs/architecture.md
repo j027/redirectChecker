@@ -14,10 +14,10 @@ flowchart LR
     RC -->|"scam destination"| TD["Takedown Monitor"]
 ```
 
-- **Hunters (`src/services/*Hunter.ts`):** Periodically browse configured ad sources (`typosquats.json`, `adspyglass.json`, `exoclick.json`, `trafficstars.json`, `clickadilla.json`, `hilltopads.json`, AdSense targets, and Yahoo Mail/Taboola). Enabled popunder hunters (`adspyglass`, `exoclick`, `trafficstars`, `clickadilla`, `hilltopads`) share one rotating scheduler slot (round-robin per cycle) to keep cycle length and per-IP popunder load flat. When a scam is detected, any intermediate cloaker/redirector is automatically added to the redirect checker (`redirectAddService.ts`).
-- **Redirect Checker (`redirectMonitorService.ts`):** Polls active entries in `redirects` (`deleted_at IS NULL`) to catch rotating scam destinations and trigger reporting + takedown monitoring.
-- **Takedown Monitor (`takedownMonitorService.ts`):** Runs independent external checks (blocklists, DNS, and host probes) to measure how quickly each scam landing page goes down.
-- **Report Follow-up Poller (`reportFollowupService.ts`):** Polls providers that expose a status/result API for our specific submissions.
+- **Hunters (`src/services/hunters/*Hunter.ts`):** Periodically browse configured ad sources (`typosquats.json`, `adspyglass.json`, `exoclick.json`, `trafficstars.json`, `clickadilla.json`, `hilltopads.json`, AdSense targets, and Yahoo Mail/Taboola). Enabled popunder hunters (`adspyglass`, `exoclick`, `trafficstars`, `clickadilla`, `hilltopads`) share one rotating scheduler slot (round-robin per cycle) to keep cycle length and per-IP popunder load flat. When a scam is detected, any intermediate cloaker/redirector is automatically added to the redirect checker (`src/services/redirects/redirectAddService.ts`).
+- **Redirect Checker (`src/services/redirects/redirectMonitorService.ts`):** Polls active entries in `redirects` (`deleted_at IS NULL`) to catch rotating scam destinations and trigger reporting + takedown monitoring.
+- **Takedown Monitor (`src/services/takedowns/takedownMonitorService.ts`):** Runs independent external checks (blocklists, DNS, and host probes) to measure how quickly each scam landing page goes down.
+- **Report Follow-up Poller (`src/services/followups/reportFollowupService.ts`):** Polls providers that expose a status/result API for our specific submissions.
 
 ## Detection & Classification
 

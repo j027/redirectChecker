@@ -6,13 +6,13 @@ import {
 } from "discord.js";
 import { CommandDefinition } from "./commands.js";
 import { RedirectType } from "../redirectType.js";
-import { handleRedirect } from "../services/redirectHandlerService.js";
+import { handleRedirect } from "../services/redirects/redirectHandlerService.js";
 import {
   aiClassifierService,
   ClassificationResult,
   CONFIDENCE_THRESHOLD,
-} from "../services/aiClassifierService.js";
-import { hasWeightedSignal } from "../services/signalService.js";
+} from "../services/classification/aiClassifierService.js";
+import { hasWeightedSignal } from "../services/classification/signalService.js";
 import { isValidUrl } from "../utils/urlUtils.js";
 import {
   formatConfidence,

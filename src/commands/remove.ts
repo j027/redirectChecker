@@ -1,7 +1,7 @@
 import {ChatInputCommandInteraction, SlashCommandBuilder} from "discord.js";
 import { CommandDefinition } from "./commands.js";
 import pool from "../dbPool.js";
-import { logRedirectEvent } from "../services/redirectEventLogger.js";
+import { logRedirectEvent } from "../services/logging/redirectEventLogger.js";
 
 export const removeCommand: CommandDefinition = {
   command: new SlashCommandBuilder()

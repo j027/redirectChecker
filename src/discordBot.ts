@@ -22,26 +22,26 @@ import {
   stopHashListSync,
   startMsrcRetrySweep,
   stopMsrcRetrySweep
-} from "./services/schedulerService.js";
-import { browserReportService } from "./services/browserReportService.js";
-import { browserRedirectService} from "./services/browserRedirectService.js";
-import { aiClassifierService } from "./services/aiClassifierService.js";
-import { hunterService } from "./services/hunterService.js";
-import { BrowserManagerService } from "./services/browserManagerService.js";
-import { initializeGoogleWebRiskClient } from "./services/webRiskClientService.js";
-import { initSafeBrowsingV5 } from "./services/safeBrowsingV5Service.js";
-import { getLatestChromeVersion } from "./services/chromeUserAgentService.js";
-import { sendSystemAlert } from "./services/alertService.js";
+} from "./services/core/schedulerService.js";
+import { browserReportService } from "./services/reporting/browserReportService.js";
+import { browserRedirectService} from "./services/redirects/browserRedirectService.js";
+import { aiClassifierService } from "./services/classification/aiClassifierService.js";
+import { hunterService } from "./services/hunters/hunterService.js";
+import { BrowserManagerService } from "./services/browser/browserManagerService.js";
+import { initializeGoogleWebRiskClient } from "./services/reporting/webRiskClientService.js";
+import { initSafeBrowsingV5 } from "./services/takedowns/safeBrowsingV5Service.js";
+import { getLatestChromeVersion } from "./services/browser/chromeUserAgentService.js";
+import { sendSystemAlert } from "./services/core/alertService.js";
 import {
   checkWebGL,
   formatWebGLErrorForAlert,
-} from "./services/webglCheckService.js";
+} from "./services/browser/webglCheckService.js";
 import {
   setDiscordReady,
   setWebGLStatus,
   startHealthServer,
   stopHealthServer,
-} from "./services/healthService.js";
+} from "./services/core/healthService.js";
 
 /**
  * Compares installed system Chrome version against latest stable Chrome.

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { Browser, BrowserContext, Page } from 'patchright';
 import { trackRedirectionPath, redactIpAddressesFromPage } from '../../src/utils/playwrightUtilities.js';
-import { BrowserManagerService } from '../../src/services/browserManagerService.js';
+import { BrowserManagerService } from '../../src/services/browser/browserManagerService.js';
 
 describe('Redirect Path Tracker', () => {
   let browser: Browser;

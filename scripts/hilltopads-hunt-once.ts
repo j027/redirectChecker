@@ -14,15 +14,15 @@
  */
 import fs from "fs/promises";
 import path from "path";
-import { hilltopAdsHunter } from "../src/services/hunterService.js";
-import type { HilltopAdsHuntResult } from "../src/services/hilltopadsHunter.js";
+import { hilltopAdsHunter } from "../src/services/hunters/hunterService.js";
+import type { HilltopAdsHuntResult } from "../src/services/hunters/hilltopadsHunter.js";
 import {
   createPopunderTarget,
   resolvePopunderTargets,
   type PopunderTarget,
 } from "../src/utils/popunderDetection.js";
 import type { PopunderTargetConfig } from "../src/config.js";
-import { aiClassifierService } from "../src/services/aiClassifierService.js";
+import { aiClassifierService } from "../src/services/classification/aiClassifierService.js";
 
 function readStringArgument(name: string): string | undefined {
   const prefix = `--${name}=`;

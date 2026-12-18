@@ -12,7 +12,7 @@ import {
 } from "../utils/discordFormatting.js";
 import { SlashCommandBuilder, EmbedBuilder, ChatInputCommandInteraction } from "discord.js";
 import pool from "../dbPool.js";
-import { getRedirectCheckerPacingStatus } from "../services/schedulerService.js";
+import { getRedirectCheckerPacingStatus } from "../services/core/schedulerService.js";
 import { formatPacingStatus } from "./proxy.js";
 
 export const statusCommand: CommandDefinition = {

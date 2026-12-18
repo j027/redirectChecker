@@ -10,9 +10,9 @@
  *   yarn tsx scripts/taboola-hunt-once.ts
  *   yarn tsx scripts/taboola-hunt-once.ts --max-ads=1 --capture-window=30000
  */
-import "../src/services/hunterService.js";
-import { taboolaHunter } from "../src/services/taboolaHunter.js";
-import { aiClassifierService } from "../src/services/aiClassifierService.js";
+import "../src/services/hunters/hunterService.js";
+import { taboolaHunter } from "../src/services/hunters/taboolaHunter.js";
+import { aiClassifierService } from "../src/services/classification/aiClassifierService.js";
 
 function readNumberArgument(name: string, fallback: number): number {
   const prefix = `--${name}=`;

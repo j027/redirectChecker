@@ -8,7 +8,7 @@ import pool from "../dbPool.js";
 import {
   getAdHunterPacingStatus,
   type AdHunterPacingStatus,
-} from "../services/schedulerService.js";
+} from "../services/core/schedulerService.js";
 
 export interface ProxyPoolSummary {
   days: number;

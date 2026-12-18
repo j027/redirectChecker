@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { Browser, BrowserContext, Page } from 'patchright';
 import { spoofWebGL } from '../../src/utils/playwrightUtilities.js';
-import { BrowserManagerService } from '../../src/services/browserManagerService.js';
+import { BrowserManagerService } from '../../src/services/browser/browserManagerService.js';
 import { WebGLConfig } from '../../src/utils/webglConfigs.js';
 
 describe('WebGL Spoofing', () => {

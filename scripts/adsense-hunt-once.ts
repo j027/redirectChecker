@@ -10,12 +10,12 @@
  *   yarn tsx scripts/adsense-hunt-once.ts
  *   yarn tsx scripts/adsense-hunt-once.ts --url=https://www.dictionary.com/ --max-ads=2
  */
-import "../src/services/hunterService.js";
+import "../src/services/hunters/hunterService.js";
 import {
   adsenseHunter,
   createAdsenseTarget,
-} from "../src/services/adsenseHunter.js";
-import { aiClassifierService } from "../src/services/aiClassifierService.js";
+} from "../src/services/hunters/adsenseHunter.js";
+import { aiClassifierService } from "../src/services/classification/aiClassifierService.js";
 
 function readStringArgument(name: string): string | undefined {
   const prefix = `--${name}=`;

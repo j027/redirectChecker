@@ -14,7 +14,7 @@
 import { promises as fs } from "fs";
 import path from "path";
 import { Locator, Page } from "patchright";
-import { BrowserManagerService } from "../src/services/browserManagerService.js";
+import { BrowserManagerService } from "../src/services/browser/browserManagerService.js";
 import { readConfig } from "../src/config.js";
 import { generateTotp } from "../src/utils/totp.js";
 import { captureYahooStorageState } from "../src/utils/storageState.js";

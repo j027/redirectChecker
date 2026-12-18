@@ -14,15 +14,15 @@
  */
 import fs from "fs/promises";
 import path from "path";
-import { adSpyGlassHunter } from "../src/services/hunterService.js";
-import type { AdSpyGlassHuntResult } from "../src/services/adSpyGlassHunter.js";
+import { adSpyGlassHunter } from "../src/services/hunters/hunterService.js";
+import type { AdSpyGlassHuntResult } from "../src/services/hunters/adSpyGlassHunter.js";
 import {
   createAdSpyGlassTarget,
   resolveAdSpyGlassTargets,
   type AdSpyGlassTarget,
 } from "../src/utils/popunderDetection.js";
 import type { AdSpyGlassTargetConfig } from "../src/config.js";
-import { aiClassifierService } from "../src/services/aiClassifierService.js";
+import { aiClassifierService } from "../src/services/classification/aiClassifierService.js";
 
 function readStringArgument(name: string): string | undefined {
   const prefix = `--${name}=`;

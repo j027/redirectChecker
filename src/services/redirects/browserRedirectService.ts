@@ -9,6 +9,7 @@ import {
   simulateRandomMouseMovements,
   trackRedirectionPath,
 } from "../../utils/playwrightUtilities.js";
+import { followClickGates } from "../../utils/clickGate.js";
 import { BrowserManagerService } from "../browser/browserManagerService.js";
 
 interface RedirectCycleScope {
@@ -276,6 +277,14 @@ export class BrowserRedirectService {
           .catch(() => {});
       }
 
+      // Click-gate interstitials (e.g. fake age gates whose every button calls
+      // window.location.href = '<offer>') never navigate on their own. Read
+      // the target from the page's HTML and follow it from inside the page so
+      // gate cookies and Referer travel with the hop.
+      const clickGateResult = await followClickGates(page, {
+        shouldStop: () => settledTrapUrl != null || loopDetected,
+      });
+
       if (settledTrapUrl != null) {
         return didLeaveStartHost(redirectUrl, settledTrapUrl)
           ? settledTrapUrl
@@ -306,6 +315,15 @@ export class BrowserRedirectService {
       } catch {
         // Fallback to page.url() if hostname can't be grabbed
         destinationUrl = page.url();
+      }
+
+      // If following a click gate failed (e.g. chrome-error page), report the
+      // gate itself rather than nothing.
+      if (
+        clickGateResult.fallbackUrl != null &&
+        !/^https?:/i.test(destinationUrl)
+      ) {
+        destinationUrl = clickGateResult.fallbackUrl;
       }
 
       return didLeaveStartHost(redirectUrl, destinationUrl)

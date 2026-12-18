@@ -8,6 +8,7 @@ import {
   trackRedirectionPath,
   redactIpAddressesFromPage,
 } from "../../utils/playwrightUtilities.js";
+import { followClickGates } from "../../utils/clickGate.js";
 import {
   aiClassifierService,
   ClassificationResult,
@@ -260,6 +261,16 @@ export class HunterService {
 
       await simulateRandomMouseMovements(page);
       await page.waitForTimeout(5000);
+
+      // Follow click-gate interstitials (e.g. fake age gates) from inside the
+      // page so gate cookies & Referer carry over to the real landing page.
+      const gateResult = await followClickGates(page);
+      if (gateResult.hops > 0) {
+        await page.waitForLoadState("load", { timeout: 10000 }).catch(() => {});
+        await simulateRandomMouseMovements(page).catch(() => {});
+        await page.waitForTimeout(3000);
+      }
+
       await page.mouse.click(0, 0);
 
       // Redact server IPs from the rendered page before capturing

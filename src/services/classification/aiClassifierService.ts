@@ -13,6 +13,7 @@ import {
   redactIpAddressesFromPage,
   simulateRandomMouseMovements,
 } from "../../utils/playwrightUtilities.js";
+import { followClickGates } from "../../utils/clickGate.js";
 import crypto from "crypto";
 import sharp from "sharp";
 import { BrowserManagerService } from '../browser/browserManagerService.js';
@@ -301,6 +302,13 @@ export class AiClassifierService {
         await page
           .waitForLoadState("load", { timeout: 10000 })
           .catch(() => {});
+
+        const gateResult = await followClickGates(page);
+        if (gateResult.hops > 0) {
+          await page
+            .waitForLoadState("load", { timeout: 10000 })
+            .catch(() => {});
+        }
       }
 
       if (!/^https?:/i.test(page.url())) {

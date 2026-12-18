@@ -12,6 +12,7 @@ import {
   trackRedirectionPath,
   simulateRandomMouseMovements,
 } from "../../utils/playwrightUtilities.js";
+import { followClickGates } from "../../utils/clickGate.js";
 import {
   classifyPopupTarget,
   resolvePopunderTargets,
@@ -642,6 +643,15 @@ export class PopunderHunter {
         .catch(() => undefined);
       await simulateRandomMouseMovements(page).catch(() => undefined);
       await page.waitForTimeout(5_000);
+
+      const gateResult = await followClickGates(page);
+      if (gateResult.hops > 0) {
+        await page
+          .waitForLoadState("load", { timeout: POPUP_LOAD_TIMEOUT_MS })
+          .catch(() => undefined);
+        await simulateRandomMouseMovements(page).catch(() => undefined);
+        await page.waitForTimeout(3_000);
+      }
 
       screenshot = await page.screenshot();
       html = await page.content();

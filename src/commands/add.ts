@@ -6,14 +6,18 @@ import {
 } from "discord.js";
 import { CommandDefinition } from "./commands.js";
 import { RedirectType } from "../redirectType.js";
-import { handleRedirect } from "../services/redirects/redirectHandlerService.js";
+import {
+  getInPlaceClassifyOptions,
+  handleRedirect,
+} from "../services/redirects/redirectHandlerService.js";
+import { didLeaveStartHost } from "../services/redirects/browserRedirectService.js";
 import {
   aiClassifierService,
   ClassificationResult,
   CONFIDENCE_THRESHOLD,
 } from "../services/classification/aiClassifierService.js";
 import { hasWeightedSignal } from "../services/classification/signalService.js";
-import { isValidUrl } from "../utils/urlUtils.js";
+import { hasStrictRedirectToken, isValidUrl } from "../utils/urlUtils.js";
 import {
   formatConfidence,
   formatSignals,
@@ -123,19 +127,35 @@ export const addCommand: CommandDefinition = {
       ...(destinationFiles.length > 0 ? { files: destinationFiles } : {}),
     });
 
-    // attempt classification; a null result can be transient (proxy rotation
-    // recovery, navigation timeout), so retry a bounded number of times
+    // attempt classification; strict-token destinations (or destinations that
+    // fail direct classifierProxy fetch, e.g. cookie/IP-bound click gates)
+    // classify in-place through the redirect's own proxy.
     let classificationResult: ClassificationResult | null = null;
+    const isStrictToken = hasStrictRedirectToken(redirectDestination);
     for (let attempt = 1; attempt <= CLASSIFICATION_ATTEMPTS; attempt++) {
       try {
-        console.log(
-          `[add] stage=classifying destination=${redirectDestination} attempt=${attempt}/${CLASSIFICATION_ATTEMPTS}`,
-        );
-        classificationResult = await aiClassifierService.classifyUrl(
-          redirectDestination,
-        );
-        if (classificationResult != null) {
-          break;
+        if (isStrictToken) {
+          console.log(
+            `[add] stage=classifying_in_place url=${url} attempt=${attempt}/${CLASSIFICATION_ATTEMPTS}`,
+          );
+          const inPlace = await aiClassifierService.classifyUrl(
+            url,
+            getInPlaceClassifyOptions(redirectType),
+          );
+          if (inPlace != null && didLeaveStartHost(url, inPlace.url)) {
+            classificationResult = inPlace;
+            break;
+          }
+        } else {
+          console.log(
+            `[add] stage=classifying destination=${redirectDestination} attempt=${attempt}/${CLASSIFICATION_ATTEMPTS}`,
+          );
+          classificationResult = await aiClassifierService.classifyUrl(
+            redirectDestination,
+          );
+          if (classificationResult != null) {
+            break;
+          }
         }
         console.warn(
           `[add] stage=classification_empty attempt=${attempt}/${CLASSIFICATION_ATTEMPTS}`,
@@ -146,6 +166,23 @@ export const addCommand: CommandDefinition = {
 
       if (attempt < CLASSIFICATION_ATTEMPTS) {
         await sleep(CLASSIFICATION_RETRY_DELAY_MS);
+      }
+    }
+
+    if (classificationResult == null && !isStrictToken) {
+      try {
+        console.log(
+          `[add] stage=classifying_in_place_fallback url=${url} type=${redirectType}`,
+        );
+        const inPlace = await aiClassifierService.classifyUrl(
+          url,
+          getInPlaceClassifyOptions(redirectType),
+        );
+        if (inPlace != null && didLeaveStartHost(url, inPlace.url)) {
+          classificationResult = inPlace;
+        }
+      } catch (error) {
+        console.log(error);
       }
     }
 

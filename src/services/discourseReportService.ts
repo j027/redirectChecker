@@ -1,6 +1,7 @@
 import { fetch, FormData } from "undici";
 import { setTimeout as delay } from "timers/promises";
 import { readConfig } from "../config.js";
+import { sanitizeUrlForPublicReport } from "../utils/urlUtils.js";
 import {
   ReportContext,
   ReportOutcome,
@@ -174,14 +175,17 @@ function buildPostRaw(params: {
     strictRedirectToken,
   } = params;
 
+  const safeSite = sanitizeUrlForPublicReport(site);
+  const safeRedirect = sanitizeUrlForPublicReport(redirect);
+
   const lines = [
     "> **This was identified automatically and has not been verified by a human. Please verify before calling or interacting with any phone numbers or links.**",
     "",
-    `**URL:** ${site}`,
+    `**URL:** ${safeSite}`,
   ];
 
-  if (redirect && redirect !== site) {
-    lines.push(`**Source redirect:** ${redirect}`);
+  if (safeRedirect && safeRedirect !== safeSite) {
+    lines.push(`**Source redirect:** ${safeRedirect}`);
   }
 
   const attachments: string[] = [];

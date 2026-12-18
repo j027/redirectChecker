@@ -13,7 +13,10 @@ vi.mock("../../src/utils/playwrightUtilities.js", () => ({
     .mockResolvedValue({ getPath: () => [] as string[] }),
 }));
 
-import { BrowserRedirectService } from "../../src/services/browserRedirectService.js";
+import {
+  BrowserRedirectService,
+  didLeaveStartHost,
+} from "../../src/services/browserRedirectService.js";
 import { BrowserManagerService } from "../../src/services/browserManagerService.js";
 
 function createFakeBrowser(label: string) {
@@ -244,5 +247,64 @@ describe("BrowserRedirectService navigation loop vs pushState trap handling", ()
 
     const dest = await service.handleRedirect(startUrl);
     expect(dest).toBeNull();
+  });
+
+  it("returns null when the cloaker only reorders query parameters on the same hostname", async () => {
+    const startUrl =
+      "https://ramateswu.shop/click?key=71336a377518&ID=1190539926&CAMPAIGNID=4072093";
+    const reorderedUrl =
+      "https://ramateswu.shop/click?CAMPAIGNID=4072093&ID=1190539926&key=71336a377518";
+    const fake = createInteractiveFakeBrowser([startUrl, reorderedUrl]);
+
+    vi.spyOn(BrowserManagerService, "createBrowser").mockResolvedValue(
+      fake.browser
+    );
+    vi.spyOn(BrowserManagerService, "closeBrowser").mockResolvedValue(
+      undefined
+    );
+
+    const dest = await service.handleRedirect(startUrl);
+    expect(dest).toBeNull();
+  });
+
+  it("returns null when navigation lands on a non-http browser error page", async () => {
+    const startUrl = "https://cloaker.example/click?key=abc";
+    const fake = createInteractiveFakeBrowser([
+      startUrl,
+      "chrome-error://chromewebdata/",
+    ]);
+
+    vi.spyOn(BrowserManagerService, "createBrowser").mockResolvedValue(
+      fake.browser
+    );
+    vi.spyOn(BrowserManagerService, "closeBrowser").mockResolvedValue(
+      undefined
+    );
+
+    const dest = await service.handleRedirect(startUrl);
+    expect(dest).toBeNull();
+  });
+});
+
+describe("didLeaveStartHost", () => {
+  it("returns true only for http(s) destinations on a different hostname", () => {
+    expect(
+      didLeaveStartHost(
+        "https://ramateswu.shop/click?key=1",
+        "https://mychart.us.org/win/1/?lp_key=abc"
+      )
+    ).toBe(true);
+    expect(
+      didLeaveStartHost(
+        "https://ramateswu.shop/click?key=1&a=2",
+        "https://RAMATESWU.SHOP/click?a=2&key=1"
+      )
+    ).toBe(false);
+    expect(
+      didLeaveStartHost(
+        "https://ramateswu.shop/click?key=1",
+        "chrome-error://chromewebdata/"
+      )
+    ).toBe(false);
   });
 });

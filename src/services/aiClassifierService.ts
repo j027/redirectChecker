@@ -292,7 +292,7 @@ export class AiClassifierService {
               .waitForURL(
                 (targetUrl) =>
                   targetUrl.hostname.toLowerCase() !== startHostname,
-                { timeout: 4000 }
+                { timeout: 8000 }
               )
               .catch(() => {});
           }
@@ -301,7 +301,6 @@ export class AiClassifierService {
         await page
           .waitForLoadState("load", { timeout: 10000 })
           .catch(() => {});
-        await page.waitForTimeout(2000);
       }
 
       if (!/^https?:/i.test(page.url())) {
@@ -313,6 +312,10 @@ export class AiClassifierService {
 
       if (options?.waitForRedirectSettle) {
         await page.mouse.click(0, 0).catch(() => {});
+        // Allow click-triggered fullscreen transitions and multi-stage scam
+        // intros (e.g. fake CMD scan -> fake BSOD -> Defender + phone overlay)
+        // to finish painting before taking the screenshot.
+        await page.waitForTimeout(6000).catch(() => {});
       } else {
         await page.mouse.click(0, 0);
       }

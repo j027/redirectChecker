@@ -441,4 +441,43 @@ describe("Discourse reporting", () => {
       "Opening the URL directly or via external scanners may show a blank or decoy page — this site only loads through the redirect and may require a US residential IP."
     );
   });
+
+  it("sanitizes IPv4, IPv6, city, and isp query parameters from both URL and source redirect before posting", async () => {
+    mockReadConfig.mockResolvedValue(configuredDiscourse());
+
+    mockFetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 45,
+          short_url: "upload://cleanUrlPost.png",
+          width: 1280,
+          height: 720,
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 103, topic_id: 12345, post_number: 11 })
+      );
+
+    await reportToDiscourse(
+      "https://mychart.us.org/win/1/?lp_key=abc123&convid=xyz&ip=107.174.186.147&city=Santa%20Clara&country=US&isp=HostPapa",
+      "https://ramateswu.shop/click?key=71336a&IP=2600:1003:b036:b6e5:9f4:ad46:578:9da1&CAMPAIGNID=4072093",
+      SAMPLE_PNG,
+      "cf-scan-1",
+      "us-scan-1",
+      undefined,
+      { strictRedirectToken: true }
+    );
+
+    const postBody = JSON.parse(mockFetch.mock.calls[1]![1]?.body as string);
+    expect(postBody.raw).not.toContain("107.174.186.147");
+    expect(postBody.raw).not.toContain("2600:1003");
+    expect(postBody.raw).not.toContain("Santa%20Clara");
+    expect(postBody.raw).not.toContain("HostPapa");
+    expect(postBody.raw).toContain(
+      "**URL:** https://mychart.us.org/win/1/?lp_key=abc123&convid=xyz&country=US"
+    );
+    expect(postBody.raw).toContain(
+      "**Source redirect:** https://ramateswu.shop/click?key=71336a&CAMPAIGNID=4072093"
+    );
+  });
 });

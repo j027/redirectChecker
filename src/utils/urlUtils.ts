@@ -1,3 +1,5 @@
+import { isIP } from "net";
+
 /**
  * Validates whether a string is a well-formed URL.
  */
@@ -495,5 +497,72 @@ export function canonicalizePornhubAdUrl(clickUrl: string): string | null {
     return adUrl.toString();
   } catch {
     return null;
+  }
+}
+
+/** Query parameters that leak proxy/visitor IP or geolocation telemetry. */
+const PUBLIC_REPORT_SENSITIVE_PARAMS = new Set([
+  "ip",
+  "ipv4",
+  "ipv6",
+  "ip_address",
+  "ipaddress",
+  "client_ip",
+  "user_ip",
+  "remote_ip",
+  "real_ip",
+  "city",
+  "isp",
+]);
+
+const IPV4_EMBEDDED_RE =
+  /\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|\d{1,2})\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|\d{1,2})\b/;
+const IPV6_EMBEDDED_RE =
+  /(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:)*::(?:[0-9a-f]{1,4}:)*[0-9a-f]{1,4}/i;
+
+function containsIpAddress(value: string): boolean {
+  const trimmed = value.trim().replace(/^\[(.*)\]$/, "$1");
+  if (trimmed === "") return false;
+  if (isIP(trimmed) !== 0) return true;
+  return IPV4_EMBEDDED_RE.test(trimmed) || IPV6_EMBEDDED_RE.test(trimmed);
+}
+
+/**
+ * Removes IP/city/ISP telemetry query parameters (and any query parameter
+ * carrying an IPv4/IPv6 value) before publishing a URL to a public forum such
+ * as scammer.info. Internal redirect-monitoring URLs are left untouched.
+ */
+export function sanitizeUrlForPublicReport(rawUrl: string): string {
+  if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
+    return rawUrl;
+  }
+
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return rawUrl;
+    }
+
+    const keysToDelete: string[] = [];
+    for (const [key, value] of parsed.searchParams.entries()) {
+      if (
+        PUBLIC_REPORT_SENSITIVE_PARAMS.has(key.toLowerCase()) ||
+        containsIpAddress(value)
+      ) {
+        keysToDelete.push(key);
+      }
+    }
+
+    if (keysToDelete.length === 0) {
+      return rawUrl;
+    }
+
+    for (const key of keysToDelete) {
+      parsed.searchParams.delete(key);
+    }
+
+    return parsed.toString();
+  } catch {
+    return rawUrl;
   }
 }

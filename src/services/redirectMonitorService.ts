@@ -9,10 +9,62 @@ import { reportSite } from "./reportService.js";
 import { initTakedownStatusForDestination } from "./takedownMonitorService.js";
 import { aiClassifierService, ClassificationResult } from "./aiClassifierService.js";
 import { DetectedSignals } from "./signalService.js";
-import { decideScam } from "./scamDecision.js";
+import { decideScam, type ScamDecision } from "./scamDecision.js";
 import { logRedirectEvent } from "./redirectEventLogger.js";
 import { logScamReport } from "./scamReportLogger.js";
-import { decisionModelService } from "./decisionModelService.js";
+import {
+  decisionModelService,
+  type DecisionModelResult,
+} from "./decisionModelService.js";
+import { didLeaveStartHost } from "./browserRedirectService.js";
+
+/**
+ * Detects a contradictory "clean" verdict where multiple active browser-lock /
+ * worker-bomb signals fired (e.g. fullscreen + keyboardLock + pointerLock)
+ * without a strong Drex rejection — typically caused by capturing a screenshot
+ * mid-transition or while scam overlays are still painting.
+ */
+export function shouldRetryContradictoryClean(
+  isScam: boolean,
+  decision: Pick<ScamDecision, "activeSignalCount">,
+  decisionModel:
+    | Pick<
+        DecisionModelResult,
+        "action" | "applied" | "targetProbability" | "affiliateProbability"
+      >
+    | null
+    | undefined,
+  strictToken: boolean
+): boolean {
+  if (isScam) {
+    return false;
+  }
+  if (decision.activeSignalCount < 2) {
+    return false;
+  }
+  if (
+    decisionModel?.applied === true &&
+    decisionModel.action === "affiliate_suppression"
+  ) {
+    return false;
+  }
+  if (decisionModel?.applied === true && decisionModel.action === "veto") {
+    // Allow a retry if 3+ browser-lock/bomb APIs fired simultaneously (e.g.
+    // fullscreen + keyboardLock + pointerLock) on a non-affiliate page, which
+    // happens when a screenshot catches a pre-popup intro like a fake BSOD.
+    const isLikelyAffiliate =
+      decisionModel.affiliateProbability != null &&
+      decisionModel.affiliateProbability >= 0.5;
+    return strictToken && decision.activeSignalCount >= 3 && !isLikelyAffiliate;
+  }
+  if (strictToken) {
+    return true;
+  }
+  return (
+    decisionModel?.targetProbability == null ||
+    decisionModel.targetProbability > 0.1
+  );
+}
 
 export async function checkRedirects() {
   const client = await pool.connect();
@@ -54,10 +106,14 @@ async function processRedirectEntry(
 
   const redirectDestination = await handleRedirect(sourceUrl, redirectType);
 
-  // if we didn't redirect anywhere
-  if (redirectDestination == null) {
+  // if we didn't redirect anywhere (or stayed on the cloaker host / chrome-error)
+  if (
+    redirectDestination == null ||
+    !didLeaveStartHost(sourceUrl, redirectDestination)
+  ) {
     await logRedirectEvent("no_redirect", `No redirect destination found`, sourceUrl, {
-      type: redirectType
+      type: redirectType,
+      ...(redirectDestination != null ? { ignored_destination: redirectDestination } : {}),
     });
     return;
   }
@@ -128,51 +184,72 @@ async function processRedirectEntry(
     // (e.g. Binom lp_key), re-opening the destination on classifierProxy fails
     // IP validation, so classify in-place through the cloaker on the redirect's
     // own proxy with media/fonts blocked.
+    const isStrictToken = hasStrictRedirectToken(redirectDestination);
     let effectiveDestination = redirectDestination;
-    let classificationResult: ClassificationResult | null;
 
-    if (hasStrictRedirectToken(redirectDestination)) {
+    const runClassification = async (): Promise<{
+      result: ClassificationResult;
+      destination: string;
+    } | "stayed_on_cloaker" | "different_host" | null> => {
+      if (isStrictToken) {
+        const res = await aiClassifierService.classifyUrl(
+          sourceUrl,
+          getInPlaceClassifyOptions(redirectType)
+        );
+        if (res == null) return null;
+        if (!didLeaveStartHost(sourceUrl, res.url)) {
+          return "stayed_on_cloaker";
+        }
+        let landedHostname: string | null = null;
+        try {
+          landedHostname = new URL(res.url).hostname.toLowerCase();
+        } catch {}
+        const normalizeHost = (host: string) =>
+          host.toLowerCase().replace(/^www\./, "");
+        if (
+          landedHostname == null ||
+          normalizeHost(landedHostname) !== normalizeHost(canonicalDestination)
+        ) {
+          return "different_host";
+        }
+        return {
+          result: res,
+          destination: res.url,
+        };
+      }
+
+      const res = await aiClassifierService.classifyUrl(redirectDestination);
+      if (res == null) return null;
+      return { result: res, destination: redirectDestination };
+    };
+
+    if (isStrictToken) {
       console.log(
         `Strict redirect token detected on ${redirectDestination}; classifying in-place via ${redirectType}`
       );
-      classificationResult = await aiClassifierService.classifyUrl(
-        sourceUrl,
-        getInPlaceClassifyOptions(redirectType)
-      );
-
-      if (classificationResult != null) {
-        let sourceHostname: string | null = null;
-        let landedHostname: string | null = null;
-        try {
-          sourceHostname = new URL(sourceUrl).hostname.toLowerCase();
-          landedHostname = new URL(classificationResult.url).hostname.toLowerCase();
-        } catch {}
-
-        if (
-          sourceHostname != null &&
-          landedHostname != null &&
-          landedHostname === sourceHostname
-        ) {
-          console.warn(
-            `In-place classification for ${sourceUrl} stayed on cloaker host (${landedHostname}); rolling back so next cycle retries`
-          );
-          await logRedirectEvent("error", `In-place classification stayed on cloaker host`, sourceUrl, {
-            destination: redirectDestination,
-            landed_url: classificationResult.url,
-          });
-          await client.query("ROLLBACK");
-          return;
-        }
-
-        if (landedHostname === canonicalDestination.toLowerCase()) {
-          effectiveDestination = classificationResult.url;
-        }
-      }
-    } else {
-      classificationResult = await aiClassifierService.classifyUrl(redirectDestination);
     }
 
-    if (classificationResult == null) {
+    let attemptOutcome = await runClassification();
+    if (
+      attemptOutcome === "stayed_on_cloaker" ||
+      attemptOutcome === "different_host"
+    ) {
+      const reasonMsg =
+        attemptOutcome === "stayed_on_cloaker"
+          ? "In-place classification stayed on cloaker host"
+          : "In-place classification landed on a different host than expected";
+      console.warn(
+        `${reasonMsg} for ${sourceUrl} (expected ${canonicalDestination}); rolling back so next cycle retries`
+      );
+      await logRedirectEvent("error", reasonMsg, sourceUrl, {
+        destination: redirectDestination,
+        expected_host: canonicalDestination,
+      });
+      await client.query("ROLLBACK");
+      return;
+    }
+
+    if (attemptOutcome == null) {
       console.log("Could not get a classification result - giving up");
       await logRedirectEvent("error", `Classification failed`, sourceUrl, {
         destination: effectiveDestination
@@ -181,13 +258,76 @@ async function processRedirectEntry(
       return;
     }
 
+    let classificationResult: ClassificationResult = attemptOutcome.result;
+    effectiveDestination = attemptOutcome.destination;
+
+    const evaluateResult = (res: ClassificationResult) => {
+      const dec = decideScam(res.isScam, res.confidenceScore, res.signals);
+      const scam = res.decisionModel?.finalIsScam ?? dec.isScam;
+      return { dec, scam };
+    };
+
+    let { dec: decision, scam: isScam } = evaluateResult(classificationResult);
+
+    // If multiple active browser-lock signals fired (e.g. fullscreen +
+    // keyboardLock + pointerLock) but the frame scored clean, retry once
+    // before committing — and roll back if the contradiction persists so a
+    // half-rendered scam screenshot never poisons the hostname permanently.
+    if (
+      shouldRetryContradictoryClean(
+        isScam,
+        decision,
+        classificationResult.decisionModel,
+        isStrictToken
+      )
+    ) {
+      console.warn(
+        `Contradictory clean verdict on ${effectiveDestination} (${decision.activeSignalCount} active signals, dm_prob=${classificationResult.decisionModel?.targetProbability ?? "null"}); retrying classification once`
+      );
+      const retryOutcome = await runClassification();
+      if (
+        retryOutcome != null &&
+        retryOutcome !== "stayed_on_cloaker" &&
+        retryOutcome !== "different_host"
+      ) {
+        const retryEval = evaluateResult(retryOutcome.result);
+        classificationResult = retryOutcome.result;
+        effectiveDestination = retryOutcome.destination;
+        decision = retryEval.dec;
+        isScam = retryEval.scam;
+      }
+      if (
+        shouldRetryContradictoryClean(
+          isScam,
+          decision,
+          classificationResult.decisionModel,
+          isStrictToken
+        )
+      ) {
+        console.warn(
+          `Contradictory clean verdict persisted on ${effectiveDestination} after retry (${decision.activeSignalCount} active signals); rolling back so next cycle retries instead of caching clean`
+        );
+        await logRedirectEvent(
+          "error",
+          `Contradictory clean verdict with ${decision.activeSignalCount} active browser-lock signals; rolled back for retry`,
+          sourceUrl,
+          {
+            destination: effectiveDestination,
+            active_signal_count: decision.activeSignalCount,
+            confidence: classificationResult.confidenceScore,
+            decision_model_target_probability:
+              classificationResult.decisionModel?.targetProbability ?? null,
+          }
+        );
+        await client.query("ROLLBACK");
+        return;
+      }
+    }
+
     // Apply confidence threshold + signal check for effective scam decision
     const classifierIsScam = classificationResult.isScam;
     const confidenceScore = classificationResult.confidenceScore;
     const signals = classificationResult.signals;
-    const decision = decideScam(classifierIsScam, confidenceScore, signals);
-    const isScam =
-      classificationResult.decisionModel?.finalIsScam ?? decision.isScam;
     const decisionReason = classificationResult.decisionModel?.applied
       ? classificationResult.decisionModel.action === "rescue"
         ? "drex_rescue"

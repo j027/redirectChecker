@@ -16,6 +16,34 @@ interface RedirectCycleScope {
   launchPromise: Promise<Browser> | null;
 }
 
+/**
+ * Returns true only when candidateUrl is an http(s) URL on a different
+ * hostname than startUrl. Prevents cloaker self-redirects (e.g. Binom
+ * reordering its own query parameters) or chrome-error:// pages from being
+ * returned as landed destinations.
+ */
+export function didLeaveStartHost(
+  startUrl: string,
+  candidateUrl: string,
+): boolean {
+  try {
+    const startParsed = new URL(startUrl);
+    const candidateParsed = new URL(candidateUrl);
+    if (
+      candidateParsed.protocol !== "http:" &&
+      candidateParsed.protocol !== "https:"
+    ) {
+      return false;
+    }
+    return (
+      candidateParsed.hostname.toLowerCase() !==
+      startParsed.hostname.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class BrowserRedirectService {
   private readonly cycleStorage = new AsyncLocalStorage<RedirectCycleScope>();
   private readonly activeBrowsers = new Set<Browser>();
@@ -229,8 +257,29 @@ export class BrowserRedirectService {
       await simulateRandomMouseMovements(page);
       await page.waitForTimeout(2000);
 
+      // If the cloaker is still performing a JS self-redirect on the starting
+      // hostname (e.g. Binom query-param reorder), give it a brief extra chance
+      // to leave the starting host before settling.
+      if (
+        settledTrapUrl == null &&
+        startHostname != null &&
+        !didLeaveStartHost(redirectUrl, page.url())
+      ) {
+        await page
+          .waitForURL(
+            (targetUrl) =>
+              (targetUrl.protocol === "http:" ||
+                targetUrl.protocol === "https:") &&
+              targetUrl.hostname.toLowerCase() !== startHostname,
+            { timeout: 4000 },
+          )
+          .catch(() => {});
+      }
+
       if (settledTrapUrl != null) {
-        return settledTrapUrl !== redirectUrl ? settledTrapUrl : null;
+        return didLeaveStartHost(redirectUrl, settledTrapUrl)
+          ? settledTrapUrl
+          : null;
       }
 
       let destinationUrl = page.url();
@@ -259,10 +308,14 @@ export class BrowserRedirectService {
         destinationUrl = page.url();
       }
 
-      return destinationUrl != redirectUrl ? destinationUrl : null;
+      return didLeaveStartHost(redirectUrl, destinationUrl)
+        ? destinationUrl
+        : null;
     } catch (error) {
       if (settledTrapUrl != null && !loopDetected) {
-        return settledTrapUrl !== redirectUrl ? settledTrapUrl : null;
+        return didLeaveStartHost(redirectUrl, settledTrapUrl)
+          ? settledTrapUrl
+          : null;
       }
       if (loopDetected) {
         console.log(`Redirect loop aborted for ${redirectUrl}`);

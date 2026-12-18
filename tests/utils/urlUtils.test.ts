@@ -5,6 +5,7 @@ import {
   extractAdDestinationUrl,
   hasStrictRedirectToken,
   redactIpFromUrl,
+  sanitizeUrlForPublicReport,
   unwrapYahooClickUrl,
 } from "../../src/utils/urlUtils.js";
 
@@ -347,5 +348,42 @@ describe("cleanCloakerUrl", () => {
 
   it("returns malformed URLs unchanged", () => {
     expect(cleanCloakerUrl("not a url")).toBe("not a url");
+  });
+});
+
+describe("sanitizeUrlForPublicReport", () => {
+  it("strips ip, city, and isp query parameters while preserving campaign/redirect tokens", () => {
+    const raw =
+      "https://mychart.us.org/win/1/?lp_key=1797597b0868&convid=abc123&ip=107.174.186.147&city=Santa%20Clara&country=US&isp=HostPapa";
+    const sanitized = sanitizeUrlForPublicReport(raw);
+    expect(sanitized).toBe(
+      "https://mychart.us.org/win/1/?lp_key=1797597b0868&convid=abc123&country=US"
+    );
+  });
+
+  it("strips uppercase IP query params carrying IPv6 proxy addresses", () => {
+    const raw =
+      "https://ramateswu.shop/click?key=71336a377518&ID=1190539&REF=https%3A%2F%2Fjavrank.com%2F&IP=2600:1003:b036:b6e5:9f4:ad46:578:9da1&CAMPAIGNID=4072093";
+    const sanitized = sanitizeUrlForPublicReport(raw);
+    expect(sanitized).not.toContain("2600:1003");
+    expect(sanitized).not.toMatch(/[?&]IP=/i);
+    expect(sanitized).toContain("key=71336a377518");
+    expect(sanitized).toContain("CAMPAIGNID=4072093");
+  });
+
+  it("strips unknown query parameters whose value contains an IPv4 or IPv6 address", () => {
+    const raw =
+      "https://scam.example/?sub1=keep&sub2=198.51.100.42&sub3=2001:db8::1&time=12:34:56";
+    const sanitized = sanitizeUrlForPublicReport(raw);
+    expect(sanitized).toContain("sub1=keep");
+    expect(sanitized).toContain("time=12%3A34%3A56");
+    expect(sanitized).not.toContain("198.51.100.42");
+    expect(sanitized).not.toContain("2001:db8");
+  });
+
+  it("leaves clean URLs and malformed URLs unchanged", () => {
+    const clean = "https://scam.example/win/1/?lp_key=abc&country=US";
+    expect(sanitizeUrlForPublicReport(clean)).toBe(clean);
+    expect(sanitizeUrlForPublicReport("not a url")).toBe("not a url");
   });
 });

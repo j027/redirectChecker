@@ -315,7 +315,7 @@ export class AiClassifierService {
         // Allow click-triggered fullscreen transitions and multi-stage scam
         // intros (e.g. fake CMD scan -> fake BSOD -> Defender + phone overlay)
         // to finish painting before taking the screenshot.
-        await page.waitForTimeout(6000).catch(() => {});
+        await page.waitForTimeout(12000).catch(() => {});
       } else {
         await page.mouse.click(0, 0);
       }

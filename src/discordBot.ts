@@ -2,6 +2,10 @@ import { Events } from "discord.js";
 import { setTimeout } from "timers/promises";
 import { HUNTER_NAMES, isHunterEnabled, readConfig } from "./config.js";
 import { commands } from "./commands/commands.js";
+import {
+  handleNetcraftIssueButton,
+  isNetcraftIssueButton,
+} from "./commands/reportIssueReview.js";
 import { closePool } from "./dbPool.js";
 import { discordClient } from "./discordClient.js";
 import { deployCommands } from "./deployCommands.js";
@@ -257,6 +261,25 @@ async function main() {
   }
 
   discordClient.on(Events.InteractionCreate, async (interaction) => {
+    if (interaction.isButton() && isNetcraftIssueButton(interaction.customId)) {
+      try {
+        await handleNetcraftIssueButton(interaction);
+      } catch (error) {
+        console.error(`Error handling button ${interaction.customId}:`, error);
+        try {
+          const content = "There was an error while processing that review action!";
+          if (interaction.replied || interaction.deferred) {
+            await interaction.followUp({ content, flags: "Ephemeral" });
+          } else {
+            await interaction.reply({ content, flags: "Ephemeral" });
+          }
+        } catch (replyError) {
+          console.error(`Failed to report button error to Discord: ${replyError}`);
+        }
+      }
+      return;
+    }
+
     if (!interaction.isChatInputCommand()) return;
 
     const command = commands.find(

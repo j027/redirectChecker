@@ -83,38 +83,20 @@ function buildEvidenceLinks(
   return links;
 }
 
-function buildAdditionalInfo(params: {
+export function buildAdditionalInfo(params: {
   url: string;
   netcraftUrlState: string;
-  confidence: number | null;
   signals: string[];
-  targetProbability: number | null;
-  affiliateProbability: number | null;
-  decisionModelAction: string | null;
-  decisionModelApplied: boolean | null;
   links: Record<string, string>;
   screenshotAvailable: boolean;
 }): string {
   const lines = [
-    "Automated misclassification report from a redirect-checker investigation.",
+    "Misclassification report from a tech support scam hunter investigation.",
     `URL: ${params.url}`,
     `Netcraft classified this URL as "${params.netcraftUrlState}".`,
-    `Our classifier: ${params.confidence != null ? `${(params.confidence * 100).toFixed(1)}%` : "unknown"}.`,
-    `Browser signals: ${params.signals.length > 0 ? params.signals.join(", ") : "none"}.`,
+    "Note: This page is a tech support scam. These pages sometimes use cloaking (IP/browser/referer filtering) or require user interaction (such as clicking a fake consent or age-gate overlay) before showing the full scam alert, so automated scanners may see a benign, decoy, or incomplete page.",
+    `Observed browser signals: ${params.signals.length > 0 ? params.signals.join(", ") : "none"}.`,
   ];
-
-  if (params.targetProbability != null) {
-    lines.push(
-      `Decision model: target probability ${(params.targetProbability * 100).toFixed(1)}%` +
-        (params.affiliateProbability != null
-          ? `, affiliate probability ${(params.affiliateProbability * 100).toFixed(1)}%`
-          : "") +
-        (params.decisionModelAction != null
-          ? `, action ${params.decisionModelAction}`
-          : "") +
-        (params.decisionModelApplied ? " (applied)" : "")
-    );
-  }
 
   if (params.links.urlscan) {
     lines.push(`URLScan: ${params.links.urlscan}`);
@@ -123,11 +105,77 @@ function buildAdditionalInfo(params: {
     lines.push(`Cloudflare Radar: ${params.links.cloudflare}`);
   }
   if (params.screenshotAvailable) {
-    lines.push("A screenshot captured at report time is available as evidence.");
+    lines.push("A screenshot captured live at report time is attached as evidence.");
   }
   lines.push(`Netcraft submission: ${params.links.submission}`);
 
   return lines.join("\n").slice(0, 4000);
+}
+
+export interface NetcraftIssueEligibility {
+  eligible: boolean;
+  reasonSuffix: "strong_scam" | "drex_rescue" | null;
+  activeSignals: string[];
+}
+
+export function classifyNetcraftIssueEligibility(
+  row: Pick<
+    IssueGateRow,
+    | "is_scam"
+    | "confidence_score"
+    | "signal_fullscreen"
+    | "signal_keyboard_lock"
+    | "signal_pointer_lock"
+    | "signal_worker_bomb"
+    | "decision_model_is_target"
+    | "decision_model_target_probability"
+    | "decision_model_affiliate_is_scareware"
+    | "decision_model_action"
+    | "decision_model_applied"
+    | "screenshot_path"
+  >
+): NetcraftIssueEligibility {
+  const activeSignals = [
+    row.signal_fullscreen === true ? "fullscreen" : null,
+    row.signal_keyboard_lock === true ? "keyboard lock" : null,
+    row.signal_pointer_lock === true ? "pointer lock" : null,
+    row.signal_worker_bomb === true ? "worker flood" : null,
+  ].filter((value): value is string => value != null);
+
+  const hasStoredScreenshot =
+    typeof row.screenshot_path === "string" &&
+    row.screenshot_path.trim().length > 0;
+
+  if (row.is_scam !== true || !hasStoredScreenshot) {
+    return { eligible: false, reasonSuffix: null, activeSignals };
+  }
+
+  const targetProbability = row.decision_model_target_probability;
+  const decisionModelAgrees =
+    row.decision_model_is_target === true &&
+    targetProbability != null &&
+    targetProbability >= 0.8 &&
+    row.decision_model_affiliate_is_scareware !== true &&
+    row.decision_model_action !== "affiliate_suppression" &&
+    row.decision_model_action !== "veto";
+
+  if (!decisionModelAgrees) {
+    return { eligible: false, reasonSuffix: null, activeSignals };
+  }
+
+  const confidence = row.confidence_score ?? 0;
+  if (confidence >= 0.85 && activeSignals.length > 0) {
+    return { eligible: true, reasonSuffix: "strong_scam", activeSignals };
+  }
+
+  const isDrexRescue =
+    row.decision_model_action === "rescue" &&
+    row.decision_model_applied === true;
+  if (isDrexRescue) {
+    return { eligible: true, reasonSuffix: "drex_rescue", activeSignals };
+  }
+
+  return { eligible: false, reasonSuffix: null, activeSignals };
 }
 
 async function recordIssueEvent(params: {
@@ -158,8 +206,8 @@ async function recordIssueEvent(params: {
 
 /**
  * Creates a review candidate for a Netcraft false negative. This only runs for
- * redirect-checker reports and only when the decision model strongly agrees
- * with the classifier and browser signals.
+ * redirect-checker reports and qualifies either strong classifier+signal+model
+ * consensus scams or active Drex rescues.
  */
 export async function maybeCreateNetcraftIssueCandidate(params: {
   followupId: number;
@@ -209,32 +257,12 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
     );
 
     const row = result.rows[0];
-    if (row == null || row.is_scam !== true) {
+    if (row == null) {
       return;
     }
 
-    const confidence = row.confidence_score ?? 0;
-    const activeSignals = [
-      row.signal_fullscreen === true ? "fullscreen" : null,
-      row.signal_keyboard_lock === true ? "keyboard lock" : null,
-      row.signal_pointer_lock === true ? "pointer lock" : null,
-      row.signal_worker_bomb === true ? "worker flood" : null,
-    ].filter((value): value is string => value != null);
-
-    const targetProbability = row.decision_model_target_probability;
-    const decisionModelAgrees =
-      row.decision_model_is_target === true &&
-      targetProbability != null &&
-      targetProbability >= 0.8 &&
-      row.decision_model_affiliate_is_scareware !== true &&
-      row.decision_model_action !== "affiliate_suppression" &&
-      row.decision_model_action !== "veto";
-
-    if (
-      confidence < 0.85 ||
-      activeSignals.length === 0 ||
-      !decisionModelAgrees
-    ) {
+    const eligibility = classifyNetcraftIssueEligibility(row);
+    if (!eligibility.eligible || eligibility.reasonSuffix == null) {
       return;
     }
 
@@ -244,12 +272,7 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
     const additionalInfo = buildAdditionalInfo({
       url: params.url,
       netcraftUrlState: params.netcraftUrlState,
-      confidence: row.confidence_score,
-      signals: activeSignals,
-      targetProbability,
-      affiliateProbability: row.decision_model_affiliate_probability,
-      decisionModelAction: row.decision_model_action,
-      decisionModelApplied: row.decision_model_applied,
+      signals: eligibility.activeSignals,
       links,
       screenshotAvailable,
     });
@@ -305,7 +328,7 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
         params.reportSubmissionId,
         params.submissionUuid,
         params.url,
-        `netcraft_${state.replace(/\s+/g, "_")}_strong_scam`,
+        `netcraft_${state.replace(/\s+/g, "_")}_${eligibility.reasonSuffix}`,
         JSON.stringify(evidence),
         JSON.stringify(payload),
       ]

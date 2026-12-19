@@ -562,7 +562,7 @@ export function startAdHunter(enabledHunters: HunterName[] = [...HUNTER_NAMES]):
         timeoutMs?: number;
       }[] = [
         { hunterName: "search" as const, name: "Search ad hunting", type: "search" as const, fn: () => searchAdHunter.huntSearchAds(), cancel: () => cancelHunt("search") },
-        { hunterName: "typosquat" as const, name: "Typosquat hunting", type: "typosquat" as const, fn: () => typosquatHunter.huntTyposquat(), cancel: () => cancelHunt("typosquat") },
+        { hunterName: "typosquat" as const, name: "Typosquat hunting", type: "typosquat" as const, fn: () => typosquatHunter.huntTyposquat(), cancel: () => cancelHunt("typosquat"), timeoutMs: 300000 },
         { hunterName: "pornhub" as const, name: "Pornhub ad hunting", type: "pornhub" as const, fn: () => pornhubAdHunter.huntPornhubAds(), cancel: () => cancelHunt("pornhub") },
         { hunterName: "adspyglass" as const, name: "AdSpyGlass ad hunting", type: "adspyglass" as const, fn: () => adSpyGlassHunter.huntAdSpyGlassAds(), cancel: () => cancelHunt("adspyglass") },
         { hunterName: "exoclick" as const, name: "ExoClick ad hunting", type: "exoclick" as const, fn: () => exoclickHunter.huntExoClickAds(), cancel: () => cancelHunt("exoclick") },

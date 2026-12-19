@@ -44,9 +44,11 @@ Both the ad hunter and redirect checker use `src/utils/hunterSchedule.ts` to con
 
 Both blocks are optional in `config.json`; omitted fields inherit the defaults above. Use `/proxy [days]` to monitor mobile `/24` pool width, IP reuse rate, and recent typosquat scam yield.
 
-### Typosquat Pool Tiering
+### Typosquat Pool Tiering & Batched Hunting
 
-`typosquatPoolService.ts` grades domains in `typosquats.json` using historical `ads` and `hunter_events` data into five tiers (`hot`, `normal`, `low`, `cold`, `unknown`). During peak ET hours, sampling strongly favors `hot` (recent scam) and `normal` (multi-parent rotating) domains; during off-peak hours, `cold`/`unknown` domains receive higher exploration weight so newly active redirectors can be promoted while persistently failing domains back off automatically.
+`typosquatPoolService.ts` grades domains in `typosquats.json` using historical `ads` and `hunter_events` data into five tiers (`hot`, `normal`, `low`, `cold`, `unknown`) and tracks each domain's dominant recent upstream redirect gateway parent (`primaryGatewayParent`). During peak ET hours, sampling strongly favors `hot` (recent scam) and `normal` (multi-parent rotating) domains; during off-peak hours, `cold`/`unknown` domains receive higher exploration weight so newly active redirectors can be promoted while persistently failing domains back off automatically.
+
+Per hunting cycle, `TyposquatHunter` runs a sequential staggered batch (defaults: `4` domains peak, `3` off-peak, `2–5s` stagger, configurable via `config.json` `typosquat`, with a 4-minute soft time budget and 5-minute scheduler hard timeout). Batch picks diversify across distinct upstream `primaryGatewayParent` networks so a single mobile IP avoids burning frequency caps on the same parking/zero-click gateway.
 
 ## Reporting, Follow-Ups & Takedown Monitoring
 

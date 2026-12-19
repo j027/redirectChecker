@@ -10,15 +10,36 @@ import path from "path";
 import { logHunterEvent } from "../logging/hunterEventLogger.js";
 import { trySightingAdd } from "../redirects/redirectAddService.js";
 import {
+  DEFAULT_TYPOSQUAT_CONFIG,
+  readConfig,
+  resolveTyposquatConfig,
+  type ResolvedTyposquatConfig,
+} from "../../config.js";
+import {
   getTyposquatPool,
   getTyposquatRunContext,
-  selectTyposquatFromPool,
+  selectTyposquatBatchFromPool,
   type TyposquatSelection,
 } from "./typosquatPoolService.js";
 import { maybeEnqueuePushCandidate } from "./webPushInboxService.js";
 
+const DEFAULT_SOFT_BATCH_BUDGET_MS = 240_000;
+
+export interface TyposquatBatchResult {
+  checked: number;
+  planned: number;
+  scamsFound: number;
+  errors: number;
+  stoppedEarlyReason: "cancelled" | "soft_budget" | null;
+}
+
+type SingleTyposquatOutcome = "scam" | "clean" | "skipped" | "error";
+
 export class TyposquatHunter {
   private typosquatDomains: string[] = [];
+  private cancelled = false;
+  private sleepAbort: AbortController | null = null;
+  public softBatchBudgetMs = DEFAULT_SOFT_BATCH_BUDGET_MS;
 
   async init(): Promise<void> {
     await this.loadTyposquats();
@@ -29,6 +50,8 @@ export class TyposquatHunter {
   }
 
   async cancel(): Promise<void> {
+    this.cancelled = true;
+    this.sleepAbort?.abort();
     // Browser cancellation is handled by hunterService.cancel().
   }
 
@@ -67,38 +90,176 @@ export class TyposquatHunter {
     );
   }
 
-  private async getNextTyposquatSelection(): Promise<TyposquatSelection> {
+  private async getBatchConfig(): Promise<ResolvedTyposquatConfig> {
+    try {
+      const cfg = await readConfig();
+      return resolveTyposquatConfig(cfg.typosquat);
+    } catch {
+      return DEFAULT_TYPOSQUAT_CONFIG;
+    }
+  }
+
+  private async getNextTyposquatBatch(
+    batchConfig: ResolvedTyposquatConfig
+  ): Promise<TyposquatSelection[]> {
     if (!this.typosquatDomains || this.typosquatDomains.length === 0) {
       throw new Error("Typosquat domains not loaded; ensure typosquats.json exists and contains domains.");
     }
 
     const entries = await getTyposquatPool(this.typosquatDomains);
     const context = getTyposquatRunContext();
-    const selection = selectTyposquatFromPool(entries, context);
+    const batchSize = context.isPeak
+      ? batchConfig.peakBatchSize
+      : batchConfig.offPeakBatchSize;
+    const selections = selectTyposquatBatchFromPool(entries, context, batchSize);
 
-    if (selection == null) {
-      throw new Error("Typosquat pool selection returned no domain");
+    if (selections.length === 0) {
+      throw new Error("Typosquat pool selection returned no domains");
     }
 
-    return selection;
+    return selections;
+  }
+
+  private async sleepStagger(minSec: number, maxSec: number): Promise<void> {
+    if (this.cancelled) {
+      return;
+    }
+    const minMs = Math.max(0, Math.round(minSec * 1000));
+    const maxMs = Math.max(minMs, Math.round(maxSec * 1000));
+    const delayMs =
+      maxMs === minMs
+        ? minMs
+        : Math.floor(Math.random() * (maxMs - minMs + 1)) + minMs;
+    if (delayMs <= 0) {
+      return;
+    }
+
+    const controller = new AbortController();
+    this.sleepAbort = controller;
+    try {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+    } finally {
+      if (this.sleepAbort === controller) {
+        this.sleepAbort = null;
+      }
+    }
   }
 
   private toTyposquatUrl(domain: string): string {
     return domain.startsWith("http") ? domain : `http://${domain}`;
   }
 
-  async huntTyposquat() {
-    return this.huntTyposquatInternal();
+  async huntTyposquat(): Promise<TyposquatBatchResult> {
+    this.cancelled = false;
+    const batchStartMs = Date.now();
+    const batchConfig = await this.getBatchConfig();
+    const batch = await this.getNextTyposquatBatch(batchConfig);
+    const context = batch[0].context;
+
+    const batchSummary = batch
+      .map(
+        (item) =>
+          `${item.domain} [${item.tier}/${item.stats?.primaryGatewayParent ?? "?"}]`
+      )
+      .join(", ");
+    console.log(
+      `Starting typosquat batch (${batch.length} domain(s), ${context.isPeak ? "peak" : "off-hours"}): ${batchSummary}`
+    );
+
+    let checked = 0;
+    let scamsFound = 0;
+    let errors = 0;
+    let stoppedEarlyReason: "cancelled" | "soft_budget" | null = null;
+
+    for (let i = 0; i < batch.length; i++) {
+      if (i > 0) {
+        if (this.cancelled) {
+          stoppedEarlyReason = "cancelled";
+          break;
+        }
+        if (Date.now() - batchStartMs >= this.softBatchBudgetMs) {
+          stoppedEarlyReason = "soft_budget";
+          console.log(
+            `Typosquat batch reached soft time budget (${Math.round(this.softBatchBudgetMs / 1000)}s) after ${checked}/${batch.length} domain(s), stopping cleanly`
+          );
+          break;
+        }
+
+        await this.sleepStagger(
+          batchConfig.minStaggerSec,
+          batchConfig.maxStaggerSec
+        );
+
+        if (this.cancelled) {
+          stoppedEarlyReason = "cancelled";
+          break;
+        }
+        if (Date.now() - batchStartMs >= this.softBatchBudgetMs) {
+          stoppedEarlyReason = "soft_budget";
+          console.log(
+            `Typosquat batch reached soft time budget (${Math.round(this.softBatchBudgetMs / 1000)}s) after ${checked}/${batch.length} domain(s), stopping cleanly`
+          );
+          break;
+        }
+      }
+
+      const selection = batch[i];
+      let outcome: SingleTyposquatOutcome;
+      try {
+        outcome = await this.huntSingleTyposquat(selection, {
+          batchIndex: i + 1,
+          batchSize: batch.length,
+        });
+      } catch (error) {
+        console.error(
+          `Unexpected error in typosquat batch item ${selection.domain}: ${error}`
+        );
+        outcome = "error";
+      }
+
+      checked++;
+      if (outcome === "scam") {
+        scamsFound++;
+      } else if (outcome === "error") {
+        errors++;
+      }
+    }
+
+    console.log(
+      `Finished typosquat batch: ${checked}/${batch.length} checked, ${scamsFound} scam(s), ${errors} error(s)` +
+        (stoppedEarlyReason ? ` (stopped early: ${stoppedEarlyReason})` : "")
+    );
+
+    return {
+      checked,
+      planned: batch.length,
+      scamsFound,
+      errors,
+      stoppedEarlyReason,
+    };
   }
 
-  private async huntTyposquatInternal() {
-    const selection = await this.getNextTyposquatSelection();
+  private async huntSingleTyposquat(
+    selection: TyposquatSelection,
+    batchMeta: { batchIndex: number; batchSize: number }
+  ): Promise<SingleTyposquatOutcome> {
     const typosquat = this.toTyposquatUrl(selection.domain);
     const context = selection.context;
+    const gatewayParent = selection.stats?.primaryGatewayParent ?? null;
     console.log(
-      `Checking typosquat domain: ${typosquat} ` +
+      `Checking typosquat domain [${batchMeta.batchIndex}/${batchMeta.batchSize}]: ${typosquat} ` +
       `(tier=${selection.tier}, dfp=${selection.stats?.distinctFinalParents ?? "?"}, ` +
-      `${context.isPeak ? "peak" : "off-hours"})`
+      `gw=${gatewayParent ?? "?"}, ${context.isPeak ? "peak" : "off-hours"})`
     );
     await logHunterEvent("typosquat", "cycle_start", `Checking typosquat domain`, {
       domain: typosquat,
@@ -110,6 +271,9 @@ export class TyposquatHunter {
       distinct_final_hosts: selection.stats?.distinctFinalHosts ?? null,
       mean_distinct_hosts: selection.stats?.meanDistinctHosts ?? null,
       recent_scams: selection.stats?.recentScams ?? 0,
+      gateway_parent: gatewayParent,
+      batch_index: batchMeta.batchIndex,
+      batch_size: batchMeta.batchSize,
     });
 
     const result = await hunterService.processAd(typosquat);
@@ -117,7 +281,7 @@ export class TyposquatHunter {
     if (result == null) {
       console.log(`Failed to process typosquat: ${typosquat}`);
       await logHunterEvent("typosquat", "error", `Failed to process typosquat`, { domain: typosquat });
-      return null;
+      return "error";
     }
 
     const { screenshot, html, redirectionPath, signals } = result;
@@ -131,7 +295,7 @@ export class TyposquatHunter {
         `Typosquat ${typosquat} has no meaningful redirects, skipping`
       );
       await logHunterEvent("typosquat", "ad_skipped", `No meaningful redirects`, { domain: typosquat, final_url: finalUrl });
-      return null;
+      return "skipped";
     }
 
     const classifierResult = await aiClassifierService.runInference(screenshot);
@@ -140,7 +304,7 @@ export class TyposquatHunter {
     if (aiClassifierService.isWhitelisted(finalUrl)) {
       console.log(`✅ Whitelisted domain detected: ${finalUrl} - Skipping typosquat processing`);
       await logHunterEvent("typosquat", "whitelisted", `Whitelisted: ${finalUrl}`, { domain: typosquat, final_url: finalUrl });
-      return null;
+      return "skipped";
     }
 
     const { isScam: rawIsScam, confidenceScore } = classifierResult;
@@ -351,11 +515,11 @@ export class TyposquatHunter {
         }
       }
 
-      return true;
+      return finalIsScam ? "scam" : "clean";
     } catch (error) {
       console.error(`Error in typosquat hunter: ${error}`);
       await logHunterEvent("typosquat", "error", `Error: ${error}`, { domain: typosquat });
-      return null;
+      return "error";
     }
   }
 }

@@ -3,6 +3,7 @@ import {
   classifyTyposquatTier,
   getTyposquatRunContext,
   normalizeTyposquatDomain,
+  selectTyposquatBatchFromPool,
   selectTyposquatFromPool,
   type TyposquatPoolEntry,
   type TyposquatPoolStats,
@@ -209,5 +210,61 @@ describe("typosquatPoolService", () => {
     // blocked weight 0.8 vs healthy 4 -> about 17%, not zero and not dominant.
     expect(blockedPicks).toBeGreaterThan(100);
     expect(blockedPicks).toBeLessThan(900);
+  });
+
+  it("selects distinct domains diversified across upstream gateways", () => {
+    const context = getTyposquatRunContext(new Date("2026-11-10T15:00:00Z"));
+    const entries = [
+      entry("a1.example", "normal", { primaryGatewayParent: "colnsdital.com" }),
+      entry("a2.example", "normal", { primaryGatewayParent: "colnsdital.com" }),
+      entry("a3.example", "normal", { primaryGatewayParent: "colnsdital.com" }),
+      entry("b1.example", "normal", { primaryGatewayParent: "zairuc.com" }),
+      entry("c1.example", "normal", { primaryGatewayParent: "duafui.com" }),
+      entry("d1.example", "normal", { primaryGatewayParent: "mercu-wgp.com" }),
+    ];
+
+    const random = lcg(123);
+    for (let i = 0; i < 50; i++) {
+      const batch = selectTyposquatBatchFromPool(entries, context, 4, random);
+      expect(batch).toHaveLength(4);
+      const domains = new Set(batch.map((item) => item.domain));
+      const gateways = new Set(
+        batch.map((item) => item.stats?.primaryGatewayParent)
+      );
+      expect(domains.size).toBe(4);
+      expect(gateways.size).toBe(4);
+    }
+  });
+
+  it("falls back to remaining distinct domains once unique gateways are exhausted", () => {
+    const context = getTyposquatRunContext(new Date("2026-11-10T15:00:00Z"));
+    const entries = [
+      entry("a1.example", "normal", { primaryGatewayParent: "colnsdital.com" }),
+      entry("a2.example", "normal", { primaryGatewayParent: "colnsdital.com" }),
+      entry("b1.example", "normal", { primaryGatewayParent: "zairuc.com" }),
+    ];
+
+    const batch = selectTyposquatBatchFromPool(entries, context, 3, lcg(9));
+    expect(batch).toHaveLength(3);
+    expect(new Set(batch.map((item) => item.domain)).size).toBe(3);
+  });
+
+  it("does not let unknown domains with null gateways block each other or revive peak-blocked domains", () => {
+    const context = getTyposquatRunContext(new Date("2026-11-10T15:00:00Z"));
+    const entries: TyposquatPoolEntry[] = [
+      { domain: "u1.example", tier: "unknown", stats: null },
+      { domain: "u2.example", tier: "unknown", stats: null },
+      entry("healthy.example", "normal", { primaryGatewayParent: "gw-a.com" }),
+      entry("blocked.example", "cold", {
+        primaryGatewayParent: "gw-b.com",
+        recentErrors: 10,
+        recentCycles: 10,
+      }),
+    ];
+
+    const batch = selectTyposquatBatchFromPool(entries, context, 3, lcg(17));
+    expect(batch).toHaveLength(3);
+    expect(batch.map((item) => item.domain)).not.toContain("blocked.example");
+    expect(new Set(batch.map((item) => item.domain)).size).toBe(3);
   });
 });

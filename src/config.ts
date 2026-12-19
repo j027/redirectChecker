@@ -59,6 +59,46 @@ export type PopunderTargetConfig =
 
 export type AdSpyGlassTargetConfig = PopunderTargetConfig;
 
+export interface TyposquatConfig {
+  /** Number of typosquat domains to check per cycle during peak hours. Default: 4. */
+  peakBatchSize?: number;
+  /** Number of typosquat domains to check per cycle during off-peak hours. Default: 3. */
+  offPeakBatchSize?: number;
+  /** Minimum stagger delay in seconds between domains in a batch. Default: 2. */
+  minStaggerSec?: number;
+  /** Maximum stagger delay in seconds between domains in a batch. Default: 5. */
+  maxStaggerSec?: number;
+}
+
+export interface ResolvedTyposquatConfig {
+  peakBatchSize: number;
+  offPeakBatchSize: number;
+  minStaggerSec: number;
+  maxStaggerSec: number;
+}
+
+export const DEFAULT_TYPOSQUAT_CONFIG: ResolvedTyposquatConfig = {
+  peakBatchSize: 4,
+  offPeakBatchSize: 3,
+  minStaggerSec: 2,
+  maxStaggerSec: 5,
+};
+
+export function resolveTyposquatConfig(
+  config?: TyposquatConfig
+): ResolvedTyposquatConfig {
+  return {
+    peakBatchSize:
+      config?.peakBatchSize ?? DEFAULT_TYPOSQUAT_CONFIG.peakBatchSize,
+    offPeakBatchSize:
+      config?.offPeakBatchSize ?? DEFAULT_TYPOSQUAT_CONFIG.offPeakBatchSize,
+    minStaggerSec:
+      config?.minStaggerSec ?? DEFAULT_TYPOSQUAT_CONFIG.minStaggerSec,
+    maxStaggerSec:
+      config?.maxStaggerSec ?? DEFAULT_TYPOSQUAT_CONFIG.maxStaggerSec,
+  };
+}
+
 export interface WebPushConfig {
   /** Persistent Chrome profile directory for FCM push subscriptions. */
   profileDir?: string;
@@ -218,6 +258,10 @@ export type Config = {
    * Optional settings for the Web Push notification inbox & hunter.
    */
   webpush?: WebPushConfig;
+  /**
+   * Optional batching and stagger settings for the typosquat hunter.
+   */
+  typosquat?: TyposquatConfig;
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -411,7 +455,67 @@ export async function readConfig(): Promise<Config> {
     validateWebPushConfig(config.webpush);
   }
 
+  if (config.typosquat !== undefined) {
+    validateTyposquatConfig(config.typosquat);
+  }
+
   return config;
+}
+
+export function validateTyposquatConfig(typosquat: unknown): void {
+  if (
+    typosquat === null ||
+    typeof typosquat !== "object" ||
+    Array.isArray(typosquat)
+  ) {
+    throw new Error("config.json typosquat must be an object.");
+  }
+
+  const obj = typosquat as Record<string, unknown>;
+  if (
+    obj.peakBatchSize !== undefined &&
+    (!Number.isInteger(obj.peakBatchSize) ||
+      (obj.peakBatchSize as number) < 1 ||
+      (obj.peakBatchSize as number) > 10)
+  ) {
+    throw new Error(
+      "config.json typosquat.peakBatchSize must be an integer between 1 and 10."
+    );
+  }
+  if (
+    obj.offPeakBatchSize !== undefined &&
+    (!Number.isInteger(obj.offPeakBatchSize) ||
+      (obj.offPeakBatchSize as number) < 1 ||
+      (obj.offPeakBatchSize as number) > 10)
+  ) {
+    throw new Error(
+      "config.json typosquat.offPeakBatchSize must be an integer between 1 and 10."
+    );
+  }
+
+  const minStagger =
+    obj.minStaggerSec ?? DEFAULT_TYPOSQUAT_CONFIG.minStaggerSec;
+  const maxStagger =
+    obj.maxStaggerSec ?? DEFAULT_TYPOSQUAT_CONFIG.maxStaggerSec;
+
+  if (
+    typeof minStagger !== "number" ||
+    !Number.isFinite(minStagger) ||
+    minStagger < 0
+  ) {
+    throw new Error(
+      "config.json typosquat.minStaggerSec must be a non-negative number."
+    );
+  }
+  if (
+    typeof maxStagger !== "number" ||
+    !Number.isFinite(maxStagger) ||
+    maxStagger < minStagger
+  ) {
+    throw new Error(
+      "config.json typosquat.maxStaggerSec must be a number >= minStaggerSec."
+    );
+  }
 }
 
 export function validateWebPushConfig(webpush: unknown): void {

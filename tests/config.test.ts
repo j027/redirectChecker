@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_TYPOSQUAT_CONFIG,
   DEFAULT_WEBPUSH_CONFIG,
   HUNTER_NAMES,
   isHunterEnabled,
+  resolveTyposquatConfig,
   resolveWebPushConfig,
+  validateTyposquatConfig,
   validateWebPushConfig,
   type Config,
 } from "../src/config.js";
@@ -75,5 +78,50 @@ describe("webpush config", () => {
     expect(() =>
       validateWebPushConfig({ offPeakProcess: "yes" as unknown as boolean })
     ).toThrow(/offPeakProcess/);
+  });
+});
+
+describe("typosquat config", () => {
+  it("resolves default typosquat batching settings when omitted", () => {
+    expect(resolveTyposquatConfig(undefined)).toEqual(DEFAULT_TYPOSQUAT_CONFIG);
+    expect(
+      resolveTyposquatConfig({
+        peakBatchSize: 5,
+        minStaggerSec: 1,
+      })
+    ).toEqual({
+      peakBatchSize: 5,
+      offPeakBatchSize: 3,
+      minStaggerSec: 1,
+      maxStaggerSec: 5,
+    });
+  });
+
+  it("validates typosquat config bounds", () => {
+    expect(() =>
+      validateTyposquatConfig({
+        peakBatchSize: 4,
+        offPeakBatchSize: 3,
+        minStaggerSec: 2,
+        maxStaggerSec: 5,
+      })
+    ).not.toThrow();
+
+    expect(() => validateTyposquatConfig(null)).toThrow(/must be an object/);
+    expect(() => validateTyposquatConfig({ peakBatchSize: 0 })).toThrow(
+      /peakBatchSize/
+    );
+    expect(() => validateTyposquatConfig({ peakBatchSize: 11 })).toThrow(
+      /peakBatchSize/
+    );
+    expect(() => validateTyposquatConfig({ offPeakBatchSize: 0 })).toThrow(
+      /offPeakBatchSize/
+    );
+    expect(() => validateTyposquatConfig({ minStaggerSec: -1 })).toThrow(
+      /minStaggerSec/
+    );
+    expect(() =>
+      validateTyposquatConfig({ minStaggerSec: 6, maxStaggerSec: 3 })
+    ).toThrow(/maxStaggerSec/);
   });
 });

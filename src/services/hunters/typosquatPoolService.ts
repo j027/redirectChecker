@@ -29,6 +29,8 @@ export interface TyposquatPoolStats {
   recentErrors: number;
   recentCycles: number;
   lastSeen: string | null;
+  /** Most frequent first external redirect parent over the last 30 days. */
+  primaryGatewayParent?: string | null;
 }
 
 export interface TyposquatPoolEntry {
@@ -166,6 +168,55 @@ recent_cycles AS (
     AND created_at > now() - interval '7 days'
     AND details->>'domain' IS NOT NULL
   GROUP BY 1
+),
+recent_hops AS (
+  SELECT
+    a.id,
+    lower(
+      regexp_replace(
+        split_part(regexp_replace(a.initial_url, '^https?://', ''), '/', 1),
+        '^www\\.',
+        ''
+      )
+    ) AS src,
+    t.ord,
+    CASE
+      WHEN lower(split_part(regexp_replace(t.u, '^[a-z]+://', ''), '/', 1)) LIKE '%.it.com' THEN
+        regexp_replace(
+          lower(split_part(regexp_replace(t.u, '^[a-z]+://', ''), '/', 1)),
+          '^.*\\.([^.]+\\.[^.]+\\.[^.]+)$',
+          '\\1'
+        )
+      WHEN lower(split_part(regexp_replace(t.u, '^[a-z]+://', ''), '/', 1)) ~ '^[0-9.]+$' THEN
+        lower(split_part(regexp_replace(t.u, '^[a-z]+://', ''), '/', 1))
+      ELSE
+        regexp_replace(
+          lower(split_part(regexp_replace(t.u, '^[a-z]+://', ''), '/', 1)),
+          '^.*\\.([^.]+\\.[^.]+)$',
+          '\\1'
+        )
+    END AS hop_parent
+  FROM ads a,
+  LATERAL unnest(a.redirect_path) WITH ORDINALITY AS t(u, ord)
+  WHERE a.ad_type = 'typosquat'
+    AND a.last_seen > now() - interval '30 days'
+),
+first_external_hop AS (
+  SELECT DISTINCT ON (id) src, hop_parent
+  FROM recent_hops
+  WHERE hop_parent <> ''
+    AND hop_parent <> src
+  ORDER BY id, ord
+),
+gateway_counts AS (
+  SELECT src, hop_parent, count(*)::int AS hits
+  FROM first_external_hop
+  GROUP BY src, hop_parent
+),
+primary_gateway AS (
+  SELECT DISTINCT ON (src) src, hop_parent AS primary_gateway_parent
+  FROM gateway_counts
+  ORDER BY src, hits DESC, hop_parent ASC
 )
 SELECT
   o.src,
@@ -179,12 +230,14 @@ SELECT
   coalesce(max(rs.recent_scams), 0)::int AS recent_scams,
   coalesce(max(rf.recent_errors), 0)::int AS recent_errors,
   coalesce(max(rc.recent_cycles), 0)::int AS recent_cycles,
-  max(o.last_seen) AS last_seen
+  max(o.last_seen) AS last_seen,
+  max(pg.primary_gateway_parent) AS primary_gateway_parent
 FROM offpeak o
 LEFT JOIN fanin f ON f.final_parent = o.final_parent
 LEFT JOIN recent_scams rs ON rs.src = o.src
 LEFT JOIN recent_failures rf ON rf.src = o.src
 LEFT JOIN recent_cycles rc ON rc.src = o.src
+LEFT JOIN primary_gateway pg ON pg.src = o.src
 GROUP BY o.src
 `;
 
@@ -315,6 +368,81 @@ function weightForEntry(
 }
 
 /**
+ * Pure weighted batch selection without replacement, exported for tests.
+ * Preferentially diversifies picks across distinct `primaryGatewayParent`
+ * values so a single IP batch avoids hitting the same frequency-capped
+ * upstream parking/zero-click network twice.
+ */
+export function selectTyposquatBatchFromPool(
+  entries: TyposquatPoolEntry[],
+  context: TyposquatRunContext,
+  count: number,
+  random: () => number = Math.random
+): TyposquatSelection[] {
+  const targetCount = Math.min(Math.max(0, Math.floor(count)), entries.length);
+  if (targetCount === 0) {
+    return [];
+  }
+
+  const weights = context.isPeak
+    ? PEAK_DOMAIN_WEIGHTS
+    : OFFPEAK_DOMAIN_WEIGHTS;
+
+  const remaining = entries.map((entry) => ({
+    entry,
+    weight: weightForEntry(entry, weights, context.isPeak),
+  }));
+
+  const selected: TyposquatSelection[] = [];
+  const usedGateways = new Set<string>();
+
+  for (let i = 0; i < targetCount && remaining.length > 0; i++) {
+    const weighted = remaining.filter((item) => item.weight > 0);
+    const poolCandidates = weighted.length > 0 ? weighted : remaining;
+
+    const diversified = poolCandidates.filter((item) => {
+      const gateway = item.entry.stats?.primaryGatewayParent ?? null;
+      return gateway == null || !usedGateways.has(gateway);
+    });
+    const candidates = diversified.length > 0 ? diversified : poolCandidates;
+
+    const totalWeight = candidates.reduce((sum, item) => sum + item.weight, 0);
+    let chosen: { entry: TyposquatPoolEntry; weight: number };
+
+    if (totalWeight <= 0) {
+      const index = Math.min(
+        candidates.length - 1,
+        Math.floor(random() * candidates.length)
+      );
+      chosen = candidates[index];
+    } else {
+      let pick = random() * totalWeight;
+      chosen = candidates[candidates.length - 1];
+      for (const item of candidates) {
+        pick -= item.weight;
+        if (pick <= 0) {
+          chosen = item;
+          break;
+        }
+      }
+    }
+
+    selected.push({ ...chosen.entry, context });
+    const gateway = chosen.entry.stats?.primaryGatewayParent ?? null;
+    if (gateway != null) {
+      usedGateways.add(gateway);
+    }
+
+    const removeIdx = remaining.indexOf(chosen);
+    if (removeIdx >= 0) {
+      remaining.splice(removeIdx, 1);
+    }
+  }
+
+  return selected;
+}
+
+/**
  * Pure weighted selection, exported for tests. The random function is
  * injectable so tier/time behavior is deterministic in unit tests.
  */
@@ -323,51 +451,7 @@ export function selectTyposquatFromPool(
   context: TyposquatRunContext,
   random: () => number = Math.random
 ): TyposquatSelection | null {
-  if (entries.length === 0) {
-    return null;
-  }
-
-  const weights = context.isPeak
-    ? PEAK_DOMAIN_WEIGHTS
-    : OFFPEAK_DOMAIN_WEIGHTS;
-
-  const weighted = entries
-    .map((entry) => ({
-      entry,
-      weight: weightForEntry(entry, weights, context.isPeak),
-    }))
-    .filter((item) => item.weight > 0);
-
-  if (weighted.length === 0) {
-    const index = Math.min(
-      entries.length - 1,
-      Math.floor(random() * entries.length)
-    );
-    return { ...entries[index], context };
-  }
-
-  const totalWeight = weighted.reduce((sum, item) => sum + item.weight, 0);
-
-  if (totalWeight <= 0) {
-    const index = Math.min(
-      entries.length - 1,
-      Math.floor(random() * entries.length)
-    );
-    return { ...entries[index], context };
-  }
-
-  let pick = random() * totalWeight;
-  let selected = weighted[weighted.length - 1].entry;
-
-  for (const item of weighted) {
-    pick -= item.weight;
-    if (pick <= 0) {
-      selected = item.entry;
-      break;
-    }
-  }
-
-  return { ...selected, context };
+  return selectTyposquatBatchFromPool(entries, context, 1, random)[0] ?? null;
 }
 
 interface PoolCache {
@@ -403,6 +487,11 @@ function rowToStats(row: Record<string, unknown>): TyposquatPoolStats {
     lastSeen: row.last_seen == null
       ? null
       : new Date(row.last_seen as string | Date).toISOString(),
+    primaryGatewayParent:
+      typeof row.primary_gateway_parent === "string" &&
+      row.primary_gateway_parent.length > 0
+        ? row.primary_gateway_parent
+        : null,
   };
 }
 

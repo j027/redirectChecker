@@ -1,9 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import sharp from "sharp";
+
+const mockSendSystemAlert = vi.fn();
 
 vi.mock("../../../src/dbPool.js", () => ({
   default: {
     query: vi.fn(),
   },
+}));
+
+vi.mock("../../../src/services/core/alertService.js", () => ({
+  sendSystemAlert: (...args: unknown[]) => mockSendSystemAlert(...args),
 }));
 
 vi.mock("../../../src/config.js", async () => {
@@ -132,5 +139,201 @@ describe("DecisionModelService.recordCheck", () => {
     });
 
     expect(mockPoolQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe("DecisionModelService failover, alerts, and startup check", () => {
+  let tinyPng: Buffer;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockSendSystemAlert.mockResolvedValue(undefined);
+    tinyPng = await sharp({
+      create: {
+        width: 8,
+        height: 8,
+        channels: 3,
+        background: { r: 20, g: 80, b: 200 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    mockReadConfig.mockResolvedValue({
+      openRouterApiKey: "test-key",
+      decisionModel: {
+        enabled: true,
+        mode: "active",
+        actions: { rescue: true, affiliateVeto: true, blanketVeto: true },
+        model: "nace-ai/drex-max-v2",
+        fallbackModels: [
+          "~google/gemini-decision-latest",
+          "baseten/bison-1",
+          "~liquid/d1-ultra-latest",
+        ],
+        strongThreshold: 0.9,
+        reviewThreshold: 0.5,
+        negativeThreshold: 0.1,
+        timeoutMs: 10000,
+        maxRetries: 0,
+      },
+    } as Config);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("fails over immediately on 404/422, skips caching fallback verdicts, alerts Discord, and sends recovery on primary success", async () => {
+    const fetchMock = vi
+      .fn()
+      // Call 1: primary 404 -> fallback succeeds
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "No endpoints found" } }), {
+          status: 404,
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: "google/gemini-decision-2-20261215",
+            provider: "Google",
+            answers: {
+              is_target: { noul: 0.99 },
+              is_affiliate_scareware: { noul: 0.01 },
+            },
+            usage: { input_tokens: 1500, output_tokens: 0, cost: 0.00015 },
+          }),
+          { status: 200 }
+        )
+      )
+      // Call 2 (same image): must re-try primary since fallback was not cached under primary key
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: "nace-ai/drex-max-v2-20261214",
+            provider: "DeepInfra",
+            answers: {
+              is_target: { noul: 0.98 },
+              is_affiliate_scareware: { noul: 0.005 },
+            },
+            usage: { input_tokens: 1300, output_tokens: 76, cost: 0.00008 },
+          }),
+          { status: 200 }
+        )
+      );
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const service = new DecisionModelService();
+    const first = await service.classifyTarget(tinyPng);
+
+    expect(first?.model).toBe("google/gemini-decision-2-20261215");
+    expect(first?.provider).toBe("Google");
+    expect(first?.targetProbability).toBe(0.99);
+    expect(service.isHealthy()).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(mockSendSystemAlert).toHaveBeenCalledTimes(1);
+    expect(mockSendSystemAlert.mock.calls[0][0].title).toContain(
+      "Fallback Active"
+    );
+
+    const second = await service.classifyTarget(tinyPng);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(second?.model).toBe("nace-ai/drex-max-v2-20261214");
+    expect(second?.cached).toBe(false);
+    expect(mockSendSystemAlert).toHaveBeenCalledTimes(2);
+    expect(mockSendSystemAlert.mock.calls[1][0].title).toContain("Recovered");
+  });
+
+  it("alerts on transient fallbacks only after 3 consecutive checks", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body)) as { model: string };
+      if (payload.model === "nace-ai/drex-max-v2") {
+        return new Response("upstream error", { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          model: "google/gemini-decision-2-20261215",
+          provider: "Google",
+          answers: {
+            is_target: { noul: 0.01 },
+            is_affiliate_scareware: { noul: 0.01 },
+          },
+        }),
+        { status: 200 }
+      );
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new DecisionModelService();
+
+    await service.classifyTarget(tinyPng);
+    await service.classifyTarget(tinyPng);
+    expect(mockSendSystemAlert).not.toHaveBeenCalled();
+
+    await service.classifyTarget(tinyPng);
+    expect(mockSendSystemAlert).toHaveBeenCalledTimes(1);
+    expect(mockSendSystemAlert.mock.calls[0][0].title).toContain(
+      "Fallback Active"
+    );
+  });
+
+  it("marks service unhealthy and alerts when all models fail with non-retryable errors", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => new Response("not found", { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const service = new DecisionModelService();
+    const res = await service.classifyTarget(tinyPng);
+
+    expect(res?.error).toContain("nace-ai/drex-max-v2");
+    expect(res?.error).toContain("~liquid/d1-ultra-latest");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(service.isHealthy()).toBe(false);
+    expect(mockSendSystemAlert).toHaveBeenCalledTimes(1);
+    expect(mockSendSystemAlert.mock.calls[0][0].title).toContain(
+      "All Decision Models Failed"
+    );
+  });
+
+  it("accepts ~ router aliases with empty endpoints and alerts on 404 primary during startup check", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("nace-ai/drex-max-v2")) {
+        return new Response("not found", { status: 404 });
+      }
+      if (url.includes("~")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              architecture: { tokenizer: "Router" },
+              endpoints: [],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            architecture: { tokenizer: "Other" },
+            endpoints: [{ name: "BaseTen" }],
+          },
+        }),
+        { status: 200 }
+      );
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new DecisionModelService();
+    const check = await service.verifyConfiguredModels();
+
+    expect(check.ok).toBe(false);
+    expect(check.issues).toEqual(["nace-ai/drex-max-v2: HTTP 404"]);
+    expect(mockSendSystemAlert).toHaveBeenCalledTimes(1);
+    expect(mockSendSystemAlert.mock.calls[0][0].title).toContain(
+      "Startup Check Issue"
+    );
   });
 });

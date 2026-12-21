@@ -6,9 +6,11 @@ import {
   isHunterEnabled,
   resolveTyposquatConfig,
   resolveWebPushConfig,
+  validateDecisionModelConfig,
   validateTyposquatConfig,
   validateWebPushConfig,
   type Config,
+  type DecisionModelConfig,
 } from "../src/config.js";
 
 describe("webpush config", () => {
@@ -123,5 +125,43 @@ describe("typosquat config", () => {
     expect(() =>
       validateTyposquatConfig({ minStaggerSec: 6, maxStaggerSec: 3 })
     ).toThrow(/maxStaggerSec/);
+  });
+});
+
+describe("decisionModel fallbackModels config validation", () => {
+  it("accepts non-empty string arrays and rejects invalid fallbackModels entries", () => {
+    const base: DecisionModelConfig = {
+      enabled: true,
+      mode: "active",
+      model: "nace-ai/drex-max-v2",
+      fallbackModels: [
+        "~google/gemini-decision-latest",
+        "baseten/bison-1",
+        "~liquid/d1-ultra-latest",
+      ],
+      strongThreshold: 0.9,
+      reviewThreshold: 0.5,
+      timeoutMs: 10000,
+    };
+
+    expect(() => validateDecisionModelConfig(base, "test-key")).not.toThrow();
+    expect(() =>
+      validateDecisionModelConfig(
+        { ...base, fallbackModels: undefined },
+        "test-key"
+      )
+    ).not.toThrow();
+    expect(() =>
+      validateDecisionModelConfig({ ...base, fallbackModels: [""] }, "test-key")
+    ).toThrow(/fallbackModels/);
+    expect(() =>
+      validateDecisionModelConfig(
+        {
+          ...base,
+          fallbackModels: "google/gemini-decision-2" as unknown as string[],
+        },
+        "test-key"
+      )
+    ).toThrow(/fallbackModels/);
   });
 });

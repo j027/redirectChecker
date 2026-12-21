@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { shouldRetryContradictoryClean } from "../../../src/services/redirects/redirectMonitorService.js";
+import {
+  shouldRetryContradictoryClean,
+  shouldRetryDestinationAfterDecisionModelError,
+} from "../../../src/services/redirects/redirectMonitorService.js";
 
 describe("shouldRetryContradictoryClean", () => {
   it("retries when a strict-token destination scores clean despite 2+ active browser-lock signals", () => {
@@ -119,6 +122,41 @@ describe("shouldRetryContradictoryClean", () => {
           affiliateProbability: 0.95,
         },
         true
+      )
+    ).toBe(false);
+  });
+});
+
+describe("shouldRetryDestinationAfterDecisionModelError", () => {
+  it("retries non-scam destinations with a prior decision model error while healthy", () => {
+    expect(
+      shouldRetryDestinationAfterDecisionModelError(
+        false,
+        "HTTP 404: No endpoints found",
+        true
+      )
+    ).toBe(true);
+  });
+
+  it("does not retry scams, rows without errors, or during total model outage", () => {
+    expect(
+      shouldRetryDestinationAfterDecisionModelError(
+        true,
+        "HTTP 404: No endpoints found",
+        true
+      )
+    ).toBe(false);
+    expect(
+      shouldRetryDestinationAfterDecisionModelError(false, null, true)
+    ).toBe(false);
+    expect(
+      shouldRetryDestinationAfterDecisionModelError(false, "   ", true)
+    ).toBe(false);
+    expect(
+      shouldRetryDestinationAfterDecisionModelError(
+        false,
+        "HTTP 404: No endpoints found",
+        false
       )
     ).toBe(false);
   });

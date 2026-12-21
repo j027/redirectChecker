@@ -162,6 +162,8 @@ export interface DecisionModelConfig {
   mode: DecisionModelMode;
   actions?: DecisionModelActions;
   model: string;
+  /** Optional ordered failover models tried when the primary model fails. */
+  fallbackModels?: string[];
   strongThreshold: number;
   reviewThreshold: number;
   negativeThreshold?: number;
@@ -358,61 +360,7 @@ export async function readConfig(): Promise<Config> {
 
   const decisionModel = config.decisionModel;
   if (decisionModel?.enabled) {
-    if (
-      typeof config.openRouterApiKey !== "string" ||
-      config.openRouterApiKey.trim() === ""
-    ) {
-      throw new Error(
-        'config.json has decisionModel.enabled but "openRouterApiKey" is missing. ' +
-          "Set it to ${OPENROUTER_API_KEY} and define the env var."
-      );
-    }
-    if (typeof decisionModel.model !== "string" || decisionModel.model.trim() === "") {
-      throw new Error(
-        'config.json has decisionModel.enabled but "decisionModel.model" is missing.'
-      );
-    }
-    if (
-      typeof decisionModel.strongThreshold !== "number" ||
-      typeof decisionModel.reviewThreshold !== "number" ||
-      decisionModel.strongThreshold <= decisionModel.reviewThreshold
-    ) {
-      throw new Error(
-        "config.json decisionModel thresholds must be numbers and strongThreshold " +
-          "must be greater than reviewThreshold."
-      );
-    }
-    if (
-      decisionModel.negativeThreshold !== undefined &&
-      (typeof decisionModel.negativeThreshold !== "number" ||
-        decisionModel.negativeThreshold >= decisionModel.reviewThreshold)
-    ) {
-      throw new Error(
-        "config.json decisionModel.negativeThreshold must be a number below reviewThreshold."
-      );
-    }
-    if (decisionModel.mode !== "advisory" && decisionModel.mode !== "active") {
-      throw new Error('config.json decisionModel.mode must be "advisory" or "active".');
-    }
-    if (decisionModel.actions !== undefined) {
-      for (const key of ["rescue", "affiliateVeto", "blanketVeto"] as const) {
-        const value = decisionModel.actions[key];
-        if (value !== undefined && typeof value !== "boolean") {
-          throw new Error(
-            `config.json decisionModel.actions.${key} must be a boolean.`
-          );
-        }
-      }
-    }
-    if (typeof decisionModel.timeoutMs !== "number" || decisionModel.timeoutMs <= 0) {
-      throw new Error("config.json decisionModel.timeoutMs must be a positive number.");
-    }
-    if (
-      decisionModel.maxRetries !== undefined &&
-      (!Number.isInteger(decisionModel.maxRetries) || decisionModel.maxRetries < 0)
-    ) {
-      throw new Error("config.json decisionModel.maxRetries must be a non-negative integer.");
-    }
+    validateDecisionModelConfig(decisionModel, config.openRouterApiKey);
   }
 
   if (config.hunterPacing !== undefined) {
@@ -515,6 +463,76 @@ export function validateTyposquatConfig(typosquat: unknown): void {
     throw new Error(
       "config.json typosquat.maxStaggerSec must be a number >= minStaggerSec."
     );
+  }
+}
+
+export function validateDecisionModelConfig(
+  decisionModel: DecisionModelConfig,
+  openRouterApiKey: unknown
+): void {
+  if (typeof openRouterApiKey !== "string" || openRouterApiKey.trim() === "") {
+    throw new Error(
+      'config.json has decisionModel.enabled but "openRouterApiKey" is missing. ' +
+        "Set it to ${OPENROUTER_API_KEY} and define the env var."
+    );
+  }
+  if (typeof decisionModel.model !== "string" || decisionModel.model.trim() === "") {
+    throw new Error(
+      'config.json has decisionModel.enabled but "decisionModel.model" is missing.'
+    );
+  }
+  if (decisionModel.fallbackModels !== undefined) {
+    if (
+      !Array.isArray(decisionModel.fallbackModels) ||
+      decisionModel.fallbackModels.some(
+        (model) => typeof model !== "string" || model.trim() === ""
+      )
+    ) {
+      throw new Error(
+        "config.json decisionModel.fallbackModels must be an array of non-empty strings."
+      );
+    }
+  }
+  if (
+    typeof decisionModel.strongThreshold !== "number" ||
+    typeof decisionModel.reviewThreshold !== "number" ||
+    decisionModel.strongThreshold <= decisionModel.reviewThreshold
+  ) {
+    throw new Error(
+      "config.json decisionModel thresholds must be numbers and strongThreshold " +
+        "must be greater than reviewThreshold."
+    );
+  }
+  if (
+    decisionModel.negativeThreshold !== undefined &&
+    (typeof decisionModel.negativeThreshold !== "number" ||
+      decisionModel.negativeThreshold >= decisionModel.reviewThreshold)
+  ) {
+    throw new Error(
+      "config.json decisionModel.negativeThreshold must be a number below reviewThreshold."
+    );
+  }
+  if (decisionModel.mode !== "advisory" && decisionModel.mode !== "active") {
+    throw new Error('config.json decisionModel.mode must be "advisory" or "active".');
+  }
+  if (decisionModel.actions !== undefined) {
+    for (const key of ["rescue", "affiliateVeto", "blanketVeto"] as const) {
+      const value = decisionModel.actions[key];
+      if (value !== undefined && typeof value !== "boolean") {
+        throw new Error(
+          `config.json decisionModel.actions.${key} must be a boolean.`
+        );
+      }
+    }
+  }
+  if (typeof decisionModel.timeoutMs !== "number" || decisionModel.timeoutMs <= 0) {
+    throw new Error("config.json decisionModel.timeoutMs must be a positive number.");
+  }
+  if (
+    decisionModel.maxRetries !== undefined &&
+    (!Number.isInteger(decisionModel.maxRetries) || decisionModel.maxRetries < 0)
+  ) {
+    throw new Error("config.json decisionModel.maxRetries must be a non-negative integer.");
   }
 }
 

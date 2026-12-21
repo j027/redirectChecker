@@ -2,6 +2,7 @@ import { Events } from "discord.js";
 import { setTimeout } from "timers/promises";
 import { HUNTER_NAMES, isHunterEnabled, readConfig } from "./config.js";
 import { commands } from "./commands/commands.js";
+import { decisionModelService } from "./services/classification/decisionModelService.js";
 import {
   handleNetcraftIssueButton,
   isNetcraftIssueButton,
@@ -259,6 +260,8 @@ async function main() {
       `WebGL check OK: ${webgl.actualRenderer} | spoofed ${webgl.spoofedVendor} / ${webgl.spoofedRenderer}`
     );
   }
+
+  void decisionModelService.verifyConfiguredModels();
 
   discordClient.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isButton() && isNetcraftIssueButton(interaction.customId)) {

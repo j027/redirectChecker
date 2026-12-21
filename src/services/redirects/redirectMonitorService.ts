@@ -19,6 +19,24 @@ import {
 import { didLeaveStartHost } from "./browserRedirectService.js";
 
 /**
+ * Returns true when an existing non-scam destination should be re-classified
+ * because its previous check recorded a decision-model error and the decision
+ * model service is currently healthy (not in a total outage).
+ */
+export function shouldRetryDestinationAfterDecisionModelError(
+  isScam: boolean | null | undefined,
+  decisionModelError: string | null | undefined,
+  decisionModelHealthy: boolean = true
+): boolean {
+  return (
+    decisionModelHealthy &&
+    isScam === false &&
+    typeof decisionModelError === "string" &&
+    decisionModelError.trim().length > 0
+  );
+}
+
+/**
  * Detects a contradictory "clean" verdict where multiple active browser-lock /
  * worker-bomb signals fired (e.g. fullscreen + keyboardLock + pointerLock)
  * without a strong Drex rejection — typically caused by capturing a screenshot
@@ -140,9 +158,10 @@ async function processRedirectEntry(
 
     // Query using the hostname column. Join the owner so a destination kept
     // alive by a retired (soft-deleted) redirect is reclassified instead of
-    // being silently treated as known.
+    // being silently treated as known. Also retry non-scam rows whose previous
+    // decision-model check errored (once the decision model is healthy again).
     const result = await client.query(
-      `SELECT rd.id, r.deleted_at AS owner_deleted_at
+      `SELECT rd.id, rd.is_scam, rd.decision_model_error, r.deleted_at AS owner_deleted_at
        FROM redirect_destinations rd
        JOIN redirects r ON r.id = rd.redirect_id
        WHERE rd.hostname = $1
@@ -153,8 +172,17 @@ async function processRedirectEntry(
     const existingDestination = result.rows[0];
     const ownerRetired =
       existingDestination != null && existingDestination.owner_deleted_at != null;
+    const drexRetryNeeded =
+      existingDestination != null &&
+      !ownerRetired &&
+      shouldRetryDestinationAfterDecisionModelError(
+        existingDestination.is_scam,
+        existingDestination.decision_model_error,
+        decisionModelService.isHealthy()
+      );
+    const shouldReclassify = ownerRetired || drexRetryNeeded;
 
-    if (existingDestination != null && !ownerRetired) {
+    if (existingDestination != null && !shouldReclassify) {
       // If found and still owned by an active redirect, update the last seen timestamp
       await client.query(
         "UPDATE redirect_destinations SET last_seen = NOW() WHERE id = $1",
@@ -178,6 +206,16 @@ async function processRedirectEntry(
       await logRedirectEvent("existing_destination", `Destination transferred from retired redirect`, sourceUrl, {
         hostname: canonicalDestination, redirect_id: redirectId
       });
+    } else if (drexRetryNeeded) {
+      await logRedirectEvent(
+        "existing_destination",
+        "Retrying destination after previous decision model error",
+        sourceUrl,
+        {
+          hostname: canonicalDestination,
+          previous_error: existingDestination.decision_model_error,
+        }
+      );
     }
 
     // Classify the redirect destination. For session/IP-bound landing pages
@@ -357,8 +395,8 @@ async function processRedirectEntry(
       decision_model_error: classificationResult.decisionModel?.error ?? null
     });
 
-    if (ownerRetired) {
-      // Update the transferred row with the fresh classification
+    if (shouldReclassify) {
+      // Update the existing row with the fresh classification
       await client.query(
         `UPDATE redirect_destinations SET
            destination_url = $2,
@@ -392,9 +430,20 @@ async function processRedirectEntry(
 
       await initTakedownStatusForDestination(existingDestination.id, isScam, client);
 
-      await logRedirectEvent("new_destination", `Destination reactivated: ${effectiveDestination} (${isScam ? "SCAM" : "clean"})`, sourceUrl, {
-        destination: effectiveDestination, hostname: canonicalDestination, is_scam: isScam, confidence: confidenceScore
-      });
+      await logRedirectEvent(
+        "new_destination",
+        ownerRetired
+          ? `Destination reactivated: ${effectiveDestination} (${isScam ? "SCAM" : "clean"})`
+          : `Destination reclassified after decision model error: ${effectiveDestination} (${isScam ? "SCAM" : "clean"})`,
+        sourceUrl,
+        {
+          destination: effectiveDestination,
+          hostname: canonicalDestination,
+          is_scam: isScam,
+          confidence: confidenceScore,
+          retry_reason: ownerRetired ? "owner_retired" : "decision_model_error",
+        }
+      );
 
       if (isScam) {
         await reportScamDestination(

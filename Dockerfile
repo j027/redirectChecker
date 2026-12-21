@@ -19,9 +19,9 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Google Chrome stable, pinned for reproducible builds and verified by checksum.
-ARG CHROME_VERSION=159.0.8154.58-1
-ARG CHROME_SHA256_AMD64=5ab9d93f3a84a2b1d9b5f40ef0561a5f67a242c073988054654f97ba2fa98e9a
-ARG CHROME_SHA256_ARM64=389039a64fe60c60471237676876d146d13d8ff2dc1045bc3beb598ea2b3626e
+ARG CHROME_VERSION=159.0.8154.112-1
+ARG CHROME_SHA256_AMD64=41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84
+ARG CHROME_SHA256_ARM64=532edb79c34742f2c1a474581ac519c0bcb9fa0a9428e69aa581334e52646d5b
 
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \

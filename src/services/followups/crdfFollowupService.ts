@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "timers/promises";
-import { fetch } from "undici";
 import { readConfig } from "../../config.js";
 import pool from "../../dbPool.js";
+import { crdfFetch } from "../reporting/crdfClient.js";
 import {
   asDate,
   createParentFollowup,
@@ -15,7 +15,6 @@ import {
 } from "./followupHelpers.js";
 
 export const CRDF_V2_SUBMISSIONS_URL = "https://threatcenter.crdf.fr/api/v2/submissions";
-const REQUEST_TIMEOUT_MS = 15_000;
 // Default CRDF API key limit is 2 req/min and 200 req/day. Spacing requests by
 // >= 31s keeps both live submissions and background polls safely under 2/min.
 export const CRDF_MIN_SPACING_MS = 31_000;
@@ -479,18 +478,15 @@ export async function pollCrdfFollowup(
 
   noteCrdfRequest(now.getTime());
 
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const combined =
-    signal == null ? timeout : AbortSignal.any([signal, timeout]);
   const url = `${CRDF_V2_SUBMISSIONS_URL}/${encodeURIComponent(detail.submission_ref)}`;
 
-  const response = await fetch(url, {
+  const response = await crdfFetch(url, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${crdfLabsApiKey}`,
       Accept: "application/json",
     },
-    signal: combined,
+    signal,
   });
 
   const text = await response.text();

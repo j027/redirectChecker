@@ -9,10 +9,22 @@ vi.mock("../../../src/dbPool.js", () => ({
 
 vi.mock("undici", () => ({
   fetch: vi.fn(),
+  ProxyAgent: class {
+    proxyUri: string;
+    constructor(proxyUri: string) {
+      this.proxyUri = proxyUri;
+    }
+  },
 }));
 
 vi.mock("../../../src/config.js", () => ({
   readConfig: vi.fn(),
+}));
+
+vi.mock("../../../src/services/browser/userAgentService.js", () => ({
+  userAgentService: {
+    getUserAgent: vi.fn().mockResolvedValue("Mozilla/5.0 TestChrome/159.0.0.0"),
+  },
 }));
 
 import pool from "../../../src/dbPool.js";
@@ -125,6 +137,8 @@ describe("reportToCrdfLabs (API v2)", () => {
     resetCrdfRateLimitState();
     mockReadConfig.mockResolvedValue({
       crdfLabsApiKey: "test-crdf-key",
+      classifierProxy: "http://classifier:8888",
+      hunterProxy: "http://hunter:3128",
     } as any);
     mockQuery.mockResolvedValue({ rows: [{ id: "100" }], rowCount: 1 } as any);
     mockConnect.mockResolvedValue({
@@ -173,7 +187,9 @@ describe("reportToCrdfLabs (API v2)", () => {
     expect(init?.method).toBe("POST");
     const headers = init?.headers as Record<string, string>;
     expect(headers.Authorization).toBe("Bearer test-crdf-key");
+    expect(headers["User-Agent"]).toBe("Mozilla/5.0 TestChrome/159.0.0.0");
     expect(headers["Idempotency-Key"]).toMatch(/^rc-[a-f0-9-]+$/i);
+    expect((init as any)?.dispatcher?.proxyUri).toBe("http://classifier:8888");
     const body = JSON.parse(init?.body as string);
     expect(body).toEqual({ urls: ["https://scam.example/alert"] });
     expect(body.method).toBeUndefined();
@@ -196,6 +212,8 @@ describe("pollCrdfFollowup", () => {
     resetCrdfRateLimitState();
     mockReadConfig.mockResolvedValue({
       crdfLabsApiKey: "test-crdf-key",
+      classifierProxy: "http://classifier:8888",
+      hunterProxy: "http://hunter:3128",
     } as any);
   });
 
@@ -250,6 +268,10 @@ describe("pollCrdfFollowup", () => {
         method: "GET",
         headers: expect.objectContaining({
           Authorization: "Bearer test-crdf-key",
+          "User-Agent": "Mozilla/5.0 TestChrome/159.0.0.0",
+        }),
+        dispatcher: expect.objectContaining({
+          proxyUri: "http://classifier:8888",
         }),
       })
     );

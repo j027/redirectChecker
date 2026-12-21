@@ -24,6 +24,7 @@ import {
 } from '../followups/crdfFollowupService.js';
 import { createScannerFollowup } from '../followups/scannerFollowupService.js';
 import { parseRetryAfterMs } from '../followups/followupHelpers.js';
+import { crdfFetch } from './crdfClient.js';
 import { getWebRiskClient } from './webRiskClientService.js';
 import {
   createReportEvidence,
@@ -709,7 +710,7 @@ export async function reportToCrdfLabs(
       }
 
       const idempotencyKey = `rc-${crypto.randomUUID()}`;
-      const response = await fetch(CRDF_V2_SUBMISSIONS_URL, {
+      const response = await crdfFetch(CRDF_V2_SUBMISSIONS_URL, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

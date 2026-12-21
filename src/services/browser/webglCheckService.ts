@@ -10,7 +10,7 @@ import { WebGLConfig } from "../../utils/webglConfigs.js";
 const SPOOF_TEST_CONFIG: WebGLConfig = {
   vendor: "Google Inc. (NVIDIA)",
   renderer:
-    "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)",
 };
 
 export interface WebGLInfo {

@@ -72,6 +72,7 @@ interface NetcraftSubmissionResponse {
   date?: number;
   state?: string;
   submitter?: { email?: string };
+  tags?: NetcraftTag[];
   classification_log?: NetcraftClassificationLogEntry[];
   is_archived?: boolean | number;
   pending?: boolean | number;
@@ -214,6 +215,40 @@ export function extractTagNames(tags: NetcraftTag[] | undefined): string[] {
     .map((tag) => (typeof tag.name === "string" ? tag.name.toLowerCase() : ""))
     .filter((name) => name.length > 0);
   return [...new Set(names)];
+}
+
+function extractSubmissionTags(payload: unknown): NetcraftTag[] {
+  if (
+    payload != null &&
+    typeof payload === "object" &&
+    "tags" in payload &&
+    Array.isArray((payload as { tags?: unknown }).tags)
+  ) {
+    return (payload as { tags: NetcraftTag[] }).tags;
+  }
+  return [];
+}
+
+function mergeNetcraftTags(
+  urlTags: NetcraftTag[] | undefined,
+  submissionTags: NetcraftTag[] | undefined
+): NetcraftTag[] {
+  const merged: NetcraftTag[] = [];
+  const seenNames = new Set<string>();
+
+  for (const tag of [...(urlTags ?? []), ...(submissionTags ?? [])]) {
+    const normalizedName =
+      typeof tag.name === "string" ? tag.name.toLowerCase() : null;
+    if (normalizedName != null && normalizedName.length > 0) {
+      if (seenNames.has(normalizedName)) {
+        continue;
+      }
+      seenNames.add(normalizedName);
+    }
+    merged.push(tag);
+  }
+
+  return merged;
 }
 
 function normalizeUrlForMatch(value: string): string {
@@ -607,22 +642,6 @@ export async function pollNetcraftFollowup(
   const now = new Date();
   let submission: NetcraftSubmissionResponse | null = null;
 
-  if (followup.check_count === 0) {
-    const submissionResponse = await fetchNetcraftJson<NetcraftSubmissionResponse>(
-      `${NETCRAFT_API_BASE}/submission/${detail.submission_uuid}`,
-      signal
-    );
-    if (submissionResponse.ok) {
-      submission = submissionResponse.data;
-    } else if (submissionResponse.status === 429) {
-      return {
-        ok: false,
-        retryAfterMs: submissionResponse.retryAfterMs,
-        error: "submission_rate_limited",
-      };
-    }
-  }
-
   const urlsResponse = await fetchNetcraftJson<NetcraftSubmissionUrlsResponse>(
     `${NETCRAFT_API_BASE}/submission/${detail.submission_uuid}/urls`,
     signal
@@ -682,8 +701,66 @@ export async function pollNetcraftFollowup(
     return { ok: false, error: "reported_url_not_found_in_submission" };
   }
 
-  const tagNames = extractTagNames(record.tags);
+  const urlState = record.url_state ?? detail.url_state;
+  const cachedSubmissionTags = extractSubmissionTags(
+    detail.last_submission_payload
+  );
+  const existingHasTakedownsTag =
+    detail.tag_names.includes("has_takedowns") ||
+    extractTagNames(cachedSubmissionTags).includes("has_takedowns");
+  const existingHasTakedown =
+    existingHasTakedownsTag ||
+    detail.takedown_url_id != null ||
+    detail.takedown_link != null ||
+    detail.incident_report_url != null ||
+    (detail.takedown_state != null &&
+      detail.takedown_state.toLowerCase() !== "not injected");
+  const submissionStillProcessing =
+    detail.submission_state == null ||
+    detail.submission_state.toLowerCase() === "processing";
+  const urlIsActionable =
+    urlState != null &&
+    ["malicious", "suspicious"].includes(urlState.toLowerCase());
+  const shouldFetchSubmission =
+    followup.check_count === 0 ||
+    detail.last_submission_payload == null ||
+    submissionStillProcessing ||
+    (urlIsActionable && !existingHasTakedown);
+
+  if (shouldFetchSubmission) {
+    try {
+      const submissionResponse =
+        await fetchNetcraftJson<NetcraftSubmissionResponse>(
+          `${NETCRAFT_API_BASE}/submission/${detail.submission_uuid}`,
+          signal
+        );
+      if (submissionResponse.ok) {
+        submission = submissionResponse.data;
+      } else {
+        console.warn(
+          `[netcraft] Secondary submission fetch for ${detail.submission_uuid} returned HTTP ${submissionResponse.status}; keeping URL poll update`
+        );
+      }
+    } catch (error) {
+      console.warn(
+        `[netcraft] Secondary submission fetch for ${detail.submission_uuid} failed (${error instanceof Error ? error.message : String(error)}); keeping URL poll update`
+      );
+    }
+  }
+
+  const submissionTags =
+    submission != null ? (submission.tags ?? []) : cachedSubmissionTags;
+  const mergedTags = mergeNetcraftTags(record.tags, submissionTags);
+  const tagNames = extractTagNames(mergedTags);
+  if (
+    submission == null &&
+    existingHasTakedownsTag &&
+    !tagNames.includes("has_takedowns")
+  ) {
+    tagNames.push("has_takedowns");
+  }
   const credited = tagNames.includes("credited");
+  const hasTakedownsTag = tagNames.includes("has_takedowns");
   const timing = deriveNetcraftTiming(
     record.classification_log,
     followup.reported_at,
@@ -696,15 +773,20 @@ export async function pollNetcraftFollowup(
       ? new Date(submission.date * 1000)
       : null;
   const submissionState = submission?.state ?? detail.submission_state;
-  const submissionStateAt =
-    timing.firstMaliciousAt ?? timing.firstSuspiciousAt ?? now;
-  const urlState = record.url_state ?? detail.url_state;
   const urlStateAt = timing.firstMaliciousAt ?? timing.firstSuspiciousAt ?? now;
 
-  const takedownState = record.url_takedown_state ?? detail.takedown_state;
+  const takedownState =
+    record.url_takedown_state ??
+    (detail.takedown_state != null &&
+    detail.takedown_state.toLowerCase() !== "not injected"
+      ? detail.takedown_state
+      : hasTakedownsTag
+        ? "has takedowns"
+        : detail.takedown_state);
   const takedownUrlId =
     record.takedown_url_id != null ? String(record.takedown_url_id) : null;
   const hasTakedown =
+    hasTakedownsTag ||
     takedownUrlId != null ||
     record.takedown_link != null ||
     record.incident_report_url != null ||
@@ -733,7 +815,7 @@ export async function pollNetcraftFollowup(
     alreadyFlaggedAt: timing.alreadyFlaggedAt,
     credited: detail.credited || credited,
     creditedAt: detail.credited_at ?? (credited ? now : null),
-    providerTags: record.tags ?? [],
+    providerTags: mergedTags,
     tagNames,
     urlClassificationReason: record.url_classification_reason ?? null,
     takedownState,

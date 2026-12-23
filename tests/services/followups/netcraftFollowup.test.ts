@@ -150,14 +150,10 @@ describe("netcraft follow-up helpers", () => {
 });
 
 describe("pollNetcraftFollowup", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+  const reportedAt = new Date("2026-11-01T00:00:00Z");
 
-  it("records credit and takedown state from the URL payload", async () => {
-    const reportedAt = new Date("2026-11-01T00:00:00Z");
-    const maliciousAt = new Date("2026-11-01T00:42:00Z");
-    const detail = {
+  function makeDetail(overrides: Record<string, unknown> = {}) {
+    return {
       followup_id: 1,
       submission_uuid: "submission-1",
       submitter_email: null,
@@ -186,17 +182,50 @@ describe("pollNetcraftFollowup", () => {
       takedown_time_source: null,
       last_submission_payload: null,
       last_url_payload: null,
+      ...overrides,
     };
+  }
+
+  function makeFollowup(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 1,
+      report_submission_id: 10,
+      channel: "netcraft",
+      origin: "redirect_checker",
+      url: "https://scam.example/",
+      status: "active",
+      reported_at: reportedAt,
+      expires_at: new Date("2026-11-08T00:00:00Z"),
+      next_check_at: reportedAt,
+      check_count: 1,
+      consecutive_errors: 0,
+      ...overrides,
+    };
+  }
+
+  function mockJsonResponse(body: unknown, status = 200) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(),
+      text: async () => JSON.stringify(body),
+    } as any;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("records credit and takedown state from the URL payload", async () => {
+    const maliciousAt = new Date("2026-11-01T00:42:00Z");
+    const detail = makeDetail();
 
     mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
     mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
 
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      text: async () =>
-        JSON.stringify({
+    mockFetch
+      .mockResolvedValueOnce(
+        mockJsonResponse({
           urls: [
             {
               url: "https://scam.example/",
@@ -215,25 +244,16 @@ describe("pollNetcraftFollowup", () => {
               incident_report_url: "https://incident.example/123",
             },
           ],
-        }),
-    } as any);
+        })
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          state: "malicious",
+          tags: [],
+        })
+      );
 
-    const result = await pollNetcraftFollowup(
-      {
-        id: 1,
-        report_submission_id: 10,
-        channel: "netcraft",
-        origin: "redirect_checker",
-        url: "https://scam.example/",
-        status: "active",
-        reported_at: reportedAt,
-        expires_at: new Date("2026-11-08T00:00:00Z"),
-        next_check_at: reportedAt,
-        check_count: 1,
-        consecutive_errors: 0,
-      },
-      undefined
-    );
+    const result = await pollNetcraftFollowup(makeFollowup(), undefined);
 
     expect(result.ok).toBe(true);
 
@@ -246,5 +266,215 @@ describe("pollNetcraftFollowup", () => {
     expect(params[14]).toEqual(["credited", "phishing"]);
     expect(params[16]).toBe("in progress");
     expect(params[18]).toBe("123");
+  });
+
+  it("re-polls submission metadata and records public has_takedowns tag", async () => {
+    const maliciousAt = new Date("2026-11-01T02:00:00Z");
+    const detail = makeDetail({
+      submission_state: "processing",
+      url_state: "processing",
+      last_submission_payload: { state: "processing", tags: [] },
+    });
+
+    mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
+
+    mockFetch
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          urls: [
+            {
+              url: "https://scam.example/",
+              url_state: "malicious",
+              tags: [{ name: "credited", description: "Awarded credit." }],
+              classification_log: [
+                {
+                  date: Math.floor(maliciousAt.getTime() / 1000),
+                  from_state: "processing",
+                  to_state: "malicious",
+                },
+              ],
+            },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          state: "malicious",
+          tags: [
+            {
+              name: "has_takedowns",
+              display_name: "has takedowns",
+              description: "This submission has takedowns",
+            },
+          ],
+        })
+      );
+
+    const result = await pollNetcraftFollowup(
+      makeFollowup({ check_count: 15 }),
+      undefined
+    );
+
+    expect(result.ok).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(String(mockFetch.mock.calls[0][0])).toContain("/submission/submission-1/urls");
+    expect(String(mockFetch.mock.calls[1][0])).toMatch(/\/submission\/submission-1$/);
+
+    const update = mockQuery.mock.calls.find(([sql]) =>
+      String(sql).includes("UPDATE netcraft_report_followups")
+    );
+    const params = update?.[1] as unknown[];
+    expect(params[3]).toBe("malicious");
+    expect(params[11]).toBe(true);
+    expect(params[14]).toEqual(["credited", "has_takedowns"]);
+    expect(params[16]).toBe("has takedowns");
+    expect(params[21]).toBeInstanceOf(Date);
+
+    const takedownEvent = mockQuery.mock.calls.find(
+      ([sql, p]) =>
+        String(sql).includes("INSERT INTO report_followup_events") &&
+        (p as unknown[])?.[2] === "takedown_state"
+    );
+    expect(takedownEvent).toBeDefined();
+    expect((takedownEvent?.[1] as unknown[])[4]).toBe("has takedowns");
+  });
+
+  it("skips secondary submission fetch once terminal and takedown recorded while preserving has_takedowns", async () => {
+    const seenAt = new Date("2026-11-01T02:15:00Z");
+    const detail = makeDetail({
+      submission_state: "malicious",
+      url_state: "malicious",
+      credited: true,
+      tag_names: ["credited", "has_takedowns"],
+      takedown_state: "has takedowns",
+      first_takedown_seen_at: seenAt,
+      last_submission_payload: {
+        state: "malicious",
+        tags: [{ name: "has_takedowns", display_name: "has takedowns" }],
+      },
+    });
+
+    mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
+
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse({
+        urls: [
+          {
+            url: "https://scam.example/",
+            url_state: "malicious",
+            tags: [{ name: "credited" }],
+          },
+        ],
+      })
+    );
+
+    const result = await pollNetcraftFollowup(
+      makeFollowup({ check_count: 20 }),
+      undefined
+    );
+
+    expect(result.ok).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    const update = mockQuery.mock.calls.find(([sql]) =>
+      String(sql).includes("UPDATE netcraft_report_followups")
+    );
+    const params = update?.[1] as unknown[];
+    expect(params[14]).toEqual(["credited", "has_takedowns"]);
+    expect(params[16]).toBe("has takedowns");
+    expect(params[21]).toEqual(seenAt);
+  });
+
+  it("preserves URL classification update if secondary submission fetch returns 429", async () => {
+    const maliciousAt = new Date("2026-11-01T01:00:00Z");
+    const detail = makeDetail({
+      submission_state: "processing",
+      url_state: "processing",
+      last_submission_payload: { state: "processing", tags: [] },
+    });
+
+    mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
+
+    mockFetch
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          urls: [
+            {
+              url: "https://scam.example/",
+              url_state: "malicious",
+              tags: [{ name: "credited" }],
+              classification_log: [
+                {
+                  date: Math.floor(maliciousAt.getTime() / 1000),
+                  from_state: "processing",
+                  to_state: "malicious",
+                },
+              ],
+            },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(mockJsonResponse({ error: "rate limited" }, 429));
+
+    const result = await pollNetcraftFollowup(
+      makeFollowup({ check_count: 5 }),
+      undefined
+    );
+
+    expect(result.ok).toBe(true);
+    const update = mockQuery.mock.calls.find(([sql]) =>
+      String(sql).includes("UPDATE netcraft_report_followups")
+    );
+    const params = update?.[1] as unknown[];
+    expect(params[3]).toBe("processing");
+    expect(params[5]).toBe("malicious");
+    expect(params[11]).toBe(true);
+  });
+
+  it("updates submission_state to no threats without setting takedown state", async () => {
+    const detail = makeDetail({
+      submission_state: "processing",
+      url_state: "processing",
+      last_submission_payload: { state: "processing", tags: [] },
+    });
+
+    mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
+
+    mockFetch
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          urls: [
+            {
+              url: "https://scam.example/",
+              url_state: "no threats",
+              tags: [],
+            },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          state: "no threats",
+          tags: [],
+        })
+      );
+
+    const result = await pollNetcraftFollowup(
+      makeFollowup({ check_count: 4 }),
+      undefined
+    );
+
+    expect(result.ok).toBe(true);
+    const update = mockQuery.mock.calls.find(([sql]) =>
+      String(sql).includes("UPDATE netcraft_report_followups")
+    );
+    const params = update?.[1] as unknown[];
+    expect(params[3]).toBe("no threats");
+    expect(params[16]).toBeNull();
+    expect(params[21]).toBeNull();
   });
 });

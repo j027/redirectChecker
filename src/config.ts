@@ -148,6 +148,44 @@ export function resolveWebPushConfig(
   };
 }
 
+export interface ChromeUnsafeSiteReportConfig {
+  /** Enable/disable reporting via Chrome's built-in "Report an unsafe site" menu. Default: true. */
+  enabled?: boolean;
+  /** Persistent Chrome profile directory used by the reporter. Default: "data/chrome-unsafe-site-profile". */
+  profileDir?: string;
+  /** Use Enhanced Safe Browsing instead of Standard Safe Browsing. Default: false. */
+  enhancedProtection?: boolean;
+}
+
+export interface ResolvedChromeUnsafeSiteReportConfig {
+  enabled: boolean;
+  profileDir: string;
+  enhancedProtection: boolean;
+}
+
+export const DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG: ResolvedChromeUnsafeSiteReportConfig =
+  {
+    enabled: true,
+    profileDir: "data/chrome-unsafe-site-profile",
+    enhancedProtection: false,
+  };
+
+export function resolveChromeUnsafeSiteReportConfig(
+  config?: ChromeUnsafeSiteReportConfig
+): ResolvedChromeUnsafeSiteReportConfig {
+  return {
+    enabled:
+      config?.enabled ?? DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG.enabled,
+    profileDir:
+      typeof config?.profileDir === "string" && config.profileDir.trim() !== ""
+        ? config.profileDir.trim()
+        : DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG.profileDir,
+    enhancedProtection:
+      config?.enhancedProtection ??
+      DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG.enhancedProtection,
+  };
+}
+
 export interface DecisionModelActions {
   /** Allow a strong target verdict to rescue a non-scam page. */
   rescue?: boolean;
@@ -264,6 +302,10 @@ export type Config = {
    * Optional batching and stagger settings for the typosquat hunter.
    */
   typosquat?: TyposquatConfig;
+  /**
+   * Optional settings for reporting via Chrome's built-in "Report an unsafe site" menu.
+   */
+  chromeUnsafeSiteReport?: ChromeUnsafeSiteReportConfig;
   /** URL to GET to trigger hunter proxy IP rotation (optional) */
   hunterProxyRotationUrl?: string;
   // MSRC abuse reporting
@@ -407,7 +449,40 @@ export async function readConfig(): Promise<Config> {
     validateTyposquatConfig(config.typosquat);
   }
 
+  if (config.chromeUnsafeSiteReport !== undefined) {
+    validateChromeUnsafeSiteReportConfig(config.chromeUnsafeSiteReport);
+  }
+
   return config;
+}
+
+export function validateChromeUnsafeSiteReportConfig(value: unknown): void {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("config.json chromeUnsafeSiteReport must be an object.");
+  }
+
+  const obj = value as Record<string, unknown>;
+  if (obj.enabled !== undefined && typeof obj.enabled !== "boolean") {
+    throw new Error(
+      "config.json chromeUnsafeSiteReport.enabled must be a boolean."
+    );
+  }
+  if (
+    obj.profileDir !== undefined &&
+    (typeof obj.profileDir !== "string" || obj.profileDir.trim() === "")
+  ) {
+    throw new Error(
+      "config.json chromeUnsafeSiteReport.profileDir must be a non-empty string."
+    );
+  }
+  if (
+    obj.enhancedProtection !== undefined &&
+    typeof obj.enhancedProtection !== "boolean"
+  ) {
+    throw new Error(
+      "config.json chromeUnsafeSiteReport.enhancedProtection must be a boolean."
+    );
+  }
 }
 
 export function validateTyposquatConfig(typosquat: unknown): void {

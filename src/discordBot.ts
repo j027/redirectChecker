@@ -29,6 +29,7 @@ import {
   stopMsrcRetrySweep
 } from "./services/core/schedulerService.js";
 import { browserReportService } from "./services/reporting/browserReportService.js";
+import { chromeUnsafeSiteReportService } from "./services/reporting/chromeUnsafeSiteReportService.js";
 import { browserRedirectService} from "./services/redirects/browserRedirectService.js";
 import { aiClassifierService } from "./services/classification/aiClassifierService.js";
 import { hunterService } from "./services/hunters/hunterService.js";
@@ -110,6 +111,8 @@ async function initializeServices() {
   await aiClassifierService.init();
   await browserReportService.init();
   await browserReportService.reconcileQueuedReports();
+  await chromeUnsafeSiteReportService.init();
+  await chromeUnsafeSiteReportService.reconcileQueuedReports();
   await browserRedirectService.init();
   await hunterService.init(false, enabledHunters);
   await initializeGoogleWebRiskClient();
@@ -142,6 +145,7 @@ async function shutdownServices() {
   const closes = [];
   closes.push(aiClassifierService.close());
   closes.push(browserReportService.close());
+  closes.push(chromeUnsafeSiteReportService.close());
   closes.push(browserRedirectService.close());
   closes.push(hunterService.close());
   closes.push(webPushInboxService.stop());

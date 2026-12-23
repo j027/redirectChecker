@@ -5,6 +5,7 @@ import { webPushInboxService } from "../hunters/webPushInboxService.js";
 import { pruneOldRedirects } from "../redirects/redirectPruningService.js";
 import { browserRedirectService } from "../redirects/browserRedirectService.js";
 import { browserReportService } from "../reporting/browserReportService.js";
+import { chromeUnsafeSiteReportService } from "../reporting/chromeUnsafeSiteReportService.js";
 import { logHunterEvent, pruneHunterEvents, HunterType } from "../logging/hunterEventLogger.js";
 import { pruneRedirectEvents } from "../logging/redirectEventLogger.js";
 import { logProxyEvent, pruneProxyEvents } from "../logging/proxyEventLogger.js";
@@ -137,6 +138,7 @@ async function rotateHunterProxyIp(reason: string): Promise<void> {
   // before the proxy rotates, otherwise requests are cut mid-flight.
   await Promise.all([
     browserReportService.pauseForRotation(),
+    chromeUnsafeSiteReportService.pauseForRotation(),
     webPushInboxService.pauseForRotation(),
   ]);
 
@@ -156,6 +158,7 @@ async function rotateHunterProxyIp(reason: string): Promise<void> {
     await logProxyEvent("error", `Proxy rotation failed: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
     browserReportService.resume();
+    chromeUnsafeSiteReportService.resume();
     webPushInboxService.resume();
   }
 }

@@ -389,7 +389,7 @@ SELECT
     rd.destination_url,
     fr.channel,
     CASE
-        WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+        WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'safe_browsing_chrome', 'web_risk')
             THEN 'safe_browsing'
         ELSE fr.channel
     END AS channel_group,
@@ -399,6 +399,7 @@ SELECT
     CASE fr.channel
         WHEN 'safe_browsing_crx' THEN ts.safebrowsing_flagged_at
         WHEN 'safe_browsing_web_form' THEN ts.safebrowsing_flagged_at
+        WHEN 'safe_browsing_chrome' THEN ts.safebrowsing_flagged_at
         WHEN 'web_risk' THEN ts.safebrowsing_flagged_at
         WHEN 'netcraft' THEN ts.netcraft_flagged_at
         WHEN 'smartscreen' THEN ts.smartscreen_flagged_at
@@ -408,7 +409,7 @@ SELECT
             CASE WHEN ts.host_status_provider IN ('azurefd', 'azurestaticapps') THEN ts.host_status_at END
     END AS action_at,
     CASE
-        WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+        WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'safe_browsing_chrome', 'web_risk')
             THEN 'safebrowsing_flag'
         WHEN fr.channel = 'netcraft' THEN 'netcraft_flag'
         WHEN fr.channel = 'smartscreen' THEN 'smartscreen_flag'

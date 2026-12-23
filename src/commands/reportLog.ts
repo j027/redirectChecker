@@ -16,6 +16,7 @@ const CHANNELS = [
   "metadefender",
   "smartscreen",
   "safe_browsing_web_form",
+  "safe_browsing_chrome",
   "checkphish",
   "hybrid_analysis",
   "crdf",

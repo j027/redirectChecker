@@ -74,19 +74,19 @@ export const reportStatsCommand: CommandDefinition = {
            actions AS (
              SELECT
                CASE
-                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'safe_browsing_chrome', 'web_risk')
                    THEN 'safe_browsing'
                  ELSE fr.channel
                END AS channel_group,
                CASE
-                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'safe_browsing_chrome', 'web_risk')
                    THEN 'safebrowsing_flag'
                  WHEN fr.channel = 'netcraft' THEN 'netcraft_flag'
                  WHEN fr.channel = 'smartscreen' THEN 'smartscreen_flag'
                  WHEN fr.channel IN ('xarf', 'msrc') THEN 'host_suspension'
                END AS action_kind,
                CASE
-                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'web_risk')
+                 WHEN fr.channel IN ('safe_browsing_crx', 'safe_browsing_web_form', 'safe_browsing_chrome', 'web_risk')
                    THEN ts.safebrowsing_flagged_at
                  WHEN fr.channel = 'netcraft' THEN ts.netcraft_flagged_at
                  WHEN fr.channel = 'smartscreen' THEN ts.smartscreen_flagged_at

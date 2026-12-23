@@ -37,8 +37,15 @@ RUN ARCH=$(dpkg --print-architecture) && \
     rm -f "./${CHROME_DEB}" && \
     rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /etc/opt/chrome/policies/managed && \
-    printf '%s' '{"SafeBrowsingEnabled": false}' > /etc/opt/chrome/policies/managed/safe_browsing.json
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends xdotool && \
+    rm -rf /var/lib/apt/lists/*
+
+# Recommended (default, overridable) policy keeps Safe Browsing off for
+# ephemeral hunter/classifier browsers while letting the dedicated
+# Chrome unsafe-site reporter profile opt in via its own Preferences.
+RUN mkdir -p /etc/opt/chrome/policies/recommended && \
+    printf '%s' '{"SafeBrowsingEnabled": false}' > /etc/opt/chrome/policies/recommended/safe_browsing.json
 
 COPY docker/entrypoint.sh /app/docker/entrypoint.sh
 

@@ -6,6 +6,7 @@ import { discordClient } from "../../discordClient.js";
 import { TextChannel, EmbedBuilder } from "discord.js";
 import { userAgentService } from "../browser/userAgentService.js";
 import { browserReportService } from "./browserReportService.js";
+import { chromeUnsafeSiteReportService } from "./chromeUnsafeSiteReportService.js";
 import pool from "../../dbPool.js";
 import { DetectedSignals } from '../classification/signalService.js';
 import { formatSignals, formatConfidence, SignalData } from '../../utils/discordFormatting.js';
@@ -1154,6 +1155,7 @@ export async function reportSite(
     buildSafeBrowsingReportDetails(urlscanUuid, options?.signals, options?.confidenceScore),
     enrichedContext
   ));
+  reports.push(chromeUnsafeSiteReportService.enqueueReport(site, enrichedContext));
   reports.push(reportToCheckPhish(site, enrichedContext));
   reports.push(reportToHybridAnalysis(site, enrichedContext));
   reports.push(reportToCrdfLabs(site, enrichedContext));

@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG,
   DEFAULT_TYPOSQUAT_CONFIG,
   DEFAULT_WEBPUSH_CONFIG,
   HUNTER_NAMES,
   isHunterEnabled,
+  resolveChromeUnsafeSiteReportConfig,
   resolveTyposquatConfig,
   resolveWebPushConfig,
+  validateChromeUnsafeSiteReportConfig,
   validateDecisionModelConfig,
   validateTyposquatConfig,
   validateWebPushConfig,
@@ -163,5 +166,51 @@ describe("decisionModel fallbackModels config validation", () => {
         "test-key"
       )
     ).toThrow(/fallbackModels/);
+  });
+});
+
+describe("chromeUnsafeSiteReport config", () => {
+  it("resolves defaults when omitted", () => {
+    expect(resolveChromeUnsafeSiteReportConfig(undefined)).toEqual(
+      DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG
+    );
+    expect(
+      resolveChromeUnsafeSiteReportConfig({
+        enabled: false,
+        profileDir: "  data/custom-sb-profile  ",
+        enhancedProtection: true,
+      })
+    ).toEqual({
+      enabled: false,
+      profileDir: "data/custom-sb-profile",
+      enhancedProtection: true,
+    });
+  });
+
+  it("validates chromeUnsafeSiteReport fields", () => {
+    expect(() =>
+      validateChromeUnsafeSiteReportConfig({
+        enabled: true,
+        profileDir: "data/chrome-unsafe-site-profile",
+        enhancedProtection: false,
+      })
+    ).not.toThrow();
+
+    expect(() => validateChromeUnsafeSiteReportConfig(null)).toThrow(
+      /must be an object/
+    );
+    expect(() =>
+      validateChromeUnsafeSiteReportConfig({
+        enabled: "yes" as unknown as boolean,
+      })
+    ).toThrow(/enabled/);
+    expect(() =>
+      validateChromeUnsafeSiteReportConfig({ profileDir: "   " })
+    ).toThrow(/profileDir/);
+    expect(() =>
+      validateChromeUnsafeSiteReportConfig({
+        enhancedProtection: 1 as unknown as boolean,
+      })
+    ).toThrow(/enhancedProtection/);
   });
 });

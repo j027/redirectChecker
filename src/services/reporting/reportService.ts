@@ -512,12 +512,16 @@ async function reportToCheckPhish(
 
 interface HybridAnalysisResponse {
   job_id: string;
-  submission_id: string;
-  environment_id: number;
-  sha256: string;
+  submission_id?: string;
+  environment_id?: number;
+  sha256?: string;
+  message?: string;
 }
 
-async function reportToHybridAnalysis(
+export const HYBRID_ANALYSIS_SUBMIT_URL =
+  "https://hybrid-analysis.com/api/v2/submit/url";
+
+export async function reportToHybridAnalysis(
   site: string,
   context?: ReportContext
 ): Promise<ReportOutcome> {
@@ -526,23 +530,28 @@ async function reportToHybridAnalysis(
     async () => {
       const { hybridAnalysisApiKey } = await readConfig();
 
+      if (!hybridAnalysisApiKey?.trim()) {
+        return { status: "skipped", metadata: { reason: "not_configured" } };
+      }
+
       // fail hard if the user agent is not available - this ensures this is properly fixed
       const userAgent = await userAgentService.getUserAgent();
       if (userAgent == null) {
         throw new Error("Failed to get user agent");
       }
-      
-      const response = await fetch("https://www.hybrid-analysis.com/api/v2/submit/url", {
+
+      const response = await fetch(HYBRID_ANALYSIS_SUBMIT_URL, {
         method: "POST",
         headers: {
           "api-key": hybridAnalysisApiKey,
           "User-Agent": userAgent,
-          "Content-Type": "application/x-www-form-urlencoded"
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded",
         },
         body: new URLSearchParams({
           url: site,
-          environment_id: "140" // win11 64bit
-        })
+          environment_id: "140", // win11 64bit
+        }),
       });
       const text = await readResponseSnippet(response);
       const data = parseJson<HybridAnalysisResponse>(text);
@@ -552,7 +561,7 @@ async function reportToHybridAnalysis(
           status: "error",
           httpStatus: response.status,
           responseSnippet: text,
-          errorMessage: `HTTP ${response.status}`,
+          errorMessage: data?.message ?? `HTTP ${response.status}`,
         };
       }
 

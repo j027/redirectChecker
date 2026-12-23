@@ -1,5 +1,6 @@
 import { execFile } from "child_process";
 import { promises as fs } from "fs";
+import os from "os";
 import path from "path";
 import { setTimeout as delay } from "timers/promises";
 import { promisify } from "util";
@@ -48,16 +49,7 @@ const DIALOG_READY_TIMEOUT_MS = 8_000;
 const DIALOG_SCREENSHOT_WAIT_MS = 4_000;
 const DIALOG_SEND_CLOSE_TIMEOUT_MS = 35_000;
 const CSD_PING_WAIT_TIMEOUT_MS = 5_000;
-
-/**
- * Number of `Up` presses from the bottom of Chrome's Linux Overflow menu (⋮)
- * to reach the `Help` submenu:
- * - `5` when enterprise/recommended policies add the 2 managed footer items
- *   ("Managed by your organization" + "Chrome Enterprise release notes") below Exit.
- * - `3` when no managed footer items are shown (Exit -> Settings -> Help).
- * - `4` fallback if only one managed footer item is shown.
- */
-const HELP_MENU_UP_COUNTS = [5, 3, 4] as const;
+const AT_SPI_MENU_ATTEMPTS = 2;
 
 const STALE_PROFILE_FILES = [
   "SingletonLock",
@@ -116,16 +108,16 @@ export function buildChromeUnsafeSiteLaunchConfig(
     "--disable-search-engine-choice-screen",
     "--disable-session-crashed-bubble",
     "--disable-blink-features=AutomationControlled",
+    "--force-renderer-accessibility",
     "--enable-features=ReportUnsafeSite,CDPScreenshotNewSurface,OptimizationTargetPrediction:fetch_startup_delay_ms/1000/fetch_random_min_delay_secs/1/fetch_random_max_delay_secs/2",
   ];
 
   let resolvedProxy: ChromeUnsafeSiteLaunchConfig["proxy"] | undefined;
   if (proxy?.server) {
     const cleanServer = proxy.server.replace(/\/+$/, "");
-    const bypassEntries = [...SAFE_BROWSING_GOOGLE_PROXY_BYPASS, "<-loopback>"];
     args.push(
       `--proxy-server=${cleanServer}`,
-      `--proxy-bypass-list=${bypassEntries.join(";")}`
+      `--proxy-bypass-list=${SAFE_BROWSING_GOOGLE_PROXY_BYPASS.join(";")}`
     );
     resolvedProxy = {
       ...proxy,
@@ -742,15 +734,178 @@ class LoopbackCdpClient {
   }
 }
 
-export interface XdotoolRunner {
-  findMainBrowserPid(profileDir: string): Promise<number | null>;
-  getVisibleWindows(pid: number): Promise<string[]>;
-  activateWindow(windowId: string): Promise<void>;
-  focusToolbar(windowId: string): Promise<void>;
-  sendKey(key: string): Promise<void>;
+/**
+ * Builds the isolated X11 + AT-SPI environment for the Chrome unsafe-site
+ * reporter browser and its AT-SPI helper. Defaults to the container's private
+ * `:99` display so concurrent hunter browsers on `:0` cannot steal focus, and
+ * keeps `ACCESSIBILITY_ENABLED=1` scoped exclusively to this reporter browser.
+ */
+export function buildChromeUnsafeSiteEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir()
+): NodeJS.ProcessEnv {
+  const display =
+    baseEnv.CHROME_UNSAFE_SITE_DISPLAY?.trim() || ":99";
+  const displayNum = display.replace(/^:/, "").split(".")[0] || "99";
+  const atSpiBusAddress =
+    baseEnv.AT_SPI_BUS_ADDRESS?.trim() ||
+    `unix:path=${path.join(homeDir, ".cache", "at-spi", `bus_${displayNum}`)}`;
+
+  return {
+    ...baseEnv,
+    DISPLAY: display,
+    ACCESSIBILITY_ENABLED: "1",
+    AT_SPI_BUS_ADDRESS: atSpiBusAddress,
+  };
 }
 
-const defaultXdotoolRunner: XdotoolRunner = {
+/**
+ * Python AT-SPI helper that locates our exact Chrome browser instance by PID
+ * in the Linux accessibility tree and activates:
+ *   Chrome (Overflow menu) -> Help -> Report an unsafe site…
+ * by accessible name — avoiding brittle arrow-key counts, pixel coordinates,
+ * and webpage `onkeydown` traps.
+ */
+export const AT_SPI_OPEN_MENU_SCRIPT = `
+import sys
+import time
+import pyatspi
+
+target_pid = int(sys.argv[1])
+desktop = pyatspi.Registry.getDesktop(0)
+
+def find_app():
+    for i in range(desktop.childCount):
+        app = desktop.getChildAtIndex(i)
+        if not app:
+            continue
+        try:
+            if app.get_process_id() == target_pid:
+                return app
+        except Exception:
+            continue
+    return None
+
+def find_node(root, predicate, max_depth=14, reverse_children=False):
+    stack = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if node is None or depth > max_depth:
+            continue
+        try:
+            if predicate(node):
+                return node
+            role = node.getRoleName()
+            # Skip webpage DOM / scrollable content subtrees so traversal stays
+            # fast and confined to Chrome's native toolbar & menu Views.
+            if role in ("document web", "document frame", "scroll pane"):
+                continue
+            indices = range(node.childCount) if reverse_children else range(node.childCount - 1, -1, -1)
+            for i in indices:
+                stack.append((node.getChildAtIndex(i), depth + 1))
+        except Exception:
+            continue
+    return None
+
+def invoke_node(node):
+    action = node.queryAction()
+    names = [action.getName(i) for i in range(action.nActions)]
+    lower = [n.lower() for n in names]
+    # Standard Views menu buttons/items expose 'open' or 'select' which work
+    # directly via AT-SPI. In Chrome's redesigned footer menu, 'Help' is a
+    # compact button exposing only 'press', which needs a real mouse click at
+    # its AT-SPI bounding box center to open the submenu.
+    for preferred in ("open", "select"):
+        if preferred in lower:
+            action.doAction(lower.index(preferred))
+            return preferred
+    try:
+        ext = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+        if ext.width > 0 and ext.height > 0:
+            cx = ext.x + ext.width // 2
+            cy = ext.y + ext.height // 2
+            pyatspi.Registry.generateMouseEvent(cx, cy, "abs")
+            time.sleep(0.05)
+            pyatspi.Registry.generateMouseEvent(cx, cy, "b1c")
+            return f"click({cx},{cy})"
+    except Exception:
+        pass
+    if action.nActions > 0:
+        action.doAction(0)
+        return names[0]
+    raise RuntimeError(f"No AT-SPI action available on {node.getRoleName()} '{node.name}'")
+
+app = None
+for _ in range(30):
+    app = find_app()
+    if app is not None:
+        break
+    time.sleep(0.1)
+
+if app is None:
+    raise SystemExit(f"Chrome PID {target_pid} not found in AT-SPI desktop registry")
+
+menu_btn = None
+for _ in range(25):
+    menu_btn = find_node(
+        app,
+        lambda n: n.getRoleName() in ("push button", "menu button", "toggle button")
+        and (n.name == "Chrome" or "customize and control" in (n.name or "").lower()),
+    )
+    if menu_btn is not None:
+        break
+    time.sleep(0.1)
+
+if menu_btn is None:
+    raise SystemExit("Chrome overflow menu button not found in AT-SPI tree")
+
+invoke_node(menu_btn)
+time.sleep(0.2)
+
+help_item = None
+for _ in range(25):
+    # Popup menus appear at the end of app's children; scan newest-first.
+    help_item = find_node(
+        app,
+        lambda n: n.getRoleName() in ("menu", "menu item")
+        and (n.name or "").strip().lower() == "help",
+        reverse_children=True,
+    )
+    if help_item is not None:
+        break
+    time.sleep(0.1)
+
+if help_item is None:
+    raise SystemExit("Help menu item not found in Chrome overflow menu")
+
+invoke_node(help_item)
+time.sleep(0.2)
+
+report_item = None
+for _ in range(25):
+    report_item = find_node(
+        app,
+        lambda n: n.getRoleName() in ("menu item", "menu")
+        and "report an unsafe site" in (n.name or "").lower(),
+        reverse_children=True,
+    )
+    if report_item is not None:
+        break
+    time.sleep(0.1)
+
+if report_item is None:
+    raise SystemExit("Report an unsafe site menu item not found in Help submenu")
+
+invoke_node(report_item)
+print("OK")
+`;
+
+export interface AtSpiMenuDriver {
+  findMainBrowserPid(profileDir: string): Promise<number | null>;
+  openReportUnsafeSiteMenu(pid: number, env: NodeJS.ProcessEnv): Promise<void>;
+}
+
+const defaultAtSpiMenuDriver: AtSpiMenuDriver = {
   async findMainBrowserPid(profileDir: string): Promise<number | null> {
     const { stdout } = await execFileAsync("ps", ["-eo", "pid,args"], {
       encoding: "utf8",
@@ -767,80 +922,34 @@ const defaultXdotoolRunner: XdotoolRunner = {
     return null;
   },
 
-  async getVisibleWindows(pid: number): Promise<string[]> {
+  async openReportUnsafeSiteMenu(
+    pid: number,
+    env: NodeJS.ProcessEnv
+  ): Promise<void> {
     try {
-      const { stdout } = await execFileAsync(
-        "xdotool",
-        ["search", "--onlyvisible", "--pid", String(pid)],
+      await execFileAsync(
+        "python3",
+        ["-c", AT_SPI_OPEN_MENU_SCRIPT, String(pid)],
         {
           encoding: "utf8",
-          env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" },
+          env,
+          timeout: 25_000,
         }
       );
-      return stdout
-        .trim()
-        .split(/\s+/)
-        .filter((item) => item.length > 0);
-    } catch {
-      return [];
+    } catch (error) {
+      const err = error as { stderr?: string; killed?: boolean; message?: string };
+      const detail =
+        err.stderr?.trim() ||
+        (err.killed ? "AT-SPI helper timed out after 25000ms" : err.message) ||
+        String(error);
+      throw new Error(detail);
     }
-  },
-
-  async activateWindow(windowId: string): Promise<void> {
-    await execFileAsync(
-      "xdotool",
-      ["windowraise", windowId, "windowactivate", "--sync", windowId],
-      {
-        encoding: "utf8",
-        env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" },
-      }
-    );
-  },
-
-  /**
-   * Clicks inside Chrome's native address bar so keyboard focus leaves the web
-   * page. Scam pages commonly install `document.onkeydown = () => false`, which
-   * swallows `Alt+e` while web content has focus, but cannot intercept keys
-   * once focus is in Chrome's own toolbar UI.
-   */
-  async focusToolbar(windowId: string): Promise<void> {
-    const env = { ...process.env, DISPLAY: process.env.DISPLAY || ":0" };
-    let targetX = 250;
-    try {
-      const { stdout } = await execFileAsync(
-        "xdotool",
-        ["getwindowgeometry", "--shell", windowId],
-        { encoding: "utf8", env }
-      );
-      const widthMatch = stdout.match(/WIDTH=(\d+)/);
-      if (widthMatch) {
-        const width = Number(widthMatch[1]);
-        if (Number.isFinite(width) && width > 200) {
-          targetX = Math.min(300, Math.max(160, Math.floor(width * 0.3)));
-        }
-      }
-    } catch {
-      // Fall back to default x offset.
-    }
-
-    await execFileAsync(
-      "xdotool",
-      ["mousemove", "--window", windowId, String(targetX), "55", "click", "1"],
-      { encoding: "utf8", env }
-    );
-  },
-
-  async sendKey(key: string): Promise<void> {
-    await execFileAsync("xdotool", ["key", "--clearmodifiers", key], {
-      encoding: "utf8",
-      env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" },
-    });
   },
 };
 
 export interface ChromeUnsafeSiteServiceDeps {
   readConfigFn?: typeof readConfig;
-  xdotool?: XdotoolRunner;
+  menuDriver?: AtSpiMenuDriver;
   sleepFn?: (ms: number) => Promise<void>;
   runSingleReportFn?: (
     url: string,
@@ -857,6 +966,7 @@ export class ChromeUnsafeSiteReportService {
   private safeBrowsingPage: Page | null = null;
   private activeProfileDir: string | null = null;
   private browserPid: number | null = null;
+  private browserEnv: NodeJS.ProcessEnv | null = null;
   private launchPromise: Promise<BrowserContext> | null = null;
   private activeOps = 0;
   private idleCloseTimer: NodeJS.Timeout | null = null;
@@ -878,7 +988,7 @@ export class ChromeUnsafeSiteReportService {
   };
 
   private readonly readConfigFn: typeof readConfig;
-  private readonly xdotool: XdotoolRunner;
+  private readonly menuDriver: AtSpiMenuDriver;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly runSingleReportOverride?: (
     url: string,
@@ -887,12 +997,12 @@ export class ChromeUnsafeSiteReportService {
 
   constructor(deps: ChromeUnsafeSiteServiceDeps = {}) {
     this.readConfigFn = deps.readConfigFn ?? readConfig;
-    this.xdotool = deps.xdotool ?? defaultXdotoolRunner;
+    this.menuDriver = deps.menuDriver ?? defaultAtSpiMenuDriver;
     this.sleepFn = deps.sleepFn ?? ((ms) => delay(ms));
     this.runSingleReportOverride = deps.runSingleReportFn;
     this.idleCloseMs = deps.idleCloseMs ?? IDLE_CLOSE_MS;
     this.retryDelayMs = deps.retryDelayMs ?? RETRY_DELAY_MS;
-    this.dialogOpenPollTimeoutMs = deps.dialogOpenPollTimeoutMs ?? 2_500;
+    this.dialogOpenPollTimeoutMs = deps.dialogOpenPollTimeoutMs ?? 3_000;
   }
 
   async init(): Promise<void> {
@@ -967,6 +1077,7 @@ export class ChromeUnsafeSiteReportService {
     this.context = null;
     this.safeBrowsingPage = null;
     this.browserPid = null;
+    this.browserEnv = null;
 
     if (cdp) {
       cdp.close();
@@ -1068,6 +1179,7 @@ export class ChromeUnsafeSiteReportService {
     safeBrowsingPage: Page;
     profileDir: string;
     pid: number;
+    env: NodeJS.ProcessEnv;
   }> {
     this.activeOps++;
     this.clearIdleCloseTimer();
@@ -1083,7 +1195,8 @@ export class ChromeUnsafeSiteReportService {
         this.context != null &&
         this.cdp?.isOpen() &&
         this.activeProfileDir === targetProfileDir &&
-        this.browserPid != null
+        this.browserPid != null &&
+        this.browserEnv != null
       ) {
         const safeBrowsingPage = await this.ensureSafeBrowsingTab(this.context);
         return {
@@ -1092,6 +1205,7 @@ export class ChromeUnsafeSiteReportService {
           safeBrowsingPage,
           profileDir: targetProfileDir,
           pid: this.browserPid,
+          env: this.browserEnv,
         };
       }
 
@@ -1111,9 +1225,10 @@ export class ChromeUnsafeSiteReportService {
             targetProfileDir,
             proxy
           );
+          const launchEnv = buildChromeUnsafeSiteEnv();
 
           console.log(
-            `[chrome-unsafe-site] Launching persistent Chrome reporter (Safe Browsing: ${resolved.enhancedProtection ? "Enhanced" : "Standard"}, profile: ${targetProfileDir})`
+            `[chrome-unsafe-site] Launching persistent Chrome reporter (Safe Browsing: ${resolved.enhancedProtection ? "Enhanced" : "Standard"}, display: ${launchEnv.DISPLAY}, profile: ${targetProfileDir})`
           );
 
           const context = await chromium.launchPersistentContext(
@@ -1125,11 +1240,12 @@ export class ChromeUnsafeSiteReportService {
               ...(launchConfig.proxy ? { proxy: launchConfig.proxy } : {}),
               ignoreDefaultArgs: true,
               args: launchConfig.args,
+              env: launchEnv as Record<string, string>,
             }
           );
 
           const cdp = await this.connectLoopbackCdp(targetProfileDir);
-          const pid = await this.xdotool.findMainBrowserPid(targetProfileDir);
+          const pid = await this.menuDriver.findMainBrowserPid(targetProfileDir);
           if (pid == null) {
             cdp.close();
             await context.close().catch(() => {});
@@ -1142,6 +1258,7 @@ export class ChromeUnsafeSiteReportService {
           this.cdp = cdp;
           this.activeProfileDir = targetProfileDir;
           this.browserPid = pid;
+          this.browserEnv = launchEnv;
           return context;
         })().finally(() => {
           this.launchPromise = null;
@@ -1150,7 +1267,7 @@ export class ChromeUnsafeSiteReportService {
 
       const context = await this.launchPromise;
       const safeBrowsingPage = await this.ensureSafeBrowsingTab(context);
-      if (this.cdp == null || this.browserPid == null) {
+      if (this.cdp == null || this.browserPid == null || this.browserEnv == null) {
         throw new Error("Reporter browser context closed unexpectedly");
       }
 
@@ -1160,6 +1277,7 @@ export class ChromeUnsafeSiteReportService {
         safeBrowsingPage,
         profileDir: targetProfileDir,
         pid: this.browserPid,
+        env: this.browserEnv,
       };
     } catch (error) {
       this.releaseBrowserContext();
@@ -1418,75 +1536,41 @@ export class ChromeUnsafeSiteReportService {
 
   private async openReportUnsafeSiteDialog(
     cdp: LoopbackCdpClient,
-    pid: number
+    pid: number,
+    env: NodeJS.ProcessEnv
   ): Promise<CdpTargetInfo> {
-    const visibleWins = await this.xdotool.getVisibleWindows(pid);
-    if (visibleWins.length === 0) {
-      throw new Error(
-        `xdotool found no visible X11 window for Chrome PID ${pid}`
-      );
-    }
-    const mainWinId = visibleWins[0];
+    let lastError: unknown = null;
 
-    for (const upCount of HELP_MENU_UP_COUNTS) {
-      await this.xdotool.activateWindow(mainWinId);
-      await this.sleepFn(150);
-      await this.xdotool.focusToolbar(mainWinId);
-      await this.sleepFn(150);
-
-      const baseWinCount = (await this.xdotool.getVisibleWindows(pid)).length;
-      await this.xdotool.sendKey("alt+e");
-      await this.sleepFn(350);
-
-      const afterMenuWins = (await this.xdotool.getVisibleWindows(pid)).length;
-      if (afterMenuWins <= baseWinCount) {
-        // Retry Alt+e once after re-focusing the toolbar.
-        await this.xdotool.activateWindow(mainWinId);
-        await this.sleepFn(150);
-        await this.xdotool.focusToolbar(mainWinId);
-        await this.sleepFn(150);
-        await this.xdotool.sendKey("alt+e");
-        await this.sleepFn(350);
-      }
-
-      const menuOpenWins = (await this.xdotool.getVisibleWindows(pid)).length;
-      if (menuOpenWins <= baseWinCount) {
-        // Focus may have been stolen by a concurrent hunter browser window
-        // mapping on DISPLAY=:0; back off briefly and try the next attempt.
-        await this.sleepFn(400);
-        continue;
-      }
-
-      for (let i = 0; i < upCount; i++) {
-        await this.xdotool.sendKey("Up");
-        await this.sleepFn(100);
-      }
-
-      await this.xdotool.sendKey("Right");
-      await this.sleepFn(350);
-
-      const afterRightWins = (await this.xdotool.getVisibleWindows(pid)).length;
-      if (afterRightWins > menuOpenWins) {
-        await this.xdotool.sendKey("u");
-        const deadline = Date.now() + this.dialogOpenPollTimeoutMs;
-        while (Date.now() < deadline) {
-          const target = await this.findReportUnsafeSiteTarget(cdp);
-          if (target) {
-            return target;
-          }
-          await this.sleepFn(150);
+    for (let attempt = 1; attempt <= AT_SPI_MENU_ATTEMPTS; attempt++) {
+      try {
+        await this.menuDriver.openReportUnsafeSiteMenu(pid, env);
+      } catch (error) {
+        lastError = error;
+        if (attempt < AT_SPI_MENU_ATTEMPTS) {
+          await this.sleepFn(300);
+          continue;
         }
+        throw new Error(
+          `AT-SPI menu navigation failed for Chrome PID ${pid}: ${error instanceof Error ? error.message : String(error)}`
+        );
       }
 
-      // Dismiss any open submenu/menu before trying the next candidate offset.
-      await this.xdotool.sendKey("Escape").catch(() => {});
-      await this.sleepFn(150);
-      await this.xdotool.sendKey("Escape").catch(() => {});
-      await this.sleepFn(200);
+      const deadline = Date.now() + this.dialogOpenPollTimeoutMs;
+      while (Date.now() < deadline) {
+        const target = await this.findReportUnsafeSiteTarget(cdp);
+        if (target) {
+          return target;
+        }
+        await this.sleepFn(150);
+      }
+
+      if (attempt < AT_SPI_MENU_ATTEMPTS) {
+        await this.sleepFn(300);
+      }
     }
 
     throw new Error(
-      `Failed to open ${REPORT_UNSAFE_SITE_DIALOG_PREFIX} via Overflow menu -> Help -> Report an unsafe site`
+      `Failed to open ${REPORT_UNSAFE_SITE_DIALOG_PREFIX} via AT-SPI Overflow menu -> Help -> Report an unsafe site${lastError ? ` (${lastError instanceof Error ? lastError.message : String(lastError)})` : ""}`
     );
   }
 
@@ -1625,7 +1709,7 @@ export class ChromeUnsafeSiteReportService {
       };
     }
 
-    const { context, cdp, safeBrowsingPage, pid } = acquired;
+    const { context, cdp, safeBrowsingPage, pid, env } = acquired;
     cdpRef = cdp;
 
     try {
@@ -1735,25 +1819,19 @@ export class ChromeUnsafeSiteReportService {
         );
       }
 
-      // Break out of any fullscreen trap so the Chrome toolbar/menu is accessible.
-      const wasFullscreen = await sitePage
+      // Safety fallback in case fullscreen was entered despite the init script.
+      await sitePage
         .evaluate(async () => {
           if (document.fullscreenElement) {
             await document.exitFullscreen().catch(() => {});
-            return true;
           }
-          return false;
         })
-        .catch(() => false);
-      if (wasFullscreen) {
-        await this.xdotool.sendKey("Escape").catch(() => {});
-        await this.sleepFn(200);
-      }
+        .catch(() => {});
 
       await sitePage.bringToFront();
       await this.sleepFn(200);
 
-      const dialogTarget = await this.openReportUnsafeSiteDialog(cdp, pid);
+      const dialogTarget = await this.openReportUnsafeSiteDialog(cdp, pid, env);
       const attachRes = await cdp.send("Target.attachToTarget", {
         targetId: dialogTarget.targetId,
         flatten: true,

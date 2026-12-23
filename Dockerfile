@@ -38,7 +38,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
     rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends xdotool && \
+    apt-get install -y --no-install-recommends \
+      at-spi2-core dbus-x11 python3-pyatspi python3-gi gir1.2-atspi-2.0 && \
     rm -rf /var/lib/apt/lists/*
 
 # Recommended (default, overridable) policy keeps Safe Browsing off for

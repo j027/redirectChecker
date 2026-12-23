@@ -12,8 +12,10 @@ vi.mock("../../../src/dbPool.js", () => ({
 import pool from "../../../src/dbPool.js";
 import type { Config } from "../../../src/config.js";
 import {
+  AT_SPI_OPEN_MENU_SCRIPT,
   ChromeUnsafeSiteReportService,
   SAFE_BROWSING_GOOGLE_PROXY_BYPASS,
+  buildChromeUnsafeSiteEnv,
   buildChromeUnsafeSiteLaunchConfig,
   buildReporterTrapNeutralizerScript,
   extractJsonObjects,
@@ -22,8 +24,8 @@ import {
   parseSafeBrowsingCsdSnapshot,
   seedChromeUnsafeSiteProfile,
   urlsShareSite,
+  type AtSpiMenuDriver,
   type ChromeUnsafeSiteRunResult,
-  type XdotoolRunner,
 } from "../../../src/services/reporting/chromeUnsafeSiteReportService.js";
 
 const mockQuery = vi.mocked(pool.query);
@@ -129,6 +131,7 @@ describe("buildChromeUnsafeSiteLaunchConfig", () => {
     expect(cfg.args).toContain("--user-data-dir=/app/data/profile");
     expect(cfg.args).toContain("--remote-debugging-pipe");
     expect(cfg.args).toContain("--disable-session-crashed-bubble");
+    expect(cfg.args).toContain("--force-renderer-accessibility");
     expect(cfg.args.some((a) => a.includes("OptimizationHints"))).toBe(false);
     expect(
       cfg.args.some((a) => a.startsWith("--enable-features=") && a.includes("ReportUnsafeSite"))
@@ -136,13 +139,33 @@ describe("buildChromeUnsafeSiteLaunchConfig", () => {
     const bypassArg = cfg.args.find((a) => a.startsWith("--proxy-bypass-list="));
     expect(bypassArg).toContain("*.googleapis.com");
     expect(bypassArg).toContain("sb-ssl.google.com");
-    expect(bypassArg).toContain("<-loopback>");
+    expect(bypassArg).not.toContain("<-loopback>");
   });
 
   it("omits proxy flags when proxy is null", () => {
     const cfg = buildChromeUnsafeSiteLaunchConfig("/tmp/p", null);
     expect(cfg.proxy).toBeUndefined();
     expect(cfg.args.some((a) => a.startsWith("--proxy-server="))).toBe(false);
+  });
+
+  it("builds isolated AT-SPI environment defaulting to display :99", () => {
+    const env99 = buildChromeUnsafeSiteEnv({}, "/home/node");
+    expect(env99.DISPLAY).toBe(":99");
+    expect(env99.ACCESSIBILITY_ENABLED).toBe("1");
+    expect(env99.AT_SPI_BUS_ADDRESS).toBe(
+      "unix:path=/home/node/.cache/at-spi/bus_99"
+    );
+
+    const env0 = buildChromeUnsafeSiteEnv(
+      { CHROME_UNSAFE_SITE_DISPLAY: ":0" },
+      "/home/node"
+    );
+    expect(env0.DISPLAY).toBe(":0");
+    expect(env0.AT_SPI_BUS_ADDRESS).toBe(
+      "unix:path=/home/node/.cache/at-spi/bus_0"
+    );
+
+    expect(AT_SPI_OPEN_MENU_SCRIPT).toContain("report an unsafe site");
   });
 });
 
@@ -503,19 +526,20 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
     await service.close();
   });
 
-  it("fails clearly when xdotool finds no visible window or dialog never opens", async () => {
-    const noWinXdotool: XdotoolRunner = {
+  it("handles AT-SPI menu errors, retries once, and fails clearly if dialog never opens", async () => {
+    const env = buildChromeUnsafeSiteEnv({}, "/home/node");
+    const failingDriver: AtSpiMenuDriver = {
       findMainBrowserPid: vi.fn(async () => 12345),
-      getVisibleWindows: vi.fn(async () => []),
-      activateWindow: vi.fn(async () => {}),
-      focusToolbar: vi.fn(async () => {}),
-      sendKey: vi.fn(async () => {}),
+      openReportUnsafeSiteMenu: vi.fn(async () => {
+        throw new Error("Chrome overflow menu button not found in AT-SPI tree");
+      }),
     };
 
     const service = new ChromeUnsafeSiteReportService({
       readConfigFn: async () => mockConfig(),
-      xdotool: noWinXdotool,
+      menuDriver: failingDriver,
       sleepFn: async () => {},
+      dialogOpenPollTimeoutMs: 5,
     });
 
     const fakeCdp = {
@@ -523,34 +547,62 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
     };
 
     await expect(
-      (service as any).openReportUnsafeSiteDialog(fakeCdp, 12345)
-    ).rejects.toThrow(/no visible X11 window/i);
+      (service as any).openReportUnsafeSiteDialog(fakeCdp, 12345, env)
+    ).rejects.toThrow(/AT-SPI menu navigation failed/i);
+    expect(failingDriver.openReportUnsafeSiteMenu).toHaveBeenCalledTimes(2);
 
-    let callCount = 0;
-    const sequenceXdotool: XdotoolRunner = {
+    const noDialogDriver: AtSpiMenuDriver = {
       findMainBrowserPid: vi.fn(async () => 12345),
-      getVisibleWindows: vi.fn(async () => {
-        callCount++;
-        // Cycle: initial [1], then per attempt: base [1], afterMenu [1,2], menuOpen [1,2], afterRight [1,2,3]
-        const step = (callCount - 2) % 4;
-        if (callCount === 1 || step === 0) return ["1001"];
-        if (step === 1 || step === 2) return ["1001", "1002"];
-        return ["1001", "1002", "1003"];
-      }),
-      activateWindow: vi.fn(async () => {}),
-      focusToolbar: vi.fn(async () => {}),
-      sendKey: vi.fn(async () => {}),
+      openReportUnsafeSiteMenu: vi.fn(async () => {}),
     };
     const service2 = new ChromeUnsafeSiteReportService({
       readConfigFn: async () => mockConfig(),
-      xdotool: sequenceXdotool,
+      menuDriver: noDialogDriver,
       sleepFn: async () => {},
       dialogOpenPollTimeoutMs: 5,
     });
 
     await expect(
-      (service2 as any).openReportUnsafeSiteDialog(fakeCdp, 12345)
-    ).rejects.toThrow(/Failed to open chrome:\/\/feedback\/report-unsafe-site/);
-    expect(sequenceXdotool.focusToolbar).toHaveBeenCalledWith("1001");
+      (service2 as any).openReportUnsafeSiteDialog(fakeCdp, 12345, env)
+    ).rejects.toThrow(
+      /Failed to open chrome:\/\/feedback\/report-unsafe-site via AT-SPI/
+    );
+    expect(noDialogDriver.openReportUnsafeSiteMenu).toHaveBeenCalledTimes(2);
+
+    let driverCalls = 0;
+    const transientDriver: AtSpiMenuDriver = {
+      findMainBrowserPid: vi.fn(async () => 12345),
+      openReportUnsafeSiteMenu: vi.fn(async () => {
+        driverCalls++;
+        if (driverCalls === 1) {
+          throw new Error("Help menu item not found");
+        }
+      }),
+    };
+    const targetCdp = {
+      send: vi.fn(async () => ({
+        targetInfos: [
+          {
+            targetId: "t-1",
+            type: "other",
+            url: "chrome://feedback/report-unsafe-site",
+          },
+        ],
+      })),
+    };
+    const service3 = new ChromeUnsafeSiteReportService({
+      readConfigFn: async () => mockConfig(),
+      menuDriver: transientDriver,
+      sleepFn: async () => {},
+      dialogOpenPollTimeoutMs: 50,
+    });
+
+    const target = await (service3 as any).openReportUnsafeSiteDialog(
+      targetCdp,
+      12345,
+      env
+    );
+    expect(target.targetId).toBe("t-1");
+    expect(transientDriver.openReportUnsafeSiteMenu).toHaveBeenCalledTimes(2);
   });
 });

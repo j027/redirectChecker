@@ -13,6 +13,7 @@ import pool from "../../../src/dbPool.js";
 import type { Config } from "../../../src/config.js";
 import {
   ChromeUnsafeSiteReportService,
+  buildReporterTrapNeutralizerScript,
   extractJsonObjects,
   findMatchingUserReportPing,
   isSafeBrowsingInterstitial,
@@ -30,7 +31,7 @@ function mockConfig(overrides: Partial<Config> = {}): Config {
     chromeUnsafeSiteReport: {
       enabled: true,
       profileDir: "data/chrome-unsafe-site-profile",
-      enhancedProtection: false,
+      enhancedProtection: true,
     },
     ...overrides,
   } as Config;
@@ -47,7 +48,7 @@ describe("seedChromeUnsafeSiteProfile", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("creates Local State and Default/Preferences with Standard Safe Browsing enabled", async () => {
+  it("creates Local State and Default/Preferences with Enhanced Safe Browsing enabled by default", async () => {
     await seedChromeUnsafeSiteProfile(tmpDir);
 
     const localState = JSON.parse(
@@ -60,7 +61,7 @@ describe("seedChromeUnsafeSiteProfile", () => {
     );
     expect(prefs.safebrowsing).toEqual({
       enabled: true,
-      enhanced: false,
+      enhanced: true,
     });
   });
 
@@ -80,7 +81,7 @@ describe("seedChromeUnsafeSiteProfile", () => {
       "utf8"
     );
 
-    await seedChromeUnsafeSiteProfile(tmpDir, { enhancedProtection: true });
+    await seedChromeUnsafeSiteProfile(tmpDir, { enhancedProtection: false });
 
     const localState = JSON.parse(
       await fs.readFile(path.join(tmpDir, "Local State"), "utf8")
@@ -95,7 +96,7 @@ describe("seedChromeUnsafeSiteProfile", () => {
     expect(prefs.safebrowsing).toEqual({
       scout_reporting_enabled: true,
       enabled: true,
-      enhanced: true,
+      enhanced: false,
     });
   });
 });
@@ -208,6 +209,15 @@ describe("URL and interstitial helpers", () => {
     expect(
       urlsShareSite("https://scam.example/", "chrome://safe-browsing/#tab-reporting")
     ).toBe(false);
+  });
+
+  it("generates a valid init script neutralizing fullscreen and keyboard lock traps", () => {
+    const script = buildReporterTrapNeutralizerScript();
+    expect(script).toContain("requestFullscreen");
+    expect(script).toContain("webkitRequestFullscreen");
+    expect(script).toContain("requestPointerLock");
+    expect(script).toContain("navigator.keyboard.lock");
+    expect(() => new Function(script)).not.toThrow();
   });
 
   it("detects Safe Browsing red interstitials", () => {
@@ -453,6 +463,7 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
       findMainBrowserPid: vi.fn(async () => 12345),
       getVisibleWindows: vi.fn(async () => []),
       activateWindow: vi.fn(async () => {}),
+      focusToolbar: vi.fn(async () => {}),
       sendKey: vi.fn(async () => {}),
     };
 
@@ -482,6 +493,7 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
         return ["1001", "1002", "1003"];
       }),
       activateWindow: vi.fn(async () => {}),
+      focusToolbar: vi.fn(async () => {}),
       sendKey: vi.fn(async () => {}),
     };
     const service2 = new ChromeUnsafeSiteReportService({
@@ -494,5 +506,6 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
     await expect(
       (service2 as any).openReportUnsafeSiteDialog(fakeCdp, 12345)
     ).rejects.toThrow(/Failed to open chrome:\/\/feedback\/report-unsafe-site/);
+    expect(sequenceXdotool.focusToolbar).toHaveBeenCalledWith("1001");
   });
 });

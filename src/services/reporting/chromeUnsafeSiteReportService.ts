@@ -42,7 +42,8 @@ const RETRY_DELAY_MS = 30_000;
 const IDLE_CLOSE_MS = 30_000;
 const REPORT_HARD_TIMEOUT_MS = 90_000;
 const NAVIGATION_TIMEOUT_MS = 25_000;
-const POST_LOAD_SETTLE_MS = 3_000;
+const POST_LOAD_SETTLE_MS = 1_500;
+const POST_CLICK_SETTLE_MS = 5_000;
 const DIALOG_READY_TIMEOUT_MS = 8_000;
 const DIALOG_SCREENSHOT_WAIT_MS = 4_000;
 const DIALOG_SEND_CLOSE_TIMEOUT_MS = 35_000;
@@ -392,6 +393,33 @@ export function findMatchingUserReportPing(
 }
 
 /**
+ * Neutralizes fullscreen, pointer-lock, and keyboard-lock traps while keeping
+ * `document.fullscreenEnabled === true` so click-to-reveal tech support scams
+ * still execute their reveal logic on click without hiding Chrome's
+ * toolbar/menu or locking keyboard shortcuts.
+ */
+export function buildReporterTrapNeutralizerScript(): string {
+  return `(function () {
+    var noopPromise = function () { return Promise.resolve(); };
+    try {
+      if (typeof Element !== 'undefined' && Element.prototype) {
+        Element.prototype.requestFullscreen = noopPromise;
+        Element.prototype.webkitRequestFullscreen = noopPromise;
+        Element.prototype.webkitRequestFullScreen = noopPromise;
+        Element.prototype.requestPointerLock = function () {};
+      }
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.keyboard &&
+        typeof navigator.keyboard.lock === 'function'
+      ) {
+        navigator.keyboard.lock = noopPromise;
+      }
+    } catch (e) {}
+  })();`;
+}
+
+/**
  * Detects whether Chrome already blocked the page with a Safe Browsing red
  * interstitial rather than rendering the target site.
  */
@@ -439,7 +467,7 @@ async function readJsonObjectOrEmpty(
  * - `Local State`: sets `internal_only_uis_enabled: true` so
  *   `chrome://safe-browsing/#tab-reporting` opens directly for CSD ping verification.
  * - `Default/Preferences`: sets `safebrowsing.enabled: true` and
- *   `safebrowsing.enhanced: false` (Standard Safe Browsing by default), overriding
+ *   `safebrowsing.enhanced: true` (Enhanced Safe Browsing by default), overriding
  *   the container's recommended default (`SafeBrowsingEnabled: false`) without
  *   clobbering existing profile preferences.
  */
@@ -467,7 +495,7 @@ export async function seedChromeUnsafeSiteProfile(
   preferences.safebrowsing = {
     ...existingSafeBrowsing,
     enabled: true,
-    enhanced: Boolean(options.enhancedProtection),
+    enhanced: options.enhancedProtection ?? true,
   };
 
   await fs.writeFile(preferencesPath, JSON.stringify(preferences), "utf8");
@@ -625,6 +653,7 @@ export interface XdotoolRunner {
   findMainBrowserPid(profileDir: string): Promise<number | null>;
   getVisibleWindows(pid: number): Promise<string[]>;
   activateWindow(windowId: string): Promise<void>;
+  focusToolbar(windowId: string): Promise<void>;
   sendKey(key: string): Promise<void>;
 }
 
@@ -665,10 +694,47 @@ const defaultXdotoolRunner: XdotoolRunner = {
   },
 
   async activateWindow(windowId: string): Promise<void> {
-    await execFileAsync("xdotool", ["windowactivate", "--sync", windowId], {
-      encoding: "utf8",
-      env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" },
-    });
+    await execFileAsync(
+      "xdotool",
+      ["windowraise", windowId, "windowactivate", "--sync", windowId],
+      {
+        encoding: "utf8",
+        env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" },
+      }
+    );
+  },
+
+  /**
+   * Clicks inside Chrome's native address bar so keyboard focus leaves the web
+   * page. Scam pages commonly install `document.onkeydown = () => false`, which
+   * swallows `Alt+e` while web content has focus, but cannot intercept keys
+   * once focus is in Chrome's own toolbar UI.
+   */
+  async focusToolbar(windowId: string): Promise<void> {
+    const env = { ...process.env, DISPLAY: process.env.DISPLAY || ":0" };
+    let targetX = 250;
+    try {
+      const { stdout } = await execFileAsync(
+        "xdotool",
+        ["getwindowgeometry", "--shell", windowId],
+        { encoding: "utf8", env }
+      );
+      const widthMatch = stdout.match(/WIDTH=(\d+)/);
+      if (widthMatch) {
+        const width = Number(widthMatch[1]);
+        if (Number.isFinite(width) && width > 200) {
+          targetX = Math.min(300, Math.max(160, Math.floor(width * 0.3)));
+        }
+      }
+    } catch {
+      // Fall back to default x offset.
+    }
+
+    await execFileAsync(
+      "xdotool",
+      ["mousemove", "--window", windowId, String(targetX), "55", "click", "1"],
+      { encoding: "utf8", env }
+    );
   },
 
   async sendKey(key: string): Promise<void> {
@@ -950,7 +1016,7 @@ export class ChromeUnsafeSiteReportService {
               : await parseProxy("hunter");
 
           console.log(
-            `[chrome-unsafe-site] Launching persistent Chrome reporter (Standard Safe Browsing: ${!resolved.enhancedProtection}, profile: ${targetProfileDir})`
+            `[chrome-unsafe-site] Launching persistent Chrome reporter (Safe Browsing: ${resolved.enhancedProtection ? "Enhanced" : "Standard"}, profile: ${targetProfileDir})`
           );
 
           const context = await chromium.launchPersistentContext(
@@ -1276,6 +1342,8 @@ export class ChromeUnsafeSiteReportService {
     for (const upCount of HELP_MENU_UP_COUNTS) {
       await this.xdotool.activateWindow(mainWinId);
       await this.sleepFn(150);
+      await this.xdotool.focusToolbar(mainWinId);
+      await this.sleepFn(150);
 
       const baseWinCount = (await this.xdotool.getVisibleWindows(pid)).length;
       await this.xdotool.sendKey("alt+e");
@@ -1283,8 +1351,10 @@ export class ChromeUnsafeSiteReportService {
 
       const afterMenuWins = (await this.xdotool.getVisibleWindows(pid)).length;
       if (afterMenuWins <= baseWinCount) {
-        // Retry Alt+e once in case focus was still settling.
+        // Retry Alt+e once after re-focusing the toolbar.
         await this.xdotool.activateWindow(mainWinId);
+        await this.sleepFn(150);
+        await this.xdotool.focusToolbar(mainWinId);
         await this.sleepFn(150);
         await this.xdotool.sendKey("alt+e");
         await this.sleepFn(350);
@@ -1292,9 +1362,10 @@ export class ChromeUnsafeSiteReportService {
 
       const menuOpenWins = (await this.xdotool.getVisibleWindows(pid)).length;
       if (menuOpenWins <= baseWinCount) {
-        throw new Error(
-          `Overflow menu (Alt+e) did not open for Chrome PID ${pid} window ${mainWinId}`
-        );
+        // Focus may have been stolen by a concurrent hunter browser window
+        // mapping on DISPLAY=:0; back off briefly and try the next attempt.
+        await this.sleepFn(400);
+        continue;
       }
 
       for (let i = 0; i < upCount; i++) {
@@ -1481,6 +1552,7 @@ export class ChromeUnsafeSiteReportService {
       });
 
       await blockMailtoLinks(sitePage);
+      await sitePage.addInitScript(buildReporterTrapNeutralizerScript());
       await spoofWindowsChrome(context, sitePage);
 
       try {
@@ -1521,6 +1593,36 @@ export class ChromeUnsafeSiteReportService {
 
       await this.sleepFn(POST_LOAD_SETTLE_MS);
 
+      const preClickUrl = sitePage.url();
+      const preClickTitle = await sitePage.title().catch(() => "");
+      const preClickBody = await sitePage
+        .evaluate(() => document.body?.innerText?.slice(0, 1000) ?? "")
+        .catch(() => "");
+
+      if (isSafeBrowsingInterstitial(preClickUrl, preClickTitle, preClickBody)) {
+        return {
+          status: "skipped",
+          reason: "already_flagged_by_safe_browsing",
+          metadata: { landed_url: preClickUrl },
+        };
+      }
+
+      if (
+        !preClickUrl.startsWith("http://") &&
+        !preClickUrl.startsWith("https://")
+      ) {
+        throw new Error(
+          `Active tab is not on an http(s) page (url: ${preClickUrl})`
+        );
+      }
+
+      // Click to activate click-to-reveal tech support scams (e.g. decoy
+      // dating/adult pages that only reveal the fake Defender warning and
+      // phone overlay on click), then allow the reveal animation to paint.
+      await sitePage.bringToFront();
+      await sitePage.mouse.click(0, 0).catch(() => {});
+      await this.sleepFn(POST_CLICK_SETTLE_MS);
+
       const landedUrl = sitePage.url();
       const pageTitle = await sitePage.title().catch(() => "");
       const bodyText = await sitePage
@@ -1540,7 +1642,7 @@ export class ChromeUnsafeSiteReportService {
         !landedUrl.startsWith("https://")
       ) {
         throw new Error(
-          `Active tab is not on an http(s) page (url: ${landedUrl})`
+          `Active tab left http(s) after click activation (url: ${landedUrl})`
         );
       }
 
@@ -1737,7 +1839,7 @@ export class ChromeUnsafeSiteReportService {
         metadata: screenshot ? { screenshot_path: screenshot } : {},
       };
     } finally {
-      await sitePage?.close().catch(() => {});
+      await sitePage?.close({ runBeforeUnload: false }).catch(() => {});
       this.releaseBrowserContext();
     }
   }

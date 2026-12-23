@@ -174,16 +174,19 @@ describe("chromeUnsafeSiteReport config", () => {
     expect(resolveChromeUnsafeSiteReportConfig(undefined)).toEqual(
       DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG
     );
+    expect(DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG.enhancedProtection).toBe(
+      true
+    );
     expect(
       resolveChromeUnsafeSiteReportConfig({
         enabled: false,
         profileDir: "  data/custom-sb-profile  ",
-        enhancedProtection: true,
+        enhancedProtection: false,
       })
     ).toEqual({
       enabled: false,
       profileDir: "data/custom-sb-profile",
-      enhancedProtection: true,
+      enhancedProtection: false,
     });
   });
 

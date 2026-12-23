@@ -153,7 +153,7 @@ export interface ChromeUnsafeSiteReportConfig {
   enabled?: boolean;
   /** Persistent Chrome profile directory used by the reporter. Default: "data/chrome-unsafe-site-profile". */
   profileDir?: string;
-  /** Use Enhanced Safe Browsing instead of Standard Safe Browsing. Default: false. */
+  /** Use Enhanced Safe Browsing instead of Standard Safe Browsing. Default: true. */
   enhancedProtection?: boolean;
 }
 
@@ -167,7 +167,7 @@ export const DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG: ResolvedChromeUnsafeSiteR
   {
     enabled: true,
     profileDir: "data/chrome-unsafe-site-profile",
-    enhancedProtection: false,
+    enhancedProtection: true,
   };
 
 export function resolveChromeUnsafeSiteReportConfig(

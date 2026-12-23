@@ -13,6 +13,8 @@ import pool from "../../../src/dbPool.js";
 import type { Config } from "../../../src/config.js";
 import {
   ChromeUnsafeSiteReportService,
+  SAFE_BROWSING_GOOGLE_PROXY_BYPASS,
+  buildChromeUnsafeSiteLaunchConfig,
   buildReporterTrapNeutralizerScript,
   extractJsonObjects,
   findMatchingUserReportPing,
@@ -63,6 +65,10 @@ describe("seedChromeUnsafeSiteProfile", () => {
       enabled: true,
       enhanced: true,
     });
+    expect(prefs.profile).toEqual({
+      exit_type: "Normal",
+      exited_cleanly: true,
+    });
   });
 
   it("preserves existing keys in Local State and Default/Preferences", async () => {
@@ -92,12 +98,51 @@ describe("seedChromeUnsafeSiteProfile", () => {
     const prefs = JSON.parse(
       await fs.readFile(path.join(tmpDir, "Default", "Preferences"), "utf8")
     );
-    expect(prefs.profile).toEqual({ name: "Reporter" });
+    expect(prefs.profile).toEqual({
+      name: "Reporter",
+      exit_type: "Normal",
+      exited_cleanly: true,
+    });
     expect(prefs.safebrowsing).toEqual({
       scout_reporting_enabled: true,
       enabled: true,
       enhanced: false,
     });
+  });
+});
+
+describe("buildChromeUnsafeSiteLaunchConfig", () => {
+  it("enables ReportUnsafeSite, avoids disabling OptimizationHints, and bypasses Google SB endpoints around proxy", () => {
+    const cfg = buildChromeUnsafeSiteLaunchConfig("/app/data/profile", {
+      server: "http://mobileproxy:3128/",
+      username: "u",
+      password: "p",
+    });
+
+    expect(cfg.proxy).toEqual({
+      server: "http://mobileproxy:3128",
+      username: "u",
+      password: "p",
+      bypass: SAFE_BROWSING_GOOGLE_PROXY_BYPASS.join(","),
+    });
+    expect(cfg.args).toContain("--proxy-server=http://mobileproxy:3128");
+    expect(cfg.args).toContain("--user-data-dir=/app/data/profile");
+    expect(cfg.args).toContain("--remote-debugging-pipe");
+    expect(cfg.args).toContain("--disable-session-crashed-bubble");
+    expect(cfg.args.some((a) => a.includes("OptimizationHints"))).toBe(false);
+    expect(
+      cfg.args.some((a) => a.startsWith("--enable-features=") && a.includes("ReportUnsafeSite"))
+    ).toBe(true);
+    const bypassArg = cfg.args.find((a) => a.startsWith("--proxy-bypass-list="));
+    expect(bypassArg).toContain("*.googleapis.com");
+    expect(bypassArg).toContain("sb-ssl.google.com");
+    expect(bypassArg).toContain("<-loopback>");
+  });
+
+  it("omits proxy flags when proxy is null", () => {
+    const cfg = buildChromeUnsafeSiteLaunchConfig("/tmp/p", null);
+    expect(cfg.proxy).toBeUndefined();
+    expect(cfg.args.some((a) => a.startsWith("--proxy-server="))).toBe(false);
   });
 });
 

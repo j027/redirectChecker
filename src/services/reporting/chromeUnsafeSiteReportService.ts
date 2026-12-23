@@ -66,6 +66,87 @@ const STALE_PROFILE_FILES = [
   "DevToolsActivePort",
 ];
 
+/**
+ * Chrome's internal browser-process network services (`SystemNetworkContext`:
+ * Optimization Guide CSD model downloads, Safe Browsing list updates, and
+ * `ClientSideDetectionService` pings) do not receive Patchright's per-context
+ * proxy authentication (`HTTP 407` -> `net::ERR_HTTP_RESPONSE_CODE_FAILURE`).
+ * Bypassing Google's Safe Browsing & Optimization Guide endpoints lets those
+ * system requests succeed directly while scam pages still load through `hunterProxy`.
+ */
+export const SAFE_BROWSING_GOOGLE_PROXY_BYPASS = [
+  "*.googleapis.com",
+  "safebrowsing.google.com",
+  "sb-ssl.google.com",
+  "clients2.google.com",
+  "*.gvt1.com",
+] as const;
+
+export interface ChromeUnsafeSiteLaunchConfig {
+  proxy?: {
+    server: string;
+    username?: string;
+    password?: string;
+    bypass?: string;
+  };
+  args: string[];
+}
+
+/**
+ * Builds the full Chrome command-line argument list for `ignoreDefaultArgs: true`.
+ *
+ * Patchright's default Chromium args include `--disable-features=...,OptimizationHints,...`,
+ * `--disable-background-networking`, and `--disable-field-trial-config`. When
+ * `OptimizationHints` is disabled, Chromium's `ClientSideDetectionServiceFactory`
+ * returns `nullptr`, causing "Report an unsafe site" to silently no-op while still
+ * showing a "Report sent" toast. Passing an explicit clean arg list keeps
+ * `OptimizationHints` and Safe Browsing model downloads enabled.
+ */
+export function buildChromeUnsafeSiteLaunchConfig(
+  profileDir: string,
+  proxy?: { server: string; username?: string; password?: string } | null
+): ChromeUnsafeSiteLaunchConfig {
+  const args: string[] = [
+    ...getBrowserLaunchArgs(),
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-dev-shm-usage",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-search-engine-choice-screen",
+    "--disable-session-crashed-bubble",
+    "--disable-blink-features=AutomationControlled",
+    "--enable-features=ReportUnsafeSite,CDPScreenshotNewSurface,OptimizationTargetPrediction:fetch_startup_delay_ms/1000/fetch_random_min_delay_secs/1/fetch_random_max_delay_secs/2",
+  ];
+
+  let resolvedProxy: ChromeUnsafeSiteLaunchConfig["proxy"] | undefined;
+  if (proxy?.server) {
+    const cleanServer = proxy.server.replace(/\/+$/, "");
+    const bypassEntries = [...SAFE_BROWSING_GOOGLE_PROXY_BYPASS, "<-loopback>"];
+    args.push(
+      `--proxy-server=${cleanServer}`,
+      `--proxy-bypass-list=${bypassEntries.join(";")}`
+    );
+    resolvedProxy = {
+      ...proxy,
+      server: cleanServer,
+      bypass: SAFE_BROWSING_GOOGLE_PROXY_BYPASS.join(","),
+    };
+  }
+
+  args.push(
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profileDir}`,
+    "--remote-debugging-pipe",
+    "about:blank"
+  );
+
+  return {
+    ...(resolvedProxy ? { proxy: resolvedProxy } : {}),
+    args,
+  };
+}
+
 const SAFE_BROWSING_INTERSTITIAL_PATTERNS = [
   /deceptive site ahead/i,
   /dangerous site/i,
@@ -496,6 +577,18 @@ export async function seedChromeUnsafeSiteProfile(
     ...existingSafeBrowsing,
     enabled: true,
     enhanced: options.enhancedProtection ?? true,
+  };
+
+  const existingProfile =
+    preferences.profile !== null &&
+    typeof preferences.profile === "object" &&
+    !Array.isArray(preferences.profile)
+      ? (preferences.profile as Record<string, unknown>)
+      : {};
+  preferences.profile = {
+    ...existingProfile,
+    exit_type: "Normal",
+    exited_cleanly: true,
   };
 
   await fs.writeFile(preferencesPath, JSON.stringify(preferences), "utf8");
@@ -1014,6 +1107,10 @@ export class ChromeUnsafeSiteReportService {
             options.proxyOverride !== undefined
               ? options.proxyOverride ?? undefined
               : await parseProxy("hunter");
+          const launchConfig = buildChromeUnsafeSiteLaunchConfig(
+            targetProfileDir,
+            proxy
+          );
 
           console.log(
             `[chrome-unsafe-site] Launching persistent Chrome reporter (Safe Browsing: ${resolved.enhancedProtection ? "Enhanced" : "Standard"}, profile: ${targetProfileDir})`
@@ -1025,17 +1122,9 @@ export class ChromeUnsafeSiteReportService {
               headless: false,
               channel: "chrome",
               chromiumSandbox: true,
-              ...(proxy ? { proxy } : {}),
-              ignoreDefaultArgs: [
-                "--disable-background-networking",
-                "--disable-client-side-phishing-detection",
-                "--disable-component-update",
-              ],
-              args: [
-                ...getBrowserLaunchArgs(),
-                "--enable-features=ReportUnsafeSite",
-                "--remote-debugging-port=0",
-              ],
+              ...(launchConfig.proxy ? { proxy: launchConfig.proxy } : {}),
+              ignoreDefaultArgs: true,
+              args: launchConfig.args,
             }
           );
 

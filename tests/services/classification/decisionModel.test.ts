@@ -26,7 +26,10 @@ vi.mock("../../../src/config.js", async () => {
 import pool from "../../../src/dbPool.js";
 import { readConfig, type Config } from "../../../src/config.js";
 import {
+  computeRetryDelayMs,
   DecisionModelService,
+  TRANSIENT_FALLBACK_ALERT_THRESHOLD,
+  TRANSIENT_OUTAGE_ALERT_THRESHOLD,
   type DecisionModelResult,
 } from "../../../src/services/classification/decisionModelService.js";
 
@@ -246,7 +249,7 @@ describe("DecisionModelService failover, alerts, and startup check", () => {
     expect(mockSendSystemAlert.mock.calls[1][0].title).toContain("Recovered");
   });
 
-  it("alerts on transient fallbacks only after 3 consecutive checks", async () => {
+  it("alerts on transient fallbacks only after 8 consecutive checks", async () => {
     const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
       const payload = JSON.parse(String(init?.body)) as { model: string };
       if (payload.model === "nace-ai/drex-max-v2") {
@@ -254,8 +257,8 @@ describe("DecisionModelService failover, alerts, and startup check", () => {
       }
       return new Response(
         JSON.stringify({
-          model: "google/gemini-decision-2-20261215",
-          provider: "Google",
+          model: "baseten/bison-1-20261120",
+          provider: "BaseTen",
           answers: {
             is_target: { noul: 0.01 },
             is_affiliate_scareware: { noul: 0.01 },
@@ -266,10 +269,11 @@ describe("DecisionModelService failover, alerts, and startup check", () => {
     });
 
     vi.stubGlobal("fetch", fetchMock);
-    const service = new DecisionModelService();
+    const service = new DecisionModelService(async () => undefined);
 
-    await service.classifyTarget(tinyPng);
-    await service.classifyTarget(tinyPng);
+    for (let i = 0; i < TRANSIENT_FALLBACK_ALERT_THRESHOLD - 1; i++) {
+      await service.classifyTarget(tinyPng);
+    }
     expect(mockSendSystemAlert).not.toHaveBeenCalled();
 
     await service.classifyTarget(tinyPng);
@@ -277,6 +281,151 @@ describe("DecisionModelService failover, alerts, and startup check", () => {
     expect(mockSendSystemAlert.mock.calls[0][0].title).toContain(
       "Fallback Active"
     );
+  });
+
+  it("retries primary 429 honoring clamped Retry-After without falling back", async () => {
+    mockReadConfig.mockResolvedValue({
+      openRouterApiKey: "test-key",
+      decisionModel: {
+        enabled: true,
+        mode: "active",
+        actions: { rescue: true, affiliateVeto: true, blanketVeto: true },
+        model: "nace-ai/drex-max-v2",
+        fallbackModels: ["subquadratic/subq-snap-1.3", "baseten/bison-1"],
+        strongThreshold: 0.9,
+        reviewThreshold: 0.5,
+        negativeThreshold: 0.1,
+        timeoutMs: 10000,
+        maxRetries: 3,
+      },
+    } as Config);
+
+    const sleeps: number[] = [];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "Model busy" } }), {
+          status: 429,
+          headers: { "retry-after": "3" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: "Model busy" } }), {
+          status: 429,
+          headers: { "retry-after": "90" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: "nace-ai/drex-max-v2-20261214",
+            provider: "DeepInfra",
+            answers: {
+              is_target: { noul: 0.97 },
+              is_affiliate_scareware: { noul: 0.01 },
+            },
+          }),
+          { status: 200 }
+        )
+      );
+
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new DecisionModelService(async (ms) => {
+      sleeps.push(ms);
+    });
+
+    const result = await service.classifyTarget(tinyPng);
+    expect(result?.model).toBe("nace-ai/drex-max-v2-20261214");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sleeps).toEqual([3000, 5000]);
+    expect(mockSendSystemAlert).not.toHaveBeenCalled();
+  });
+
+  it("uses full maxRetries on primary and caps fallback models to 1 retry", async () => {
+    mockReadConfig.mockResolvedValue({
+      openRouterApiKey: "test-key",
+      decisionModel: {
+        enabled: true,
+        mode: "active",
+        actions: { rescue: true, affiliateVeto: true, blanketVeto: true },
+        model: "nace-ai/drex-max-v2",
+        fallbackModels: ["subquadratic/subq-snap-1.3", "baseten/bison-1"],
+        strongThreshold: 0.9,
+        reviewThreshold: 0.5,
+        negativeThreshold: 0.1,
+        timeoutMs: 10000,
+        maxRetries: 3,
+      },
+    } as Config);
+
+    const callsByModel: Record<string, number> = {};
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async (_url: string, init?: RequestInit) => {
+        const payload = JSON.parse(String(init?.body)) as { model: string };
+        callsByModel[payload.model] = (callsByModel[payload.model] ?? 0) + 1;
+        if (payload.model === "baseten/bison-1") {
+          return new Response(
+            JSON.stringify({
+              model: "baseten/bison-1-20261120",
+              provider: "BaseTen",
+              answers: {
+                is_target: { noul: 0.02 },
+                is_affiliate_scareware: { noul: 0.01 },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("busy", { status: 429 });
+      });
+
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new DecisionModelService(async () => undefined);
+    const result = await service.classifyTarget(tinyPng);
+
+    expect(result?.model).toBe("baseten/bison-1-20261120");
+    // Primary: 1 initial + 3 retries = 4 attempts
+    expect(callsByModel["nace-ai/drex-max-v2"]).toBe(4);
+    // Fallback #1: 1 initial + capped 1 retry = 2 attempts
+    expect(callsByModel["subquadratic/subq-snap-1.3"]).toBe(2);
+    // Fallback #2: succeeded on first try
+    expect(callsByModel["baseten/bison-1"]).toBe(1);
+  });
+
+  it("alerts on transient total outage after 3 consecutive failures", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => new Response("busy", { status: 429 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const service = new DecisionModelService(async () => undefined);
+    for (let i = 0; i < TRANSIENT_OUTAGE_ALERT_THRESHOLD - 1; i++) {
+      await service.classifyTarget(tinyPng);
+    }
+    expect(service.isHealthy()).toBe(true);
+    expect(mockSendSystemAlert).not.toHaveBeenCalled();
+
+    await service.classifyTarget(tinyPng);
+    expect(service.isHealthy()).toBe(false);
+    expect(mockSendSystemAlert).toHaveBeenCalledTimes(1);
+    expect(mockSendSystemAlert.mock.calls[0][0].title).toContain(
+      "All Decision Models Failed"
+    );
+  });
+
+  it("clamps Retry-After headers and applies bounded jittered backoff", () => {
+    // Clamped Retry-After bounds [1000, 5000]
+    expect(computeRetryDelayMs(0, "0.2", () => 0.5)).toBe(1000);
+    expect(computeRetryDelayMs(0, "30", () => 0.5)).toBe(5000);
+    expect(computeRetryDelayMs(0, "3", () => 0.5)).toBe(3000);
+    expect(computeRetryDelayMs(0, "invalid", () => 0.5)).toBe(1000);
+
+    // Exponential backoff with +/-20% jitter
+    expect(computeRetryDelayMs(0, null, () => 0)).toBe(800);
+    expect(computeRetryDelayMs(0, null, () => 0.5)).toBe(1000);
+    expect(computeRetryDelayMs(0, null, () => 1)).toBe(1200);
+    expect(computeRetryDelayMs(2, null, () => 0.5)).toBe(4000);
   });
 
   it("marks service unhealthy and alerts when all models fail with non-retryable errors", async () => {

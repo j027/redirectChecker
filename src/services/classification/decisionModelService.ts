@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { setTimeout as sleep } from "timers/promises";
 import sharp from "sharp";
 import pool from "../../dbPool.js";
 import {
@@ -14,6 +15,7 @@ import {
   ScamDecision,
 } from "./scamDecision.js";
 import { sendSystemAlert } from "../core/alertService.js";
+import { parseRetryAfterMs } from "../followups/followupHelpers.js";
 
 const OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions";
 const OPENROUTER_MODELS_BASE_URL = "https://openrouter.ai/api/v1/models";
@@ -21,7 +23,30 @@ const DECISION_MODEL_PROMPT_VERSION = "target-v2-affiliate-v1";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 2000;
 const ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
-const TRANSIENT_FAILURE_ALERT_THRESHOLD = 3;
+export const DEFAULT_MAX_RETRIES = 3;
+export const FALLBACK_MAX_RETRIES_CAP = 1;
+export const RETRY_AFTER_MIN_MS = 1000;
+export const RETRY_AFTER_MAX_MS = 5000;
+export const TRANSIENT_FALLBACK_ALERT_THRESHOLD = 8;
+export const TRANSIENT_OUTAGE_ALERT_THRESHOLD = 3;
+
+export function computeRetryDelayMs(
+  attempt: number,
+  retryAfterHeader?: string | null,
+  random: () => number = Math.random
+): number {
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+  if (retryAfterMs != null) {
+    return Math.min(
+      RETRY_AFTER_MAX_MS,
+      Math.max(RETRY_AFTER_MIN_MS, retryAfterMs)
+    );
+  }
+
+  const baseMs = 1000 * 2 ** attempt;
+  const jitterFactor = 0.8 + random() * 0.4;
+  return Math.round(baseMs * jitterFactor);
+}
 
 interface ModelAttemptFailure {
   model: string;
@@ -112,6 +137,10 @@ export class DecisionModelService {
   private alertedFallback = false;
   private alertedOutage = false;
 
+  constructor(
+    private readonly sleepFn: (ms: number) => Promise<void> = sleep
+  ) {}
+
   public isHealthy(): boolean {
     return !this.allModelsDown;
   }
@@ -157,7 +186,8 @@ export class DecisionModelService {
     apiKey: string,
     settings: DecisionModelConfig,
     dataUrl: string,
-    startedAt: number
+    startedAt: number,
+    maxRetries: number
   ): Promise<{ ok: true; result: DecisionModelResult } | { ok: false; failure: ModelAttemptFailure }> {
     const body = {
       model,
@@ -173,7 +203,6 @@ export class DecisionModelService {
       questions: DECISION_MODEL_QUESTION,
     };
 
-    const maxRetries = settings.maxRetries ?? 2;
     let text = "";
     let status: number | null = null;
     let ok = false;
@@ -200,12 +229,15 @@ export class DecisionModelService {
 
         const retryable = status === 429 || status >= 500;
         if (retryable && attempt < maxRetries) {
-          const delayMs = 1000 * 2 ** attempt;
+          const delayMs = computeRetryDelayMs(
+            attempt,
+            response.headers?.get?.("retry-after") ?? null
+          );
           console.warn(
             `[DecisionModel] ${model} HTTP ${status}; retrying in ${delayMs}ms ` +
               `(${attempt + 1}/${maxRetries})`
           );
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          await this.sleepFn(delayMs);
           continue;
         }
 
@@ -424,14 +456,21 @@ export class DecisionModelService {
       const prepared = await this.prepareImage(screenshot);
       const dataUrl = `data:image/jpeg;base64,${prepared.jpeg.toString("base64")}`;
 
+      const configuredMaxRetries = settings.maxRetries ?? DEFAULT_MAX_RETRIES;
+
       for (let i = 0; i < models.length; i++) {
         const model = models[i];
+        const effectiveMaxRetries =
+          i === 0
+            ? configuredMaxRetries
+            : Math.min(configuredMaxRetries, FALLBACK_MAX_RETRIES_CAP);
         const attempt = await this.invokeModel(
           model,
           apiKey,
           settings,
           dataUrl,
-          startedAt
+          startedAt,
+          effectiveMaxRetries
         );
 
         if (attempt.ok) {
@@ -475,7 +514,7 @@ export class DecisionModelService {
             const shouldAlert =
               (primaryFailure?.nonRetryable ||
                 this.consecutiveFallbackCount >=
-                  TRANSIENT_FAILURE_ALERT_THRESHOLD) &&
+                  TRANSIENT_FALLBACK_ALERT_THRESHOLD) &&
               now - this.lastFallbackAlertAt >= ALERT_COOLDOWN_MS;
 
             console.warn(
@@ -542,7 +581,7 @@ export class DecisionModelService {
       const now = Date.now();
       if (
         allNonRetryable ||
-        this.consecutiveTotalFailures >= TRANSIENT_FAILURE_ALERT_THRESHOLD
+        this.consecutiveTotalFailures >= TRANSIENT_OUTAGE_ALERT_THRESHOLD
       ) {
         this.allModelsDown = true;
         if (now - this.lastOutageAlertAt >= ALERT_COOLDOWN_MS) {

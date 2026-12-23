@@ -14,12 +14,15 @@ import type { Config } from "../../../src/config.js";
 import {
   AT_SPI_OPEN_MENU_SCRIPT,
   ChromeUnsafeSiteReportService,
+  LoopbackCdpClient,
   SAFE_BROWSING_GOOGLE_PROXY_BYPASS,
   buildChromeUnsafeSiteEnv,
   buildChromeUnsafeSiteLaunchConfig,
+  buildDeferredDialogButtonClickExpression,
   buildReporterTrapNeutralizerScript,
   extractJsonObjects,
   findMatchingUserReportPing,
+  formatCsdResponseSnippet,
   isSafeBrowsingInterstitial,
   parseSafeBrowsingCsdSnapshot,
   seedChromeUnsafeSiteProfile,
@@ -264,6 +267,124 @@ describe("Safe Browsing CSD ping parsing", () => {
     expect(match!.request.isUserReport).toBe(true);
     expect(match!.request.clientSideDetectionType).toBe(11);
   });
+
+  it("formats concise CSD response snippets for /report_log", () => {
+    const withResponse = formatCsdResponseSnippet({
+      request: {
+        url: "https://scam.example/",
+        clientSideDetectionType: "USER_REPORT",
+        isUserReport: true,
+        hasScreenshot: true,
+        clientScore: 0.87,
+        raw: {},
+      },
+      response: { phishy: true, raw: {} },
+    });
+    expect(withResponse).toBe(
+      "CSD USER_REPORT verified (screenshot: yes, score: 0.87, phishy: true)"
+    );
+    expect(withResponse.length).toBeLessThan(160);
+
+    const withoutResponse = formatCsdResponseSnippet({
+      request: {
+        url: "https://scam.example/",
+        clientSideDetectionType: 11,
+        isUserReport: true,
+        hasScreenshot: false,
+        clientScore: null,
+        raw: {},
+      },
+      response: null,
+    });
+    expect(withoutResponse).toBe("CSD USER_REPORT verified (screenshot: no)");
+
+    const zeroScore = formatCsdResponseSnippet({
+      request: {
+        url: "https://scam.example/",
+        clientSideDetectionType: "USER_REPORT",
+        isUserReport: true,
+        hasScreenshot: true,
+        clientScore: 0,
+        raw: {},
+      },
+      response: { phishy: false, raw: {} },
+    });
+    expect(zeroScore).toBe(
+      "CSD USER_REPORT verified (screenshot: yes, score: 0, phishy: false)"
+    );
+  });
+});
+
+describe("Dialog click deferral and LoopbackCdpClient session detach", () => {
+  it("defers button click via setTimeout and returns false when missing or disabled", async () => {
+    const expr = buildDeferredDialogButtonClickExpression("#cancel-button");
+    expect(expr).toContain("setTimeout");
+
+    let clicked = false;
+    const enabledBtn = {
+      disabled: false,
+      click: () => {
+        clicked = true;
+      },
+    };
+    const runExpr = (btn: typeof enabledBtn | null) => {
+      const fakeDoc = {
+        querySelector: () => ({
+          shadowRoot: {
+            querySelector: (sel: string) =>
+              sel === "#cancel-button" ? btn : null,
+          },
+        }),
+      };
+      return new Function("document", `return (${expr});`)(fakeDoc);
+    };
+
+    expect(runExpr(null)).toBe(false);
+    expect(runExpr({ disabled: true, click: () => {} })).toBe(false);
+    expect(runExpr(enabledBtn)).toBe(true);
+    expect(clicked).toBe(false);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(clicked).toBe(true);
+  });
+
+  it("immediately rejects pending session calls when Target.detachedFromTarget arrives", async () => {
+    const client = new LoopbackCdpClient();
+    const sentPayloads: Array<{ id: number; sessionId?: string }> = [];
+    (client as any).ws = {
+      readyState: WebSocket.OPEN,
+      send: (raw: string) => {
+        sentPayloads.push(JSON.parse(raw));
+      },
+      close: () => {},
+    };
+
+    const detachedPromise = client.send(
+      "Runtime.evaluate",
+      { expression: "1+1" },
+      "session-dead",
+      15_000
+    );
+    const otherPromise = client.send(
+      "Runtime.evaluate",
+      { expression: "2+2" },
+      "session-alive",
+      15_000
+    );
+
+    client.handleIncomingMessage({
+      method: "Target.detachedFromTarget",
+      params: { sessionId: "session-dead" },
+    });
+
+    await expect(detachedPromise).rejects.toThrow("CDP target session detached");
+
+    const aliveMsg = sentPayloads.find((p) => p.sessionId === "session-alive")!;
+    client.handleIncomingMessage({
+      id: aliveMsg.id,
+      result: { result: { value: 4 } },
+    });
+    await expect(otherPromise).resolves.toEqual({ result: { value: 4 } });
+  });
 });
 
 describe("URL and interstitial helpers", () => {
@@ -411,7 +532,11 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
       if (calls === 1) {
         return { status: "error", errorMessage: "dialog did not open" };
       }
-      return { status: "success", metadata: { csd_ping_verified: true } };
+      return {
+        status: "success",
+        responseSnippet: "CSD USER_REPORT verified (screenshot: yes, score: 0)",
+        metadata: { csd_ping_verified: true },
+      };
     });
 
     const service = new ChromeUnsafeSiteReportService({
@@ -433,6 +558,9 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
         params[1] === "success"
     );
     expect(successFinish).toBeDefined();
+    expect(successFinish![1][5]).toBe(
+      "CSD USER_REPORT verified (screenshot: yes, score: 0)"
+    );
     expect(JSON.parse(String(successFinish![1][8]))).toMatchObject({
       attempts: 2,
       csd_ping_verified: true,
@@ -446,6 +574,7 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
       async (): Promise<ChromeUnsafeSiteRunResult> => ({
         status: "skipped",
         reason: "already_flagged_by_safe_browsing",
+        responseSnippet: "Skipped: already flagged by Safe Browsing",
       })
     );
 
@@ -466,9 +595,41 @@ describe("ChromeUnsafeSiteReportService queue, retries, and rotation", () => {
         params[1] === "skipped"
     );
     expect(finishCall).toBeDefined();
+    expect(finishCall![1][5]).toBe("Skipped: already flagged by Safe Browsing");
     expect(JSON.parse(String(finishCall![1][8]))).toMatchObject({
       reason: "already_flagged_by_safe_browsing",
     });
+
+    await service.close();
+  });
+
+  it("leaves response_snippet null on terminal error so /report_log displays error_message", async () => {
+    const runSingleReportFn = vi.fn(
+      async (): Promise<ChromeUnsafeSiteRunResult> => ({
+        status: "error",
+        errorMessage: "no USER_REPORT ping",
+      })
+    );
+
+    const service = new ChromeUnsafeSiteReportService({
+      readConfigFn: async () => mockConfig(),
+      sleepFn: async () => {},
+      retryDelayMs: 1,
+      runSingleReportFn,
+    });
+
+    await service.enqueueReport("https://broken.example/");
+    await new Promise((r) => setTimeout(r, 30));
+
+    const errorFinish = mockQuery.mock.calls.find(
+      ([sql, params]) =>
+        String(sql).includes("UPDATE report_submissions") &&
+        Array.isArray(params) &&
+        params[1] === "error"
+    );
+    expect(errorFinish).toBeDefined();
+    expect(errorFinish![1][5]).toBeNull();
+    expect(errorFinish![1][6]).toBe("no USER_REPORT ping");
 
     await service.close();
   });

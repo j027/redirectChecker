@@ -203,6 +203,7 @@ export type ChromeUnsafeSiteRunStatus = "success" | "skipped" | "error";
 export interface ChromeUnsafeSiteRunResult {
   status: ChromeUnsafeSiteRunStatus;
   reason?: string;
+  responseSnippet?: string;
   errorMessage?: string;
   metadata?: Record<string, unknown>;
 }
@@ -466,6 +467,51 @@ export function findMatchingUserReportPing(
 }
 
 /**
+ * Formats a concise human-readable summary of a verified `USER_REPORT` CSD
+ * ping for `report_submissions.response_snippet` (displayed in Discord
+ * `/report_log`).
+ */
+export function formatCsdResponseSnippet(matchedPing: MatchedCsdPing): string {
+  const rawType = matchedPing.request.clientSideDetectionType;
+  const detectionType =
+    rawType === 11 ||
+    (typeof rawType === "string" &&
+      rawType.toUpperCase().includes("USER_REPORT"))
+      ? "USER_REPORT"
+      : String(rawType ?? "USER_REPORT");
+
+  const details: string[] = [
+    `screenshot: ${matchedPing.request.hasScreenshot ? "yes" : "no"}`,
+  ];
+  if (matchedPing.request.clientScore !== null) {
+    details.push(`score: ${matchedPing.request.clientScore}`);
+  }
+  if (matchedPing.response?.phishy != null) {
+    details.push(`phishy: ${matchedPing.response.phishy}`);
+  }
+
+  return `CSD ${detectionType} verified (${details.join(", ")})`;
+}
+
+/**
+ * Builds a script that triggers a button click inside `report-unsafe-site-app`
+ * on the next macrotask (`setTimeout(..., 0)`). Chrome's Cancel handler calls
+ * `closeDialog()` synchronously, which destroys the WebUI target before
+ * `Runtime.evaluate` can return its CDP response unless the click is deferred.
+ */
+export function buildDeferredDialogButtonClickExpression(
+  selector: string
+): string {
+  const quoted = JSON.stringify(selector);
+  return `(() => {
+    const btn = document.querySelector('report-unsafe-site-app')?.shadowRoot?.querySelector(${quoted});
+    if (!btn || btn.disabled) return false;
+    setTimeout(() => { btn.click(); }, 0);
+    return true;
+  })()`;
+}
+
+/**
  * Neutralizes fullscreen, pointer-lock, and keyboard-lock traps while keeping
  * `document.fullscreenEnabled === true` so click-to-reveal tech support scams
  * still execute their reveal logic on click without hiding Chrome's
@@ -598,7 +644,7 @@ async function cleanStaleProfileLocks(profileDir: string): Promise<void> {
  * Patchright's page `CDPSession` cannot pass a child `sessionId` to evaluate JS
  * inside an attached `chrome://feedback/report-unsafe-site` dialog target.
  */
-class LoopbackCdpClient {
+export class LoopbackCdpClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<
@@ -607,12 +653,57 @@ class LoopbackCdpClient {
       resolve: (value: Record<string, unknown>) => void;
       reject: (err: Error) => void;
       timer: NodeJS.Timeout;
+      sessionId?: string;
     }
   >();
   private listeners = new Map<
     string,
     Array<(params: Record<string, unknown>, sessionId?: string) => void>
   >();
+
+  handleIncomingMessage(msg: CdpMessage): void {
+    if (msg.id != null && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id)!;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message || "CDP error"));
+      } else {
+        entry.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    if (msg.method === "Target.detachedFromTarget") {
+      const detachedSessionId =
+        typeof msg.params?.sessionId === "string"
+          ? msg.params.sessionId
+          : null;
+      if (detachedSessionId) {
+        for (const [id, entry] of this.pending.entries()) {
+          if (entry.sessionId === detachedSessionId) {
+            clearTimeout(entry.timer);
+            entry.reject(new Error("CDP target session detached"));
+            this.pending.delete(id);
+          }
+        }
+      }
+    }
+
+    if (msg.method && this.listeners.has(msg.method)) {
+      const callbacks = this.listeners.get(msg.method)!;
+      for (const fn of callbacks) {
+        try {
+          fn(msg.params ?? {}, msg.sessionId);
+        } catch (err) {
+          console.error(
+            `[chrome-unsafe-site] CDP listener error (${msg.method}):`,
+            err
+          );
+        }
+      }
+    }
+  }
 
   async connect(wsUrl: string, timeoutMs: number = 10_000): Promise<void> {
     await new Promise<void>((resolve, reject) => {
@@ -636,28 +727,7 @@ class LoopbackCdpClient {
           const raw =
             typeof event.data === "string" ? event.data : String(event.data);
           const msg = JSON.parse(raw) as CdpMessage;
-          if (msg.id != null && this.pending.has(msg.id)) {
-            const entry = this.pending.get(msg.id)!;
-            this.pending.delete(msg.id);
-            clearTimeout(entry.timer);
-            if (msg.error) {
-              entry.reject(new Error(msg.error.message || "CDP error"));
-            } else {
-              entry.resolve(msg.result ?? {});
-            }
-          } else if (msg.method && this.listeners.has(msg.method)) {
-            const callbacks = this.listeners.get(msg.method)!;
-            for (const fn of callbacks) {
-              try {
-                fn(msg.params ?? {}, msg.sessionId);
-              } catch (err) {
-                console.error(
-                  `[chrome-unsafe-site] CDP listener error (${msg.method}):`,
-                  err
-                );
-              }
-            }
-          }
+          this.handleIncomingMessage(msg);
         } catch {
           // Ignore malformed frames
         }
@@ -708,7 +778,7 @@ class LoopbackCdpClient {
         reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, sessionId });
       const payload = sessionId
         ? { id, sessionId, method, params }
         : { id, method, params };
@@ -1428,6 +1498,7 @@ export class ChromeUnsafeSiteReportService {
       this.counters.submitted++;
       await finishReport(task.submissionId, {
         status: "success",
+        responseSnippet: result.responseSnippet ?? null,
         metadata: {
           attempts: task.attempts,
           ...(result.metadata ?? {}),
@@ -1441,6 +1512,7 @@ export class ChromeUnsafeSiteReportService {
       this.counters.skipped++;
       await finishReport(task.submissionId, {
         status: "skipped",
+        responseSnippet: result.responseSnippet ?? null,
         metadata: {
           attempts: task.attempts,
           ...(result.reason ? { reason: result.reason } : {}),
@@ -1744,6 +1816,7 @@ export class ChromeUnsafeSiteReportService {
           return {
             status: "skipped",
             reason: "already_flagged_by_safe_browsing",
+            responseSnippet: "Skipped: already flagged by Safe Browsing",
             metadata: { landed_url: currentUrl },
           };
         }
@@ -1776,6 +1849,7 @@ export class ChromeUnsafeSiteReportService {
         return {
           status: "skipped",
           reason: "already_flagged_by_safe_browsing",
+          responseSnippet: "Skipped: already flagged by Safe Browsing",
           metadata: { landed_url: preClickUrl },
         };
       }
@@ -1806,6 +1880,7 @@ export class ChromeUnsafeSiteReportService {
         return {
           status: "skipped",
           reason: "already_flagged_by_safe_browsing",
+          responseSnippet: "Skipped: already flagged by Safe Browsing",
           metadata: { landed_url: landedUrl },
         };
       }
@@ -1879,14 +1954,23 @@ export class ChromeUnsafeSiteReportService {
       }
 
       if (options.dryRun) {
-        await cdp.send(
+        const cancelRes = await cdp.send(
           "Runtime.evaluate",
           {
-            expression: `document.querySelector('report-unsafe-site-app')?.shadowRoot?.querySelector('#cancel-button')?.click()`,
+            expression:
+              buildDeferredDialogButtonClickExpression("#cancel-button"),
             returnByValue: true,
           },
           dialogSessionId
         );
+        const cancelClicked = Boolean(
+          (cancelRes.result as { value?: boolean } | undefined)?.value
+        );
+        if (!cancelClicked) {
+          throw new Error(
+            "Cancel button not found or disabled in Report Unsafe Site dialog"
+          );
+        }
         const closed = await this.waitForTargetDestroyed(
           cdp,
           dialogTarget.targetId,
@@ -1895,8 +1979,10 @@ export class ChromeUnsafeSiteReportService {
         if (!closed) {
           throw new Error("Report Unsafe Site dialog did not close after Cancel click");
         }
+        dialogSessionId = null;
         return {
           status: "success",
+          responseSnippet: "Dry run canceled (dialog & screenshot verified)",
           metadata: {
             dry_run: true,
             dialog_page_url: state.pageUrl,
@@ -1911,19 +1997,24 @@ export class ChromeUnsafeSiteReportService {
       const beforeSnapshot = await this.readCsdSnapshot(safeBrowsingPage);
 
       // Click the Send button inside report-unsafe-site-app's shadow DOM.
-      await cdp.send(
+      const sendRes = await cdp.send(
         "Runtime.evaluate",
         {
-          expression: `(() => {
-            const btn = document.querySelector('report-unsafe-site-app')?.shadowRoot?.querySelector('cr-button.action-button');
-            if (!btn || btn.disabled) return false;
-            btn.click();
-            return true;
-          })()`,
+          expression: buildDeferredDialogButtonClickExpression(
+            "cr-button.action-button"
+          ),
           returnByValue: true,
         },
         dialogSessionId
       );
+      const sendClicked = Boolean(
+        (sendRes.result as { value?: boolean } | undefined)?.value
+      );
+      if (!sendClicked) {
+        throw new Error(
+          "Send button not found or disabled in Report Unsafe Site dialog"
+        );
+      }
 
       const dialogClosed = await this.waitForTargetDestroyed(
         cdp,
@@ -1936,16 +2027,19 @@ export class ChromeUnsafeSiteReportService {
           .send(
             "Runtime.evaluate",
             {
-              expression: `document.querySelector('report-unsafe-site-app')?.shadowRoot?.querySelector('#cancel-button')?.click()`,
+              expression:
+                buildDeferredDialogButtonClickExpression("#cancel-button"),
               returnByValue: true,
             },
-            dialogSessionId
+            dialogSessionId,
+            3_000
           )
           .catch(() => {});
         throw new Error(
           `Report Unsafe Site dialog did not close within ${DIALOG_SEND_CLOSE_TIMEOUT_MS}ms after clicking Send`
         );
       }
+      dialogSessionId = null;
 
       // Verify outgoing USER_REPORT CSD ping in chrome://safe-browsing/#tab-reporting.
       let matchedPing: MatchedCsdPing | null = null;
@@ -1972,6 +2066,7 @@ export class ChromeUnsafeSiteReportService {
 
       return {
         status: "success",
+        responseSnippet: formatCsdResponseSnippet(matchedPing),
         metadata: {
           dialog_page_url: state.pageUrl,
           landed_url: landedUrl,
@@ -1991,10 +2086,12 @@ export class ChromeUnsafeSiteReportService {
           .send(
             "Runtime.evaluate",
             {
-              expression: `document.querySelector('report-unsafe-site-app')?.shadowRoot?.querySelector('#cancel-button')?.click()`,
+              expression:
+                buildDeferredDialogButtonClickExpression("#cancel-button"),
               returnByValue: true,
             },
-            dialogSessionId
+            dialogSessionId,
+            3_000
           )
           .catch(() => {});
       }

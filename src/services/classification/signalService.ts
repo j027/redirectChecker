@@ -65,6 +65,30 @@ const ADDITIONAL_THIRD_PARTY_HOSTING = [
   "azurecontainerapps.io",
 ];
 
+/**
+ * Checks if a hostname is hosted on a third-party/shared platform using the
+ * PSL private suffix list plus additional known hosting domains not in PSL.
+ */
+export function isThirdPartyHostingHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/, "");
+  if (!normalized || isIP(normalized) !== 0) {
+    return false;
+  }
+
+  const parsed = parseTldts(normalized, { allowPrivateDomains: true });
+  if (parsed.isPrivate === true) {
+    return true;
+  }
+
+  for (const domain of ADDITIONAL_THIRD_PARTY_HOSTING) {
+    if (normalized === domain || normalized.endsWith(`.${domain}`)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export class SignalService {
   private signals: DetectedSignals = createEmptySignals();
   private apiCallListenerAttached: boolean = false;
@@ -557,22 +581,7 @@ export class SignalService {
    * Also checks against a small list of known hosts not in the PSL
    */
   public checkIsThirdPartyHosting(hostname: string): boolean {
-    const parsed = parseTldts(hostname, { allowPrivateDomains: true });
-    
-    // Check PSL private suffixes (blogspot.com, github.io, ondigitalocean.app, etc.)
-    if (parsed.isPrivate === true) {
-      return true;
-    }
-
-    // Check additional domains not in PSL
-    const lowercaseHostname = hostname.toLowerCase();
-    for (const domain of ADDITIONAL_THIRD_PARTY_HOSTING) {
-      if (lowercaseHostname === domain || lowercaseHostname.endsWith(`.${domain}`)) {
-        return true;
-      }
-    }
-
-    return false;
+    return isThirdPartyHostingHostname(hostname);
   }
 
   /**

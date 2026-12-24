@@ -7,6 +7,7 @@ import { hasStrictRedirectToken } from "../../utils/urlUtils.js";
 import { RedirectType } from "../../redirectType.js";
 import { reportSite } from "../reporting/reportService.js";
 import { initTakedownStatusForDestination } from "../takedowns/takedownMonitorService.js";
+import { destinationInfraService } from "../takedowns/destinationInfraService.js";
 import { aiClassifierService, ClassificationResult } from "../classification/aiClassifierService.js";
 import { DetectedSignals } from "../classification/signalService.js";
 import { decideScam, type ScamDecision } from "../classification/scamDecision.js";
@@ -461,6 +462,13 @@ async function processRedirectEntry(
         existingDestination.id,
         classificationResult.decisionModel ?? null
       );
+      if (isScam) {
+        void destinationInfraService.captureSnapshotForDestination(
+          existingDestination.id,
+          effectiveDestination,
+          "discovery"
+        );
+      }
       return;
     }
 
@@ -529,6 +537,13 @@ async function processRedirectEntry(
       destinationId,
       classificationResult.decisionModel ?? null
     );
+    if (isScam) {
+      void destinationInfraService.captureSnapshotForDestination(
+        destinationId,
+        effectiveDestination,
+        "discovery"
+      );
+    }
   } catch (error) {
     // If an error occurs, roll back the transaction
     await client.query('ROLLBACK');

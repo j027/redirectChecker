@@ -14,6 +14,7 @@ import { scamStatsMonthlyCommand } from "./scamStatsMonthly.js";
 import { abuseReportsCommand } from "./abuseReports.js";
 import { reportLogCommand } from "./reportLog.js";
 import { reportStatsCommand } from "./reportStats.js";
+import { infraStatsCommand } from "./infraStats.js";
 import { reportFollowupsCommand } from "./reportFollowups.js";
 import { reportIssueReviewCommand } from "./reportIssueReview.js";
 import { proxyCommand } from "./proxy.js";
@@ -36,6 +37,7 @@ export const commands: CommandDefinition[] = [
   abuseReportsCommand,
   reportLogCommand,
   reportStatsCommand,
+  infraStatsCommand,
   reportFollowupsCommand,
   reportIssueReviewCommand,
   proxyCommand

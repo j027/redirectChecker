@@ -8,6 +8,7 @@ import { userAgentService } from "../browser/userAgentService.js";
 import { fetch, ProxyAgent } from "undici";
 import { PoolClient } from "pg";
 import { checkUrlsSafeBrowsingV5, type SafeBrowsingCheckResult } from "./safeBrowsingV5Service.js";
+import { destinationInfraService } from "./destinationInfraService.js";
 
 // Configuration
 const SAFEBROWSING_BATCH_SIZE = 500; // Maximum URLs to check in one SafeBrowsing batch
@@ -697,6 +698,11 @@ async function checkDnsResolvability(destination: TakedownStatusRecord): Promise
 
       const hostname = new URL(destination.destination_url).hostname;
       console.log(`Marked ${hostname} as DNS unresolvable (NXDOMAIN)`);
+      void destinationInfraService.captureSnapshotForDestination(
+        destination.redirect_destination_id,
+        destination.destination_url,
+        "dns_down"
+      );
     } finally {
       client.release();
     }

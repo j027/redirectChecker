@@ -55,6 +55,10 @@ export interface ClassificationResult {
   bombDetected: boolean;
   /** Advisory target probability from the configured decision model. */
   decisionModel?: DecisionModelResult | null;
+  /** Rendered visible body text captured across all frames right beside the screenshot. */
+  visibleText?: string;
+  /** Deduplicated `tel:` href values captured across all frames right beside the screenshot. */
+  telHrefs?: string[];
 }
 
 export interface ClassifyUrlOptions {
@@ -331,11 +335,12 @@ export class AiClassifierService {
       // Redact server IPs from the rendered page before capturing
       await redactIpAddressesFromPage(page);
 
-      // Capture screenshot and HTML before anything can detonate: scam pages
-      // commonly fork-bomb on unload, so the evidence must be taken first.
+      // Capture screenshot, HTML, and live rendered text/tel links across all frames
+      // before anything can detonate: scam pages commonly fork-bomb on unload.
       const screenshot = await page.screenshot();
       const html = await page.content();
       const currentUrl = page.url();
+      const { visibleText, telHrefs } = await this.captureVisibleTextAndTelLinks(page);
 
       // Check if URL is whitelisted
       if (this.isWhitelisted(currentUrl)) {
@@ -447,6 +452,8 @@ export class AiClassifierService {
         signals,
         bombDetected,
         decisionModel,
+        visibleText,
+        telHrefs,
       };
     } catch (error) {
       console.error(`Error classifying URL ${url}:`, error);
@@ -585,6 +592,44 @@ export class AiClassifierService {
     const pageClosed = await withTimeout(page.close(), "page.close");
     const contextClosed = await withTimeout(context.close(), "context.close");
     return pageClosed && contextClosed;
+  }
+
+  private async captureVisibleTextAndTelLinks(
+    page: Page
+  ): Promise<{ visibleText: string; telHrefs: string[] }> {
+    const textChunks: string[] = [];
+    const telSet = new Set<string>();
+    let totalLen = 0;
+    const MAX_TEXT_LEN = 50_000;
+
+    for (const frame of page.frames()) {
+      try {
+        if (frame.isDetached()) continue;
+        const result = await frame.evaluate(() => {
+          const text = document.body?.innerText || "";
+          const tels = Array.from(document.querySelectorAll('a[href^="tel:"]'))
+            .map((el) => el.getAttribute("href") || "")
+            .filter(Boolean);
+          return { text, tels };
+        });
+        for (const tel of result.tels) {
+          telSet.add(tel);
+        }
+        if (result.text && totalLen < MAX_TEXT_LEN) {
+          const remaining = MAX_TEXT_LEN - totalLen;
+          const slice = result.text.slice(0, remaining);
+          textChunks.push(slice);
+          totalLen += slice.length;
+        }
+      } catch {
+        // Ignore detached or cross-origin frames that fail evaluation.
+      }
+    }
+
+    return {
+      visibleText: textChunks.join("\n"),
+      telHrefs: [...telSet],
+    };
   }
 
   public async runInference(

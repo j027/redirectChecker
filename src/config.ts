@@ -210,6 +210,44 @@ export interface DecisionModelConfig {
   maxImageSide?: number;
 }
 
+export interface PhoneExtractionConfig {
+  /** Whether OpenRouter vision fallback runs when URL + DOM extraction find 0 numbers. Defaults to true. */
+  visionFallbackEnabled?: boolean;
+  /** Ordered rolling OpenRouter vision models tried on fallback. */
+  visionFallbackModels?: string[];
+  /** Per-request timeout in ms for OpenRouter vision fallback. Defaults to 15000. */
+  timeoutMs?: number;
+}
+
+export interface ResolvedPhoneExtractionConfig {
+  visionFallbackEnabled: boolean;
+  visionFallbackModels: string[];
+  timeoutMs: number;
+}
+
+export const DEFAULT_PHONE_VISION_MODELS = [
+  "~deepseek/deepseek-flash-latest",
+  "~openai/gpt-luna-latest",
+  "~anthropic/claude-haiku-latest",
+] as const;
+
+export function resolvePhoneExtractionConfig(
+  cfg?: PhoneExtractionConfig
+): ResolvedPhoneExtractionConfig {
+  const models = Array.isArray(cfg?.visionFallbackModels)
+    ? cfg.visionFallbackModels.map((m) => m.trim()).filter(Boolean)
+    : [];
+  return {
+    visionFallbackEnabled: cfg?.visionFallbackEnabled ?? true,
+    visionFallbackModels:
+      models.length > 0 ? models : [...DEFAULT_PHONE_VISION_MODELS],
+    timeoutMs:
+      typeof cfg?.timeoutMs === "number" && cfg.timeoutMs > 0
+        ? cfg.timeoutMs
+        : 15_000,
+  };
+}
+
 export type Config = {
   token: string;
   guildId: string;
@@ -254,6 +292,8 @@ export type Config = {
   openRouterApiKey?: string;
   /** Optional advisory decision-model settings. */
   decisionModel?: DecisionModelConfig;
+  /** Optional scam phone number extraction / OpenRouter vision fallback settings. */
+  phoneExtraction?: PhoneExtractionConfig;
   /**
    * Per-hunter enable flags for the ad hunter cycle. Absent hunters default
    * to enabled, so omitting this object preserves the original behavior.

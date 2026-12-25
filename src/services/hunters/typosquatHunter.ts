@@ -22,6 +22,7 @@ import {
   type TyposquatSelection,
 } from "./typosquatPoolService.js";
 import { maybeEnqueuePushCandidate } from "./webPushInboxService.js";
+import { extractRefererFromRedirectPath } from "../../utils/webPushUtils.js";
 
 const DEFAULT_SOFT_BATCH_BUDGET_MS = 240_000;
 
@@ -284,7 +285,7 @@ export class TyposquatHunter {
       return "error";
     }
 
-    const { screenshot, html, redirectionPath, signals } = result;
+    const { screenshot, html, redirectionPath, signals, cookies } = result;
     const finalUrl = redirectionPath[redirectionPath.length - 1] || typosquat;
 
     console.log(`Typosquat ${typosquat} redirected to ${finalUrl}`);
@@ -468,6 +469,8 @@ export class TyposquatHunter {
           signals,
           sourceHunter: "typosquat",
           isScam: finalIsScam,
+          referer: extractRefererFromRedirectPath(redirectionPath, finalUrl, typosquat),
+          cookies,
         });
       }
 

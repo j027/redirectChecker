@@ -1,4 +1,4 @@
-import { Browser, BrowserContext } from "patchright";
+import { Browser, BrowserContext, type Cookie } from "patchright";
 import {
   blockGoogleAnalytics,
   blockMailtoLinks,
@@ -48,6 +48,7 @@ export interface ProcessAdResult {
   html: string;
   redirectionPath: string[];
   signals: DetectedSignals;
+  cookies?: Cookie[];
 }
 
 // Individual hunter instances - each with their own browser
@@ -247,6 +248,7 @@ export class HunterService {
     let html: string | null = null;
     let redirectionPath: string[] | null = null;
     let signals: DetectedSignals = createEmptySignals();
+    let cookies: Cookie[] = [];
 
     try {
       await spoofWindowsChrome(context, page);
@@ -284,6 +286,7 @@ export class HunterService {
       const finalUrl = redirectionPath[redirectionPath.length - 1] || adDestination;
       await signalService.detectAllSignals(page, finalUrl);
       signals = signalService.getSignals();
+      cookies = await context.cookies([finalUrl]).catch(() => []);
       
       if (signalService.hasWeightedSignal()) {
         console.log(`🚨 Weighted signals detected for ad ${adDestination}:`, signals);
@@ -298,7 +301,7 @@ export class HunterService {
       }
     }
 
-    return { screenshot, html, redirectionPath, signals };
+    return { screenshot, html, redirectionPath, signals, cookies };
   }
 
   /**

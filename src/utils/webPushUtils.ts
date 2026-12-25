@@ -49,6 +49,8 @@ const SERVICE_WORKER_REGISTER_PATTERN =
 const PUSH_TRAP_LURE_PATTERN =
   /\b(?:click\s+allow|press\s+allow|tap\s+allow|allow\s+notifications?|finish\s+verification|confirm\s+you\s+are\s+(?:not\s+a\s+robot|human)|i(?:'m|\s+am)\s+not\s+a\s+robot|verify\s+to\s+continue|allow\s+to\s+continue|enable\s+notifications?\s+to\s+continue)\b/i;
 
+const MAX_FAILURE_ERROR_LENGTH = 400;
+
 /**
  * Validates an HTTP(S) URL and returns its normalized origin (scheme + host + port),
  * or null if invalid or non-HTTP(S).
@@ -116,6 +118,101 @@ export function detectPushTrapInHtml(
   }
 
   return { isPushTrap: false, reason: null };
+}
+
+/**
+ * Decides whether a non-scam ad landing page should be enqueued for organic
+ * Web Push subscription. Prioritizes HTML push-ad SDK / lure detection, accepts
+ * unsolicited `pushManager.subscribe()` calls, and requires `Notification.requestPermission()`
+ * to be corroborated by push-trap HTML signals (lure or SW registration) so
+ * ordinary retail promo prompts are skipped.
+ */
+export function evaluatePushCandidateDetection(params: {
+  html: string;
+  url: string;
+  signals: {
+    notificationPermissionRequested?: boolean;
+    pushSubscribeRequested?: boolean;
+  };
+}): PushTrapDetectionResult {
+  const htmlCheck = detectPushTrapInHtml(params.html, params.url);
+  if (htmlCheck.isPushTrap) {
+    return htmlCheck;
+  }
+
+  if (params.signals.pushSubscribeRequested) {
+    return { isPushTrap: true, reason: "signal_push_subscribe" };
+  }
+
+  if (params.signals.notificationPermissionRequested) {
+    const sample =
+      typeof params.html === "string" && params.html.length > 512_000
+        ? params.html.slice(0, 512_000)
+        : params.html || "";
+    if (PUSH_TRAP_LURE_PATTERN.test(sample)) {
+      return {
+        isPushTrap: true,
+        reason: "signal_notification_permission_lure",
+      };
+    }
+    if (SERVICE_WORKER_REGISTER_PATTERN.test(sample)) {
+      return {
+        isPushTrap: true,
+        reason: "signal_notification_permission_sw",
+      };
+    }
+  }
+
+  return { isPushTrap: false, reason: null };
+}
+
+/**
+ * Extracts the most recent upstream HTTP(S) hop before `finalUrl` to pass as a
+ * `Referer` header during Web Push subscription replay.
+ */
+export function extractRefererFromRedirectPath(
+  redirectionPath: string[],
+  finalUrl: string,
+  fallback?: string
+): string | undefined {
+  for (let i = redirectionPath.length - 1; i >= 0; i--) {
+    const hop = redirectionPath[i];
+    if (
+      typeof hop === "string" &&
+      /^https?:\/\//i.test(hop) &&
+      hop !== finalUrl
+    ) {
+      return hop;
+    }
+  }
+  if (
+    typeof fallback === "string" &&
+    /^https?:\/\//i.test(fallback) &&
+    fallback !== finalUrl
+  ) {
+    return fallback;
+  }
+  return undefined;
+}
+
+/**
+ * Formats a compact diagnostic `last_error` string for failed Web Push
+ * subscription attempts, capped to fit comfortably in `webpush_subscriptions.last_error`.
+ */
+export function formatPushFailureError(details: {
+  clicked: boolean;
+  replayedSource: boolean;
+  traceEvents: string[];
+}): string {
+  const uniqueTraces = details.traceEvents.slice(0, 10).join(",");
+  const full =
+    `no_fcm_subscription_created ` +
+    `(clicked=${details.clicked}, replayed=${details.replayedSource}, ` +
+    `traces=${uniqueTraces || "none"})`;
+  if (full.length <= MAX_FAILURE_ERROR_LENGTH) {
+    return full;
+  }
+  return `${full.slice(0, MAX_FAILURE_ERROR_LENGTH - 4)}...)`;
 }
 
 function asNonEmptyString(value: unknown): string | null {

@@ -3,8 +3,11 @@ import {
   WEBPUSH_FCM_PROXY_BYPASS,
   buildWebPushProxyConfig,
   detectPushTrapInHtml,
+  evaluatePushCandidateDetection,
   extractFallbackClickUrl,
   extractOrigin,
+  extractRefererFromRedirectPath,
+  formatPushFailureError,
   isNotificationExpired,
   parseSubscriptionPost,
 } from "../../src/utils/webPushUtils.js";
@@ -217,6 +220,118 @@ describe("webPushUtils", () => {
       expect(cfg.bypass).toBe(
         "mtalk.google.com,android.clients.google.com,*.googleapis.com,127.0.0.1,localhost"
       );
+    });
+  });
+
+  describe("evaluatePushCandidateDetection", () => {
+    it("rejects bare Notification.requestPermission on ordinary retail HTML", () => {
+      const retailHtml = `
+        <html><body>
+          <h1>Spring Sale — Shop Now</h1>
+          <p>Sign up for deals and order updates.</p>
+          <script src="https://cdn.shop.example.com/app.js"></script>
+        </body></html>
+      `;
+      expect(
+        evaluatePushCandidateDetection({
+          html: retailHtml,
+          url: "https://shop.example.com/",
+          signals: { notificationPermissionRequested: true, pushSubscribeRequested: false },
+        })
+      ).toEqual({ isPushTrap: false, reason: null });
+    });
+
+    it("prioritizes push-ad SDK detection and accepts pushSubscribeRequested or corroborated permission prompts", () => {
+      expect(
+        evaluatePushCandidateDetection({
+          html: `<script src="https://cdn.dlserve.ai/sdk.js"></script>`,
+          url: "https://trap.example.com/offer",
+          signals: { notificationPermissionRequested: true },
+        })
+      ).toEqual({ isPushTrap: true, reason: "html_sdk:dlserve.ai" });
+
+      expect(
+        evaluatePushCandidateDetection({
+          html: `<html><body>News</body></html>`,
+          url: "https://news.example.org/p/1",
+          signals: { pushSubscribeRequested: true },
+        })
+      ).toEqual({ isPushTrap: true, reason: "signal_push_subscribe" });
+
+      expect(
+        evaluatePushCandidateDetection({
+          html: `<html><body><p>Click Allow to continue</p></body></html>`,
+          url: "https://gate.example.net/",
+          signals: { notificationPermissionRequested: true },
+        })
+      ).toEqual({
+        isPushTrap: true,
+        reason: "signal_notification_permission_lure",
+      });
+
+      expect(
+        evaluatePushCandidateDetection({
+          html: `<script>navigator.serviceWorker.register('/sw.js')</script>`,
+          url: "https://push.example.net/",
+          signals: { notificationPermissionRequested: true },
+        })
+      ).toEqual({
+        isPushTrap: true,
+        reason: "signal_notification_permission_sw",
+      });
+    });
+  });
+
+  describe("extractRefererFromRedirectPath", () => {
+    it("picks the most recent upstream hop before finalUrl and falls back safely", () => {
+      expect(
+        extractRefererFromRedirectPath(
+          [
+            "https://entry.example.com/",
+            "https://hop.example.org/go",
+            "https://final.example.net/trap",
+          ],
+          "https://final.example.net/trap"
+        )
+      ).toBe("https://hop.example.org/go");
+
+      expect(
+        extractRefererFromRedirectPath(
+          ["https://final.example.net/trap"],
+          "https://final.example.net/trap",
+          "https://entry.example.com/"
+        )
+      ).toBe("https://entry.example.com/");
+
+      expect(
+        extractRefererFromRedirectPath(
+          ["https://final.example.net/trap"],
+          "https://final.example.net/trap",
+          "https://final.example.net/trap"
+        )
+      ).toBeUndefined();
+    });
+  });
+
+  describe("formatPushFailureError", () => {
+    it("formats trace details concisely and truncates overly long traces cleanly", () => {
+      expect(
+        formatPushFailureError({
+          clicked: true,
+          replayedSource: false,
+          traceEvents: ["requestPermission:perm_before=default", "sw_register:/sw.js"],
+        })
+      ).toBe(
+        "no_fcm_subscription_created (clicked=true, replayed=false, traces=requestPermission:perm_before=default,sw_register:/sw.js)"
+      );
+
+      const longMsg = formatPushFailureError({
+        clicked: false,
+        replayedSource: true,
+        traceEvents: Array.from({ length: 12 }, (_, i) => `ev_${i}:${"x".repeat(60)}`),
+      });
+      expect(longMsg.length).toBeLessThanOrEqual(400);
+      expect(longMsg.endsWith("...)")).toBe(true);
     });
   });
 });

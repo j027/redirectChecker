@@ -1,4 +1,4 @@
-import { Browser, Page } from "patchright";
+import { Browser, Page, type Cookie } from "patchright";
 import crypto, { randomInt } from "crypto";
 import fs from "fs/promises";
 import path from "path";
@@ -31,6 +31,7 @@ import {
 } from "../classification/signalService.js";
 import { decideScam } from "../classification/scamDecision.js";
 import { maybeEnqueuePushCandidate } from "./webPushInboxService.js";
+import { extractRefererFromRedirectPath } from "../../utils/webPushUtils.js";
 import { logHunterEvent, type HunterType } from "../logging/hunterEventLogger.js";
 import { trySightingAdd } from "../redirects/redirectAddService.js";
 
@@ -931,6 +932,7 @@ export class PopunderHunter {
       const adUrl =
         redirectionPath[0] ||
         (/^https?:\/\//i.test(initialPopupUrl) ? initialPopupUrl : finalUrl);
+      const cookies = await page.context().cookies([finalUrl]).catch(() => []);
       console.log(`${displayName} popup captured: ${adUrl} -> ${finalUrl}`);
 
       return await this.processCapturedAd(
@@ -941,6 +943,7 @@ export class PopunderHunter {
         redirectionPath,
         signals,
         dryRun,
+        cookies,
       );
     } catch (error) {
       if (!this.huntCancelled) {
@@ -960,6 +963,7 @@ export class PopunderHunter {
     redirectionPath: string[],
     signals: DetectedSignals,
     dryRun: boolean,
+    cookies?: Cookie[],
   ): Promise<PopunderCapturedAd | null> {
     const { hunterType, displayName, alertType } = this.hunterConfig;
     const finalUrl = redirectionPath[redirectionPath.length - 1] || adUrl;
@@ -1181,6 +1185,8 @@ export class PopunderHunter {
           signals,
           sourceHunter: hunterType,
           isScam: finalIsScam,
+          referer: extractRefererFromRedirectPath(redirectionPath, finalUrl, adUrl),
+          cookies,
         });
       }
 

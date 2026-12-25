@@ -1,7 +1,7 @@
 import fs from "fs/promises";
 import path from "path";
 import { setTimeout as delay } from "timers/promises";
-import { BrowserContext, CDPSession, Page, chromium } from "patchright";
+import { BrowserContext, CDPSession, Page, chromium, type Cookie } from "patchright";
 import pool from "../../dbPool.js";
 import { readConfig, resolveWebPushConfig, type ResolvedWebPushConfig } from "../../config.js";
 import { getBrowserLaunchArgs } from "../browser/browserManagerService.js";
@@ -18,9 +18,10 @@ import {
 import { getRandomWebGLConfig } from "../../utils/webglConfigs.js";
 import {
   buildWebPushProxyConfig,
-  detectPushTrapInHtml,
+  evaluatePushCandidateDetection,
   extractFallbackClickUrl,
   extractOrigin,
+  formatPushFailureError,
   parseSubscriptionPost,
 } from "../../utils/webPushUtils.js";
 import type { DetectedSignals } from "../classification/signalService.js";
@@ -32,6 +33,20 @@ export interface PushCandidate {
   sourceHunter: string;
   sourceUrl: string;
   detectionReason: string;
+  referer?: string;
+  cookies?: Cookie[];
+}
+
+export function shouldReplayPushSourceUrl(
+  sourceHunter: string,
+  sourceUrl: string,
+  trapUrl: string
+): boolean {
+  return (
+    sourceHunter === "typosquat" &&
+    /^https?:\/\//i.test(sourceUrl) &&
+    sourceUrl !== trapUrl
+  );
 }
 
 export interface WebPushInboxOptions {
@@ -336,26 +351,29 @@ export function buildSwClickExtractionExpression(
 }
 
 /**
- * Injected into pages visited by the persistent inbox browser so permission
- * prompts appear as realistic user-triggered grants (~650ms pause, genuine
- * default -> granted transition via CDP `context.grantPermissions`) rather than
- * pre-granted permissions.
+ * Injected into pages and frames visited by the persistent inbox browser so
+ * permission prompts appear as realistic user-triggered grants (~650ms pause,
+ * genuine default -> granted transition via CDP `context.grantPermissions`)
+ * rather than pre-granted permissions. Uses `context.exposeBinding` rather than
+ * `fetch()` so strict CSP `connect-src` rules and active Service Worker fetch
+ * handlers cannot block grants or traces.
  */
 function buildOnDemandPermissionHookScript(): string {
   return `(function () {
     var trace = function (ev, detail) {
       try {
-        fetch(
-          location.origin +
-            '/__pw_push_trace__?ev=' +
-            encodeURIComponent(ev) +
-            '&d=' +
-            encodeURIComponent(String(detail || '').slice(0, 300))
-        ).catch(function () {});
+        if (typeof window.__pwPushTrace === 'function') {
+          window.__pwPushTrace(ev, String(detail || '').slice(0, 300)).catch(function () {});
+        }
       } catch (e) {}
     };
     var ensureGranted = function () {
-      return fetch(location.origin + '/__pw_grant_notif__').catch(function () {});
+      try {
+        if (typeof window.__pwGrantNotif === 'function') {
+          return window.__pwGrantNotif().catch(function () {});
+        }
+      } catch (e) {}
+      return Promise.resolve();
     };
 
     if (typeof Notification !== 'undefined' && Notification.requestPermission) {
@@ -602,8 +620,8 @@ export class WebPushInboxService {
   private async attachContextRoutesAndListeners(
     context: BrowserContext
   ): Promise<void> {
-    await context.route("**/__pw_grant_notif__", async (route) => {
-      const origin = extractOrigin(route.request().url());
+    await context.exposeBinding("__pwGrantNotif", async (source) => {
+      const origin = extractOrigin(source.frame?.url?.() ?? "");
       if (this.activeVisitState) {
         this.activeVisitState.lastPushActivityAt = Date.now();
       }
@@ -619,37 +637,41 @@ export class WebPushInboxService {
         }
         this.activeVisitState.lastPushActivityAt = Date.now();
       }
-      await route.fulfill({ status: 200, contentType: "text/plain", body: "ok" });
+      return "ok";
     });
 
-    await context.route("**/__pw_push_trace__*", async (route) => {
-      try {
-        const u = new URL(route.request().url());
-        const ev = u.searchParams.get("ev");
-        const detail = u.searchParams.get("d");
-        if (this.activeVisitState) {
-          this.activeVisitState.lastPushActivityAt = Date.now();
-          if (ev) {
-            this.activeVisitState.traceEvents.push(
-              detail ? `${ev}:${detail.slice(0, 80)}` : ev
-            );
-          }
-          if (ev === "push_subscribe_ok" && detail && detail.startsWith("http")) {
-            this.activeVisitState.fcmEndpoint = detail;
-          }
-          if (ev === "sw_register" && detail && !this.activeVisitState.swUrl) {
-            try {
-              this.activeVisitState.swUrl = new URL(detail, u.origin).toString();
-            } catch {
-              this.activeVisitState.swUrl = detail;
+    await context.exposeBinding(
+      "__pwPushTrace",
+      async (source, rawEv: unknown, rawDetail: unknown) => {
+        try {
+          const ev = typeof rawEv === "string" ? rawEv : "";
+          const detail = typeof rawDetail === "string" ? rawDetail : "";
+          const frameOrigin = extractOrigin(source.frame?.url?.() ?? "");
+          if (this.activeVisitState) {
+            this.activeVisitState.lastPushActivityAt = Date.now();
+            if (ev) {
+              this.activeVisitState.traceEvents.push(
+                detail ? `${ev}:${detail.slice(0, 80)}` : ev
+              );
+            }
+            if (ev === "push_subscribe_ok" && detail && detail.startsWith("http")) {
+              this.activeVisitState.fcmEndpoint = detail;
+            }
+            if (ev === "sw_register" && detail && !this.activeVisitState.swUrl) {
+              try {
+                this.activeVisitState.swUrl = frameOrigin
+                  ? new URL(detail, frameOrigin).toString()
+                  : detail;
+              } catch {
+                this.activeVisitState.swUrl = detail;
+              }
             }
           }
+        } catch {
+          // Ignore malformed trace arguments
         }
-      } catch {
-        // Ignore malformed trace URL
       }
-      await route.fulfill({ status: 204, body: "" });
-    });
+    );
 
     context.on("request", (req) => {
       try {
@@ -1271,118 +1293,183 @@ export class WebPushInboxService {
       await blockGoogleAnalytics(page).catch(() => {});
       await blockMailtoLinks(page).catch(() => {});
 
-      const activityBefore = visitState.lastPushActivityAt;
-      await page.goto(candidate.trapUrl, {
-        waitUntil: "commit",
-        timeout: visitTimeoutMs,
-      });
-      await page
-        .waitForLoadState("domcontentloaded", { timeout: 20_000 })
-        .catch(() => {});
-      await simulateRandomMouseMovements(page).catch(() => {});
-      await page.waitForTimeout(5_000);
+      if (candidate.cookies && candidate.cookies.length > 0) {
+        await context.addCookies(candidate.cookies).catch(() => {});
+      }
 
-      // Click common push-trap Allow / Verify / Continue CTAs.
-      // Prefer actual interactive controls (button/link/input) over headings/paragraphs
-      // that often repeat "Click Allow to continue" above the real button.
       const ctaRegex =
         /finish verification|click allow|allow notifications|i am not a robot|not a robot|i am human|verify now|continue|allow/i;
-      let clicked = false;
-      try {
-        const interactiveCta = page
-          .locator("button, [role='button'], a, input[type='button'], input[type='submit']")
-          .filter({ hasText: ctaRegex })
-          .first();
-        if (await interactiveCta.isVisible({ timeout: 1_500 }).catch(() => false)) {
-          await interactiveCta.click({ timeout: 5_000 }).catch(() => {});
-          clicked = true;
-        } else {
-          const fallbackCta = page.getByText(ctaRegex).last();
-          if (await fallbackCta.isVisible({ timeout: 1_500 }).catch(() => false)) {
-            await fallbackCta.click({ timeout: 5_000 }).catch(() => {});
-            clicked = true;
+      const softPromptButtonRegex =
+        /^\s*(?:yes|allow|subscribe|enable|accept|ok|notify me|get alerts|turn on|yes,?\s*allow)\s*$/i;
+
+      const interactWithVisitUrl = async (
+        targetUrl: string,
+        referer?: string
+      ): Promise<boolean> => {
+        const stepActivityBefore = visitState.lastPushActivityAt;
+        await page.goto(targetUrl, {
+          waitUntil: "commit",
+          timeout: visitTimeoutMs,
+          ...(referer ? { referer } : {}),
+        });
+        await page
+          .waitForLoadState("domcontentloaded", { timeout: 20_000 })
+          .catch(() => {});
+        await simulateRandomMouseMovements(page).catch(() => {});
+        await page.waitForTimeout(5_000);
+
+        // Click common push-trap Allow / Verify / Continue CTAs, then fall back
+        // to short two-step soft-prompt buttons (e.g. "Yes" / "Subscribe").
+        let stepClicked = false;
+        try {
+          const interactiveCta = page
+            .locator("button, [role='button'], a, input[type='button'], input[type='submit']")
+            .filter({ hasText: ctaRegex })
+            .first();
+          if (await interactiveCta.isVisible({ timeout: 1_500 }).catch(() => false)) {
+            await interactiveCta.click({ timeout: 5_000 }).catch(() => {});
+            stepClicked = true;
+          } else {
+            const softButton = page
+              .locator("button, [role='button'], input[type='button'], input[type='submit']")
+              .filter({ hasText: softPromptButtonRegex })
+              .first();
+            if (await softButton.isVisible({ timeout: 1_500 }).catch(() => false)) {
+              await softButton.click({ timeout: 5_000 }).catch(() => {});
+              stepClicked = true;
+            } else {
+              const fallbackCta = page.getByText(ctaRegex).last();
+              if (await fallbackCta.isVisible({ timeout: 1_500 }).catch(() => false)) {
+                await fallbackCta.click({ timeout: 5_000 }).catch(() => {});
+                stepClicked = true;
+              }
+            }
+          }
+        } catch {
+          // Ignore CTA lookup errors
+        }
+        if (!stepClicked && visitState.lastPushActivityAt === stepActivityBefore) {
+          await page.mouse.click(683, 384).catch(() => {});
+        }
+
+        await page.waitForTimeout(6_000);
+
+        // Patient post-activity settle window so SW registration + FCM subscribe +
+        // collector POST finish cleanly over residential proxy before tab close
+        if (visitState.lastPushActivityAt > stepActivityBefore) {
+          const maxWaitUntil = Date.now() + patientWaitMs + 10_000;
+          while (
+            !this.stopping &&
+            Date.now() < maxWaitUntil &&
+            Date.now() - visitState.lastPushActivityAt < patientWaitMs
+          ) {
+            await delay(1_000);
           }
         }
-      } catch {
-        // Ignore CTA lookup errors
-      }
-      if (!clicked && visitState.lastPushActivityAt === activityBefore) {
-        await page.mouse.click(683, 384).catch(() => {});
-      }
 
-      await page.waitForTimeout(6_000);
+        return stepClicked;
+      };
 
-      // Patient post-activity settle window so SW registration + FCM subscribe +
-      // collector POST finish cleanly over residential proxy before tab close
-      if (visitState.lastPushActivityAt > activityBefore) {
-        const maxWaitUntil = Date.now() + patientWaitMs + 10_000;
-        while (
-          !this.stopping &&
-          Date.now() < maxWaitUntil &&
-          Date.now() - visitState.lastPushActivityAt < patientWaitMs
-        ) {
-          await delay(1_000);
+      const activityBefore = visitState.lastPushActivityAt;
+      let clicked = await interactWithVisitUrl(
+        candidate.trapUrl,
+        candidate.referer
+      );
+      let replayedSource = false;
+
+      // If a tokenized trap URL from a reusable entry source (typosquat) had zero
+      // push activity, replay the entry URL once so this persistent browser mints
+      // its own fresh redirect token.
+      if (
+        !this.stopping &&
+        visitState.lastPushActivityAt === activityBefore &&
+        shouldReplayPushSourceUrl(
+          candidate.sourceHunter,
+          candidate.sourceUrl,
+          candidate.trapUrl
+        )
+      ) {
+        replayedSource = true;
+        console.log(
+          `[webpush] Zero push activity on ${candidate.origin}; replaying reusable source URL ${candidate.sourceUrl}`
+        );
+        try {
+          const replayClicked = await interactWithVisitUrl(candidate.sourceUrl);
+          clicked = clicked || replayClicked;
+        } catch (replayErr) {
+          console.warn(
+            `[webpush] Source URL replay failed for ${candidate.sourceUrl}:`,
+            replayErr
+          );
         }
       }
 
-      // Inspect Service Worker registrations & active PushSubscription on page & popups
+      // Inspect Service Worker registrations & active PushSubscription across
+      // all non-detached frames of the page and any popups
       const pagesToInspect = [page, ...popups.filter((p) => !p.isClosed())];
       let subscribedOrigin: string | null = null;
       let swUrl = visitState.swUrl;
       let fcmEndpoint = visitState.fcmEndpoint;
 
       for (const p of pagesToInspect) {
-        const inspected = await p
-          .evaluate(async () => {
-            const out: {
-              origin: string;
-              regs: Array<{ script: string | null; endpoint: string | null }>;
-            } = { origin: location.origin, regs: [] };
-            try {
-              const regs = await navigator.serviceWorker.getRegistrations();
-              for (const r of regs) {
-                const sub = await r.pushManager.getSubscription().catch(() => null);
-                out.regs.push({
-                  script:
-                    r.active?.scriptURL ??
-                    r.installing?.scriptURL ??
-                    r.waiting?.scriptURL ??
-                    null,
-                  endpoint: sub?.endpoint ?? null,
-                });
+        for (const frame of p.frames()) {
+          if (frame.isDetached()) continue;
+          const inspected = await frame
+            .evaluate(async () => {
+              const out: {
+                origin: string;
+                regs: Array<{ script: string | null; endpoint: string | null }>;
+              } = { origin: location.origin, regs: [] };
+              try {
+                const regs = await navigator.serviceWorker.getRegistrations();
+                for (const r of regs) {
+                  const sub = await r.pushManager.getSubscription().catch(() => null);
+                  out.regs.push({
+                    script:
+                      r.active?.scriptURL ??
+                      r.installing?.scriptURL ??
+                      r.waiting?.scriptURL ??
+                      null,
+                    endpoint: sub?.endpoint ?? null,
+                  });
+                }
+              } catch {
+                // Ignore frames where SW API is unavailable
               }
-            } catch {
-              // Ignore pages where SW API is unavailable
-            }
-            return out;
-          })
-          .catch(() => null);
+              return out;
+            })
+            .catch(() => null);
 
-        if (!inspected) continue;
-        for (const reg of inspected.regs) {
-          if (reg.script && !swUrl) swUrl = reg.script;
-          if (reg.endpoint) {
-            fcmEndpoint = reg.endpoint;
-            subscribedOrigin = extractOrigin(inspected.origin) ?? candidate.origin;
+          if (!inspected) continue;
+          for (const reg of inspected.regs) {
+            if (reg.script && !swUrl) swUrl = reg.script;
+            if (reg.endpoint) {
+              fcmEndpoint = reg.endpoint;
+              subscribedOrigin = extractOrigin(inspected.origin) ?? candidate.origin;
+            }
           }
         }
       }
 
       if (!fcmEndpoint) {
+        const failureError = formatPushFailureError({
+          clicked,
+          replayedSource,
+          traceEvents: visitState.traceEvents,
+        });
         await pool.query(
           `UPDATE webpush_subscriptions
            SET status = 'failed',
                sw_url = COALESCE($2, sw_url),
                collector_url = COALESCE($3, collector_url),
                channel_id = COALESCE($4, channel_id),
-               last_error = 'no_fcm_subscription_created',
+               last_error = $5,
                updated_at = CURRENT_TIMESTAMP
            WHERE id = $1`,
-          [subId, swUrl, visitState.collectorUrl, visitState.channelId]
+          [subId, swUrl, visitState.collectorUrl, visitState.channelId, failureError]
         );
         console.log(
-          `[webpush] No FCM subscription created on ${candidate.origin} ` +
-            `(clicked=${clicked}, traces=${visitState.traceEvents.join(",") || "none"})`
+          `[webpush] No FCM subscription created on ${candidate.origin}: ${failureError}`
         );
         return;
       }
@@ -1602,6 +1689,8 @@ export function maybeEnqueuePushCandidate(params: {
   signals: DetectedSignals;
   sourceHunter: string;
   isScam: boolean;
+  referer?: string;
+  cookies?: Cookie[];
 }): boolean {
   if (params.isScam || !webPushInboxService.isRunning()) {
     return false;
@@ -1612,19 +1701,13 @@ export function maybeEnqueuePushCandidate(params: {
     return false;
   }
 
-  let detectionReason: string | null = null;
-  if (params.signals.pushSubscribeRequested) {
-    detectionReason = "signal_push_subscribe";
-  } else if (params.signals.notificationPermissionRequested) {
-    detectionReason = "signal_notification_permission";
-  } else {
-    const htmlCheck = detectPushTrapInHtml(params.html, params.finalUrl);
-    if (htmlCheck.isPushTrap) {
-      detectionReason = htmlCheck.reason;
-    }
-  }
+  const detection = evaluatePushCandidateDetection({
+    html: params.html,
+    url: params.finalUrl,
+    signals: params.signals,
+  });
 
-  if (!detectionReason) {
+  if (!detection.isPushTrap || !detection.reason) {
     return false;
   }
 
@@ -1633,6 +1716,8 @@ export function maybeEnqueuePushCandidate(params: {
     origin,
     sourceHunter: params.sourceHunter,
     sourceUrl: params.initialUrl,
-    detectionReason,
+    detectionReason: detection.reason,
+    referer: params.referer,
+    cookies: params.cookies,
   });
 }

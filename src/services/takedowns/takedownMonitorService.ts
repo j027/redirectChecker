@@ -14,10 +14,49 @@ import { destinationInfraService } from "./destinationInfraService.js";
 const SAFEBROWSING_BATCH_SIZE = 500; // Maximum URLs to check in one SafeBrowsing batch
 const NETCRAFT_DELAY_MS = 500; // 0.5 seconds between requests
 
+export const TAKEDOWN_MONITOR_MAX_AGE_DAYS = 7;
+export const TAKEDOWN_TIER1_HOURS = 24;
+export const TAKEDOWN_TIER2_DAYS = 3;
+export const TAKEDOWN_TIER2_INTERVAL_MS = 15 * 60 * 1000;
+export const TAKEDOWN_TIER3_INTERVAL_MS = 60 * 60 * 1000;
+
+export function getTakedownCheckIntervalMs(
+  lastSeen: Date,
+  now: Date = new Date()
+): number | null {
+  const ageMs = Math.max(0, now.getTime() - lastSeen.getTime());
+  if (ageMs >= TAKEDOWN_MONITOR_MAX_AGE_DAYS * 24 * 60 * 60 * 1000) {
+    return null;
+  }
+  if (ageMs < TAKEDOWN_TIER1_HOURS * 60 * 60 * 1000) {
+    return 0;
+  }
+  if (ageMs < TAKEDOWN_TIER2_DAYS * 24 * 60 * 60 * 1000) {
+    return TAKEDOWN_TIER2_INTERVAL_MS;
+  }
+  return TAKEDOWN_TIER3_INTERVAL_MS;
+}
+
+export function isDestinationDueForTakedownCheck(
+  lastSeen: Date,
+  lastChecked: Date | null,
+  now: Date = new Date()
+): boolean {
+  const intervalMs = getTakedownCheckIntervalMs(lastSeen, now);
+  if (intervalMs === null) {
+    return false;
+  }
+  if (intervalMs === 0 || lastChecked === null) {
+    return true;
+  }
+  return now.getTime() - lastChecked.getTime() >= intervalMs;
+}
+
 interface TakedownStatusRecord {
   id: number;
   redirect_destination_id: number;
   destination_url: string;
+  last_seen: Date;
   safebrowsing_flagged_at: Date | null;
   netcraft_flagged_at: Date | null;
   smartscreen_flagged_at: Date | null;
@@ -27,7 +66,7 @@ interface TakedownStatusRecord {
   host_status_provider: string | null;
   host_status_reason: string | null;
   host_status_url: string | null;
-  last_checked: Date;
+  last_checked: Date | null;
   check_active: boolean;
 }
 
@@ -310,7 +349,11 @@ export async function initTakedownStatusForDestination(
 
   try {
     await client.query(
-      "INSERT INTO takedown_status (redirect_destination_id, check_active) VALUES ($1, $2) ON CONFLICT (redirect_destination_id) DO NOTHING",
+      `INSERT INTO takedown_status (redirect_destination_id, check_active)
+       VALUES ($1, $2)
+       ON CONFLICT (redirect_destination_id)
+       DO UPDATE SET check_active = TRUE
+       WHERE takedown_status.dns_unresolvable_at IS NULL`,
       [destinationId, isPopup]
     );
   } catch (error) {
@@ -318,8 +361,32 @@ export async function initTakedownStatusForDestination(
   }
 }
 
+async function retireExpiredTakedownChecks(): Promise<void> {
+  const client = await pool.connect();
+  try {
+    const result = await client.query(
+      `UPDATE takedown_status ss
+       SET check_active = FALSE
+       FROM redirect_destinations rd
+       WHERE ss.redirect_destination_id = rd.id
+         AND ss.check_active = TRUE
+         AND rd.last_seen <= NOW() - make_interval(days => $1::int)`,
+      [TAKEDOWN_MONITOR_MAX_AGE_DAYS]
+    );
+    if ((result.rowCount ?? 0) > 0) {
+      console.log(
+        `Retired ${result.rowCount} expired takedown_status row(s) (>${TAKEDOWN_MONITOR_MAX_AGE_DAYS}d since last_seen)`
+      );
+    }
+  } finally {
+    client.release();
+  }
+}
+
 export async function monitorTakedownStatus(): Promise<void> {
   try {
+    await retireExpiredTakedownChecks();
+
     const destinations = await getDestinationsToCheck();
 
     if (destinations.length === 0) {
@@ -369,15 +436,23 @@ export async function monitorTakedownStatus(): Promise<void> {
 async function getDestinationsToCheck(): Promise<TakedownStatusRecord[]> {
   const client = await pool.connect();
   try {
-    const result = await client.query(`
-      SELECT ss.*, rd.destination_url 
-      FROM takedown_status ss
-      JOIN redirect_destinations rd ON ss.redirect_destination_id = rd.id
-      WHERE ss.check_active = TRUE
-        AND rd.last_seen > NOW() - INTERVAL '1 day'
-    `);
+    const result = await client.query<TakedownStatusRecord>(
+      `SELECT ss.*, rd.destination_url, rd.last_seen
+       FROM takedown_status ss
+       JOIN redirect_destinations rd ON ss.redirect_destination_id = rd.id
+       WHERE ss.check_active = TRUE
+         AND rd.last_seen > NOW() - make_interval(days => $1::int)`,
+      [TAKEDOWN_MONITOR_MAX_AGE_DAYS]
+    );
 
-    return result.rows;
+    const now = new Date();
+    return result.rows.filter((row) =>
+      isDestinationDueForTakedownCheck(
+        new Date(row.last_seen),
+        row.last_checked ? new Date(row.last_checked) : null,
+        now
+      )
+    );
   } finally {
     client.release();
   }

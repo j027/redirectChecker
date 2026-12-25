@@ -1045,6 +1045,12 @@ export interface ReportOptions {
   confidenceScore?: number;
   redirectDestinationId?: number;
   adId?: string;
+  /** Skip Google Web Risk API submission when true. */
+  skipWebRisk?: boolean;
+  /** Skip Discourse forum post when true (e.g. for DOM-discovered sibling clones). */
+  skipDiscourse?: boolean;
+  /** Optional discovery note displayed on the Discord alert embed (e.g. "DOM sibling of ..."). */
+  discoveryNote?: string;
 }
 
 const BEHAVIOR_SIGNAL_LABELS: Array<[keyof DetectedSignals, string]> = [
@@ -1161,30 +1167,43 @@ export async function reportSite(
   reports.push(reportToCrdfLabs(site, enrichedContext));
 
   // google web risk api (needs special permission to get access)
-  reports.push(
-    reportToGoogleWebRisk(site, enrichedContext, {
-      urlscanUuid,
-      signals: options?.signals,
-      confidenceScore: options?.confidenceScore,
-    })
-  );
+  if (!options?.skipWebRisk) {
+    reports.push(
+      reportToGoogleWebRisk(site, enrichedContext, {
+        urlscanUuid,
+        signals: options?.signals,
+        confidenceScore: options?.confidenceScore,
+      })
+    );
+  }
 
   // send a message in the discord server with a link to the popup
-  reports.push(sendMessageToDiscord(site, redirect, options?.signals, options?.confidenceScore, enrichedContext));
-
-  // report to Discourse
-  const strictRedirectToken = hasStrictRedirectToken(site);
   reports.push(
-    reportToDiscourse(
+    sendMessageToDiscord(
       site,
       redirect,
-      screenshot,
-      cloudflareScanId,
-      urlscanUuid,
+      options?.signals,
+      options?.confidenceScore,
       enrichedContext,
-      strictRedirectToken ? { strictRedirectToken: true } : undefined
+      options?.discoveryNote
     )
   );
+
+  // report to Discourse
+  if (!options?.skipDiscourse) {
+    const strictRedirectToken = hasStrictRedirectToken(site);
+    reports.push(
+      reportToDiscourse(
+        site,
+        redirect,
+        screenshot,
+        cloudflareScanId,
+        urlscanUuid,
+        enrichedContext,
+        strictRedirectToken ? { strictRedirectToken: true } : undefined
+      )
+    );
+  }
 
   // MSRC reporting for Microsoft-hosted scam URLs
   try {
@@ -1211,7 +1230,8 @@ async function sendMessageToDiscord(
   redirect: string, 
   signals?: DetectedSignals, 
   confidenceScore?: number,
-  context?: ReportContext
+  context?: ReportContext,
+  discoveryNote?: string
 ): Promise<ReportOutcome> {
   return trackReport(
     reportInput("discord", "notification", site, context),
@@ -1293,6 +1313,14 @@ async function sendMessageToDiscord(
         }
       }
       
+      if (discoveryNote) {
+        embed.addFields({
+          name: 'Discovery',
+          value: discoveryNote,
+          inline: true
+        });
+      }
+
       const message = await channel.send({ embeds: [embed] });
       return {
         status: "success",

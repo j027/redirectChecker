@@ -9,6 +9,7 @@ import { reportSite } from "../reporting/reportService.js";
 import { initTakedownStatusForDestination } from "../takedowns/takedownMonitorService.js";
 import { destinationInfraService } from "../takedowns/destinationInfraService.js";
 import { scamCampaignService } from "../takedowns/scamCampaignService.js";
+import { siblingDiscoveryService } from "../takedowns/siblingDiscoveryService.js";
 import { aiClassifierService, ClassificationResult } from "../classification/aiClassifierService.js";
 import { DetectedSignals } from "../classification/signalService.js";
 import { decideScam, type ScamDecision } from "../classification/scamDecision.js";
@@ -477,6 +478,12 @@ async function processRedirectEntry(
           visibleText: classificationResult.visibleText,
           telHrefs: classificationResult.telHrefs,
         });
+        void siblingDiscoveryService.enqueueFromScamHtml({
+          redirectId,
+          destinationId: existingDestination.id,
+          url: effectiveDestination,
+          html: classificationResult.html,
+        });
       }
       return;
     }
@@ -559,6 +566,12 @@ async function processRedirectEntry(
         screenshot: classificationResult.screenshot,
         visibleText: classificationResult.visibleText,
         telHrefs: classificationResult.telHrefs,
+      });
+      void siblingDiscoveryService.enqueueFromScamHtml({
+        redirectId,
+        destinationId,
+        url: effectiveDestination,
+        html: classificationResult.html,
       });
     }
   } catch (error) {

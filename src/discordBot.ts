@@ -26,7 +26,9 @@ import {
   startHashListSync,
   stopHashListSync,
   startMsrcRetrySweep,
-  stopMsrcRetrySweep
+  stopMsrcRetrySweep,
+  startSiblingDiscoveryWorker,
+  stopSiblingDiscoveryWorker
 } from "./services/core/schedulerService.js";
 import { browserReportService } from "./services/reporting/browserReportService.js";
 import { chromeUnsafeSiteReportService } from "./services/reporting/chromeUnsafeSiteReportService.js";
@@ -126,6 +128,7 @@ async function initializeServices() {
   startEventLogPruner();
   startHashListSync();
   startMsrcRetrySweep();
+  startSiblingDiscoveryWorker();
 }
 
 async function shutdownServices() {
@@ -137,6 +140,7 @@ async function shutdownServices() {
   stopEventLogPruner();
   stopHashListSync();
   stopMsrcRetrySweep();
+  stopSiblingDiscoveryWorker();
 
   console.log("Waiting for operations to cancel...");
   await setTimeout(5000); // wait for 5 seconds to allow operations to cancel

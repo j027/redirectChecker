@@ -16,7 +16,8 @@ import {
   backfillAllReportFollowups,
   pollDueReportFollowups,
 } from "../followups/reportFollowupService.js";
-import { readConfig, HUNTER_NAMES, HunterName, type HunterPacingConfig } from "../../config.js";
+import { readConfig, resolveSiblingDiscoveryConfig, HUNTER_NAMES, HunterName, type HunterPacingConfig } from "../../config.js";
+import { siblingDiscoveryService } from "../takedowns/siblingDiscoveryService.js";
 import { runHuntWithTimeout } from "../../utils/huntLifecycle.js";
 import {
   computeNextHunterDelay,
@@ -36,6 +37,7 @@ let reportFollowupInterval: NodeJS.Timeout | null = null;
 let hashListSyncInterval: NodeJS.Timeout | null = null;
 let eventLogPrunerTimeout: NodeJS.Timeout | null = null;
 let msrcRetryTimeout: NodeJS.Timeout | null = null;
+let siblingDiscoveryTimeout: NodeJS.Timeout | null = null;
 
 let redirectCheckerAbortController: AbortController | null = null;
 let adHunterAbortController: AbortController | null = null;
@@ -49,6 +51,7 @@ let isRunning = {
   reportFollowups: false,
   hashListSync: false,
   msrcRetrySweep: false,
+  siblingDiscovery: false,
 };
 
 export interface AdHunterPacingStatus {
@@ -852,5 +855,43 @@ export function stopMsrcRetrySweep(): void {
   if (msrcRetryTimeout) {
     clearTimeout(msrcRetryTimeout);
     msrcRetryTimeout = null;
+  }
+}
+
+export function startSiblingDiscoveryWorker(): void {
+  isRunning.siblingDiscovery = true;
+
+  async function runSiblingDrain() {
+    if (!isRunning.siblingDiscovery) return;
+
+    let baseIntervalMs = 300_000;
+    try {
+      const cfg = await readConfig();
+      const settings = resolveSiblingDiscoveryConfig(cfg.siblingDiscovery);
+      baseIntervalMs = settings.drainIntervalMs;
+      if (settings.enabled) {
+        await siblingDiscoveryService.drainNextCandidate();
+      }
+    } catch (error) {
+      console.error("Error during sibling discovery drain:", error);
+    }
+
+    if (isRunning.siblingDiscovery) {
+      // Add +/-25% jitter so drains blend smoothly into background activity.
+      const jitterFactor = 0.75 + Math.random() * 0.5;
+      const nextDelayMs = Math.max(10_000, Math.round(baseIntervalMs * jitterFactor));
+      siblingDiscoveryTimeout = setTimeout(runSiblingDrain, nextDelayMs);
+    }
+  }
+
+  // Wait 60s after startup so initial login and redirect checks settle first.
+  siblingDiscoveryTimeout = setTimeout(runSiblingDrain, 60_000);
+}
+
+export function stopSiblingDiscoveryWorker(): void {
+  isRunning.siblingDiscovery = false;
+  if (siblingDiscoveryTimeout) {
+    clearTimeout(siblingDiscoveryTimeout);
+    siblingDiscoveryTimeout = null;
   }
 }

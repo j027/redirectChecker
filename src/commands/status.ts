@@ -53,12 +53,20 @@ export const statusCommand: CommandDefinition = {
                ts.host_status_provider,
                ts.host_status_reason,
                ts.host_status_url,
-               CASE WHEN ts.id IS NULL THEN FALSE ELSE TRUE END AS has_takedown_status
+               CASE WHEN ts.id IS NULL THEN FALSE ELSE TRUE END AS has_takedown_status,
+               COALESCE(sib.sibling_count, 0)::int AS sibling_count
         FROM redirects r
         LEFT JOIN (
           SELECT *, ROW_NUMBER() OVER (PARTITION BY redirect_id ORDER BY last_seen DESC) AS rn
           FROM redirect_destinations
+          WHERE discovery_source = 'redirect'
         ) d ON r.id = d.redirect_id AND d.rn <= 8
+        LEFT JOIN (
+          SELECT redirect_id, COUNT(*)::int AS sibling_count
+          FROM redirect_destinations
+          WHERE discovery_source = 'dom_sibling'
+          GROUP BY redirect_id
+        ) sib ON r.id = sib.redirect_id
         LEFT JOIN takedown_status ts ON d.id = ts.redirect_destination_id
         WHERE r.deleted_at IS NULL
         ORDER BY r.id, d.last_seen DESC;
@@ -124,6 +132,37 @@ export const statusCommand: CommandDefinition = {
         webPushSummary = null;
       }
 
+      let siblingQueueSummary: string | null = null;
+      try {
+        const sibRes = await client.query<{
+          pending: string;
+          scam: string;
+          clean: string;
+          dead: string;
+          promoted_24h: string;
+        }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE status = 'pending')::text AS pending,
+             COUNT(*) FILTER (WHERE status = 'scam')::text AS scam,
+             COUNT(*) FILTER (WHERE status = 'clean')::text AS clean,
+             COUNT(*) FILTER (WHERE status = 'dead')::text AS dead,
+             COUNT(*) FILTER (WHERE status = 'scam' AND checked_at > NOW() - INTERVAL '24 hours')::text AS promoted_24h
+           FROM sibling_domain_candidates`
+        );
+        const s = sibRes.rows[0];
+        const totalSib =
+          parseInt(s?.pending ?? "0", 10) +
+          parseInt(s?.scam ?? "0", 10) +
+          parseInt(s?.clean ?? "0", 10) +
+          parseInt(s?.dead ?? "0", 10);
+        if (totalSib > 0) {
+          siblingQueueSummary =
+            `**Pending:** ${s?.pending ?? "0"} · **Promoted Scams:** ${s?.scam ?? "0"} (${s?.promoted_24h ?? "0"} in 24h) · **Clean:** ${s?.clean ?? "0"} · **Dead:** ${s?.dead ?? "0"}`;
+        }
+      } catch {
+        siblingQueueSummary = null;
+      }
+
       const summaryEmbed = new EmbedBuilder()
         .setTitle("System & Redirects Status")
         .setDescription(
@@ -135,6 +174,14 @@ export const statusCommand: CommandDefinition = {
         summaryEmbed.addFields({
           name: "Web Push Hunter",
           value: webPushSummary,
+          inline: false,
+        });
+      }
+
+      if (siblingQueueSummary) {
+        summaryEmbed.addFields({
+          name: "DOM Sibling Queue",
+          value: siblingQueueSummary,
           inline: false,
         });
       }
@@ -179,7 +226,10 @@ export const statusCommand: CommandDefinition = {
         const id = row.redirect_id;
         if (!redirects.has(id)) {
           const sourceUrl = formatUrl(row.source_url);
-          const header = `**Source URL:** [${sourceUrl.display}](${sourceUrl.full})\n**Type:** ${row.type}`;
+          const siblingCount = Number(row.sibling_count ?? 0);
+          const siblingLine =
+            siblingCount > 0 ? `\n**DOM Siblings Promoted:** ${siblingCount}` : "";
+          const header = `**Source URL:** [${sourceUrl.display}](${sourceUrl.full})\n**Type:** ${row.type}${siblingLine}`;
           redirects.set(id, { header, destinations: [] });
         }
         if (row.destination_url) {

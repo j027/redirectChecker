@@ -25,6 +25,8 @@ const SAFE_BROWSING_REPORT_URL =
 
 const SAFE_BROWSING_MAX_ATTEMPTS = 3;
 const SAFE_BROWSING_RETRY_BASE_DELAY_MS = 30_000;
+const SAFE_BROWSING_ROTATION_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const SAFE_BROWSING_POST_ROTATION_SETTLE_MS = 5_000;
 const SAFE_BROWSING_SUCCESS_TIMEOUT_MS = 60_000;
 
 // Cookies for the reporting account. Git-ignored with the rest of data/.
@@ -48,7 +50,22 @@ const MICROSOFT_AUTH_HOSTS = [
   "account.live.com",
 ];
 
-export type SafeBrowsingReportStatus = "success" | "captcha" | "blocked" | "error";
+export type SafeBrowsingReportStatus =
+  | "success"
+  | "captcha"
+  | "blocked"
+  | "rejected"
+  | "error";
+
+export interface BrowserReportServiceOptions {
+  retryBaseDelayMs?: number;
+  rotationWaitTimeoutMs?: number;
+  postRotationSettleMs?: number;
+  runSafeBrowsingReportFn?: (
+    url: string,
+    details?: string
+  ) => Promise<SafeBrowsingReportStatus>;
+}
 
 interface SafeBrowsingReportTask {
   url: string;
@@ -65,13 +82,28 @@ export class BrowserReportService {
   private idleCloseTimer: NodeJS.Timeout | null;
   public idleCloseMs: number;
   private safeBrowsingContext: BrowserContext | null;
+  private safeBrowsingContextRotationGen: number;
   private safeBrowsingQueue: SafeBrowsingReportTask[];
   private safeBrowsingPendingUrls: Set<string>;
+  private safeBrowsingPendingRetries: Map<
+    SafeBrowsingReportTask,
+    { cancel: () => void }
+  >;
   private safeBrowsingProcessing: boolean;
   private safeBrowsingInFlight: Promise<void> | null;
   private safeBrowsingActiveTask: SafeBrowsingReportTask | null;
   private safeBrowsingStopped: boolean;
   private safeBrowsingPaused: boolean;
+  private safeBrowsingResumeWaiters: Set<() => void>;
+  private rotationGeneration: number;
+  private rotationWaiters: Set<() => void>;
+  private readonly retryBaseDelayMs: number;
+  private readonly rotationWaitTimeoutMs: number;
+  private readonly postRotationSettleMs: number;
+  private readonly runSafeBrowsingReportOverride?: (
+    url: string,
+    details?: string
+  ) => Promise<SafeBrowsingReportStatus>;
   private safeBrowsingCounters: {
     submitted: number;
     captcha: number;
@@ -79,7 +111,7 @@ export class BrowserReportService {
     gaveUp: number;
   };
 
-  constructor() {
+  constructor(options: BrowserReportServiceOptions = {}) {
     this.browser = null;
     this.context = null;
     this.launchPromise = null;
@@ -87,13 +119,25 @@ export class BrowserReportService {
     this.idleCloseTimer = null;
     this.idleCloseMs = 30_000;
     this.safeBrowsingContext = null;
+    this.safeBrowsingContextRotationGen = -1;
     this.safeBrowsingQueue = [];
     this.safeBrowsingPendingUrls = new Set();
+    this.safeBrowsingPendingRetries = new Map();
     this.safeBrowsingProcessing = false;
     this.safeBrowsingInFlight = null;
     this.safeBrowsingActiveTask = null;
     this.safeBrowsingStopped = false;
     this.safeBrowsingPaused = false;
+    this.safeBrowsingResumeWaiters = new Set();
+    this.rotationGeneration = 0;
+    this.rotationWaiters = new Set();
+    this.retryBaseDelayMs =
+      options.retryBaseDelayMs ?? SAFE_BROWSING_RETRY_BASE_DELAY_MS;
+    this.rotationWaitTimeoutMs =
+      options.rotationWaitTimeoutMs ?? SAFE_BROWSING_ROTATION_WAIT_TIMEOUT_MS;
+    this.postRotationSettleMs =
+      options.postRotationSettleMs ?? SAFE_BROWSING_POST_ROTATION_SETTLE_MS;
+    this.runSafeBrowsingReportOverride = options.runSafeBrowsingReportFn;
     this.safeBrowsingCounters = { submitted: 0, captcha: 0, blocked: 0, gaveUp: 0 };
   }
 
@@ -140,6 +184,7 @@ export class BrowserReportService {
     const ctx = this.context;
     const browser = this.browser;
     this.safeBrowsingContext = null;
+    this.safeBrowsingContextRotationGen = -1;
     this.context = null;
     this.browser = null;
 
@@ -335,10 +380,10 @@ export class BrowserReportService {
       if (outcome === "rejected") {
         const screenshot = await this.takeFailureScreenshot(page, url, "safebrowsing_failure", SAFE_BROWSING_SCREENSHOT_DIR);
         console.error(
-          `[safe-browsing] submission was rejected for ${url} (retryable)` +
+          `[safe-browsing] submission was rejected for ${url} (retryable after proxy rotation)` +
             (screenshot ? `; screenshot: ${screenshot}` : ""),
         );
-        return "error";
+        return "rejected";
       }
 
       if (outcome === "error") {
@@ -425,8 +470,8 @@ export class BrowserReportService {
   }
 
   /**
-   * Reuses the Safe Browsing context across reports so cookies and reCAPTCHA
-   * state survive, recreating it when the shared browser has been restarted.
+   * Reuses the Safe Browsing context across reports on the same hunter proxy IP,
+   * recreating it whenever the shared browser restarts or the proxy rotates.
    */
   private async getSafeBrowsingContext(): Promise<BrowserContext> {
     const browser = this.browser;
@@ -436,18 +481,24 @@ export class BrowserReportService {
       );
     }
 
-    if (this.safeBrowsingContext != null && this.safeBrowsingContext.browser() === browser) {
+    if (
+      this.safeBrowsingContext != null &&
+      this.safeBrowsingContext.browser() === browser &&
+      this.safeBrowsingContextRotationGen === this.rotationGeneration
+    ) {
       return this.safeBrowsingContext;
     }
 
     if (this.safeBrowsingContext != null) {
       await this.safeBrowsingContext.close().catch(() => {});
       this.safeBrowsingContext = null;
+      this.safeBrowsingContextRotationGen = -1;
     }
 
     this.safeBrowsingContext = await browser.newContext({
       proxy: await parseProxy("hunter"),
     });
+    this.safeBrowsingContextRotationGen = this.rotationGeneration;
     console.log("Safe browsing report context created (hunter proxy)");
     return this.safeBrowsingContext;
   }
@@ -465,13 +516,35 @@ export class BrowserReportService {
     }
   }
 
-  resume(): void {
+  resume(options?: { rotated?: boolean }): void {
     this.safeBrowsingPaused = false;
+    const resumeWaiters = [...this.safeBrowsingResumeWaiters];
+    this.safeBrowsingResumeWaiters.clear();
+    for (const wake of resumeWaiters) {
+      wake();
+    }
+
+    if (options?.rotated) {
+      this.rotationGeneration++;
+      if (this.safeBrowsingInFlight == null && this.safeBrowsingContext != null) {
+        const staleCtx = this.safeBrowsingContext;
+        this.safeBrowsingContext = null;
+        this.safeBrowsingContextRotationGen = -1;
+        void staleCtx.close().catch(() => {});
+      }
+      const waiters = [...this.rotationWaiters];
+      this.rotationWaiters.clear();
+      for (const wake of waiters) {
+        wake();
+      }
+    }
   }
 
   private async waitWhileSafeBrowsingPaused(): Promise<void> {
     while (this.safeBrowsingPaused && !this.safeBrowsingStopped) {
-      await setTimeout(500);
+      await new Promise<void>((resolve) => {
+        this.safeBrowsingResumeWaiters.add(resolve);
+      });
     }
   }
 
@@ -527,11 +600,14 @@ export class BrowserReportService {
         const task = this.safeBrowsingQueue.shift()!;
         task.attempts++;
         this.safeBrowsingActiveTask = task;
+        const rotationGenBeforeAttempt = this.rotationGeneration;
         await markReportStarted(task.submissionId);
 
+        let status: SafeBrowsingReportStatus = "error";
         const run = (async () => {
-          const status = await this.reportToGoogleSafeBrowsing(task.url, task.details);
-          await this.handleSafeBrowsingResult(task, status);
+          status = this.runSafeBrowsingReportOverride
+            ? await this.runSafeBrowsingReportOverride(task.url, task.details)
+            : await this.reportToGoogleSafeBrowsing(task.url, task.details);
         })();
 
         this.safeBrowsingInFlight = run;
@@ -541,15 +617,83 @@ export class BrowserReportService {
           this.safeBrowsingInFlight = null;
           this.safeBrowsingActiveTask = null;
         }
+
+        await this.handleSafeBrowsingResult(
+          task,
+          status,
+          rotationGenBeforeAttempt
+        );
       }
     } finally {
       this.safeBrowsingProcessing = false;
     }
   }
 
+  private scheduleSafeBrowsingRetry(
+    task: SafeBrowsingReportTask,
+    options: { delayMs: number; waitForRotationFromGen?: number }
+  ): void {
+    if (this.safeBrowsingStopped) {
+      return;
+    }
+
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let rotationWake: (() => void) | undefined;
+
+    const cleanup = () => {
+      if (timer != null) {
+        globalThis.clearTimeout(timer);
+        timer = undefined;
+      }
+      if (rotationWake != null) {
+        this.rotationWaiters.delete(rotationWake);
+        rotationWake = undefined;
+      }
+      this.safeBrowsingPendingRetries.delete(task);
+    };
+
+    const requeue = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      if (this.safeBrowsingStopped) {
+        return;
+      }
+      this.safeBrowsingQueue.push(task);
+      void this.processSafeBrowsingQueue();
+    };
+
+    const cancel = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+    };
+
+    this.safeBrowsingPendingRetries.set(task, { cancel });
+
+    if (options.waitForRotationFromGen !== undefined) {
+      const targetGen = options.waitForRotationFromGen;
+      rotationWake = () => {
+        if (this.rotationGeneration > targetGen) {
+          requeue();
+        }
+      };
+      this.rotationWaiters.add(rotationWake);
+    }
+
+    timer = globalThis.setTimeout(requeue, options.delayMs);
+    timer.unref?.();
+  }
+
   private async handleSafeBrowsingResult(
     task: SafeBrowsingReportTask,
-    status: SafeBrowsingReportStatus
+    status: SafeBrowsingReportStatus,
+    rotationGenBeforeAttempt: number
   ): Promise<void> {
     if (status === "success") {
       this.safeBrowsingPendingUrls.delete(task.url);
@@ -572,8 +716,39 @@ export class BrowserReportService {
         status,
         metadata: { attempts: task.attempts },
       });
+    } else if (
+      status === "rejected" &&
+      task.attempts < SAFE_BROWSING_MAX_ATTEMPTS &&
+      !this.safeBrowsingStopped
+    ) {
+      const alreadyRotated = this.rotationGeneration > rotationGenBeforeAttempt;
+      if (alreadyRotated) {
+        console.warn(
+          `[safe-browsing] submission rejected for ${task.url} (attempt ${task.attempts}/${SAFE_BROWSING_MAX_ATTEMPTS}); proxy already rotated, retrying in ${this.postRotationSettleMs / 1000}s`,
+        );
+      } else {
+        console.warn(
+          `[safe-browsing] submission rejected for ${task.url} (attempt ${task.attempts}/${SAFE_BROWSING_MAX_ATTEMPTS}); waiting for next hunter proxy rotation (fallback ${this.rotationWaitTimeoutMs / 1000}s)`,
+        );
+      }
+      await updateReportProgress(task.submissionId, {
+        attempts: task.attempts,
+        last_status: status,
+        waiting_for_rotation: !alreadyRotated,
+        last_attempt_at: new Date().toISOString(),
+      });
+      if (alreadyRotated) {
+        this.scheduleSafeBrowsingRetry(task, {
+          delayMs: this.postRotationSettleMs,
+        });
+      } else {
+        this.scheduleSafeBrowsingRetry(task, {
+          delayMs: this.rotationWaitTimeoutMs,
+          waitForRotationFromGen: rotationGenBeforeAttempt,
+        });
+      }
     } else if (task.attempts < SAFE_BROWSING_MAX_ATTEMPTS && !this.safeBrowsingStopped) {
-      const delayMs = SAFE_BROWSING_RETRY_BASE_DELAY_MS * task.attempts;
+      const delayMs = this.retryBaseDelayMs * task.attempts;
       console.warn(
         `[safe-browsing] report failed for ${task.url} (attempt ${task.attempts}/${SAFE_BROWSING_MAX_ATTEMPTS}); retrying in ${delayMs / 1000}s`,
       );
@@ -582,27 +757,18 @@ export class BrowserReportService {
         last_status: status,
         last_attempt_at: new Date().toISOString(),
       });
-      await setTimeout(delayMs);
-      if (this.safeBrowsingStopped) {
-        this.safeBrowsingPendingUrls.delete(task.url);
-        await finishReport(task.submissionId, {
-          status: "abandoned",
-          errorMessage: "service stopped during retry delay",
-          metadata: { attempts: task.attempts, reason: "shutdown" },
-        });
-      } else {
-        this.safeBrowsingQueue.push(task);
-      }
+      this.scheduleSafeBrowsingRetry(task, { delayMs });
     } else {
       this.safeBrowsingPendingUrls.delete(task.url);
       this.safeBrowsingCounters.gaveUp++;
+      const reasonSuffix = status === "rejected" ? " (rejected)" : "";
       await finishReport(task.submissionId, {
         status: "error",
-        errorMessage: `gave up after ${task.attempts} attempt(s)`,
-        metadata: { attempts: task.attempts, gave_up: true },
+        errorMessage: `gave up after ${task.attempts} attempt(s)${reasonSuffix}`,
+        metadata: { attempts: task.attempts, gave_up: true, last_status: status },
       });
       console.error(
-        `[safe-browsing] gave up on ${task.url} after ${task.attempts} attempt(s)`,
+        `[safe-browsing] gave up on ${task.url} after ${task.attempts} attempt(s)${reasonSuffix}`,
       );
     }
 
@@ -916,8 +1082,21 @@ export class BrowserReportService {
   async close() {
     this.clearIdleCloseTimer();
     this.safeBrowsingStopped = true;
+    const resumeWaiters = [...this.safeBrowsingResumeWaiters];
+    this.safeBrowsingResumeWaiters.clear();
+    for (const wake of resumeWaiters) {
+      wake();
+    }
 
-    const queuedTasks = this.safeBrowsingQueue.splice(0);
+    const parkedRetries = [...this.safeBrowsingPendingRetries.entries()];
+    for (const [, handle] of parkedRetries) {
+      handle.cancel();
+    }
+
+    const queuedTasks = [
+      ...this.safeBrowsingQueue.splice(0),
+      ...parkedRetries.map(([task]) => task),
+    ];
     for (const task of queuedTasks) {
       await finishReport(task.submissionId, {
         status: "abandoned",

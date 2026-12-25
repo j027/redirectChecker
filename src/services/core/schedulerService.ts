@@ -142,6 +142,7 @@ async function rotateHunterProxyIp(reason: string): Promise<void> {
     webPushInboxService.pauseForRotation(),
   ]);
 
+  let rotated = false;
   try {
     const config = await readConfig();
     if (!config.hunterProxyRotationUrl) return;
@@ -149,6 +150,7 @@ async function rotateHunterProxyIp(reason: string): Promise<void> {
     const response = await fetch(config.hunterProxyRotationUrl, {
       signal: AbortSignal.timeout(300000),
     });
+    rotated = response.ok;
     console.log(`Hunter proxy rotation triggered: ${response.status}`);
     await logProxyEvent("rotation", `Proxy rotation triggered (${reason})`, {
       statusCode: response.status,
@@ -157,7 +159,7 @@ async function rotateHunterProxyIp(reason: string): Promise<void> {
     console.error(`Failed to rotate hunter proxy IP: ${error}`);
     await logProxyEvent("error", `Proxy rotation failed: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
-    browserReportService.resume();
+    browserReportService.resume({ rotated });
     chromeUnsafeSiteReportService.resume();
     webPushInboxService.resume();
   }

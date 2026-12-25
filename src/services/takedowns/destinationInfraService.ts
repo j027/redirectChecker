@@ -5,6 +5,7 @@ import { fetch as undiciFetch, ProxyAgent } from "undici";
 import { readConfig } from "../../config.js";
 import pool from "../../dbPool.js";
 import { isThirdPartyHostingHostname } from "../classification/signalService.js";
+import { scamCampaignService } from "./scamCampaignService.js";
 
 export type InfraSnapshotKind = "discovery" | "dns_down" | "manual";
 export type InfraDnsStatus = "ok" | "nxdomain" | "nodata" | "error";
@@ -1073,6 +1074,20 @@ export class DestinationInfraService {
       console.log(
         `[dest-infra] Captured ${snapshotKind} snapshot for ${snapshot.hostname} (dns=${snapshot.dnsStatus}, ip=${snapshot.primaryIp ?? "none"}, asn=${snapshot.asn ?? "none"}, edge=${snapshot.edgeProvider ?? "direct"}, rdap=${snapshot.rdapStatus}${snapshot.registrar ? `, registrar=${snapshot.registrar}` : ""})`
       );
+
+      if (snapshotKind === "discovery") {
+        const nsList =
+          snapshot.nameservers.length > 0
+            ? snapshot.nameservers
+            : snapshot.rdapNameservers;
+        if (nsList.length > 0) {
+          void scamCampaignService.attachInfraSnapshot(
+            redirectDestinationId,
+            nsList
+          );
+        }
+      }
+
       return snapshot;
     } catch (error) {
       console.error(

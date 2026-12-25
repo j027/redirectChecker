@@ -107,9 +107,138 @@ const DEFAULT_LINK_CLICK_SELECTORS = [
   "a[href]",
 ];
 
-const PAGE_GOTO_TIMEOUT_MS = 45_000;
+const PAGE_GOTO_TIMEOUT_MS = 30_000;
+const SUBPAGE_GOTO_TIMEOUT_MS = 20_000;
+const PUBLISHER_LOAD_TIMEOUT_MS = 10_000;
 const POPUP_URL_SETTLE_MS = 3_000;
-const POPUP_LOAD_TIMEOUT_MS = 25_000;
+const POPUP_LOAD_TIMEOUT_MS = 15_000;
+const POPUP_GATE_LOAD_TIMEOUT_MS = 10_000;
+const POPUP_SETTLE_MS = 4_000;
+const POPUP_SCREENSHOT_TIMEOUT_MS = 15_000;
+const POPUP_CONTENT_TIMEOUT_MS = 10_000;
+const POPUP_SIGNALS_TIMEOUT_MS = 10_000;
+const POPUP_HANDLE_TIMEOUT_MS = 50_000;
+
+export interface PopupWhitelistPageLike {
+  url(): string;
+  isClosed(): boolean;
+  mainFrame(): unknown;
+  on(event: "framenavigated", listener: (frame: { url(): string }) => void): unknown;
+  off(event: "framenavigated", listener: (frame: { url(): string }) => void): unknown;
+  waitForLoadState(
+    state: "load" | "domcontentloaded" | "networkidle",
+    options?: { timeout?: number },
+  ): Promise<void>;
+}
+
+/**
+ * Waits for a popup page to reach `load` (bounded by `timeoutMs`), but aborts
+ * immediately the moment the main frame navigates onto a whitelisted domain
+ * (such as heavy live-cam sites) so we never stall loading, screenshotting, or
+ * classifying whitelisted popups.
+ */
+export async function waitForPopupLoadOrWhitelist(
+  page: PopupWhitelistPageLike,
+  timeoutMs: number,
+  isWhitelisted: (url: string) => boolean = (url) =>
+    aiClassifierService.isWhitelisted(url),
+): Promise<{ whitelisted: boolean; url: string }> {
+  const initialUrl = page.isClosed() ? "" : page.url();
+  if (initialUrl && isWhitelisted(initialUrl)) {
+    return { whitelisted: true, url: initialUrl };
+  }
+
+  let onFrameNavigated: ((frame: { url(): string }) => void) | null = null;
+
+  const whitelistPromise = new Promise<{ whitelisted: boolean; url: string }>(
+    (resolve) => {
+      onFrameNavigated = (frame) => {
+        if (frame !== page.mainFrame()) {
+          return;
+        }
+        const frameUrl = frame.url();
+        if (frameUrl && isWhitelisted(frameUrl)) {
+          resolve({ whitelisted: true, url: frameUrl });
+        }
+      };
+      page.on("framenavigated", onFrameNavigated);
+    },
+  );
+
+  const loadPromise = page
+    .waitForLoadState("load", { timeout: timeoutMs })
+    .catch(() => undefined)
+    .then(() => {
+      const currentUrl = page.isClosed() ? "" : page.url();
+      return {
+        whitelisted: Boolean(currentUrl && isWhitelisted(currentUrl)),
+        url: currentUrl,
+      };
+    });
+
+  try {
+    return await Promise.race([whitelistPromise, loadPromise]);
+  } finally {
+    if (onFrameNavigated) {
+      page.off("framenavigated", onFrameNavigated);
+    }
+  }
+}
+
+/**
+ * Bounds a popup task with a hard deadline so a single frozen or stalled popup
+ * tab cannot starve the rest of the hunt.
+ */
+export async function withPopupDeadline<T>(
+  work: () => Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => void | Promise<void>,
+): Promise<{ timedOut: boolean; value: T | null }> {
+  const workPromise = Promise.resolve().then(work);
+  workPromise.catch(() => {});
+
+  let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
+
+  try {
+    const value = await Promise.race([
+      workPromise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          void Promise.resolve(onTimeout()).catch(() => undefined);
+          resolve(null);
+        }, timeoutMs);
+      }),
+    ]);
+    return { timedOut, value: timedOut ? null : (value as T) };
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function raceWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    }),
+  ]).finally(() => {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  });
+}
 
 async function waitForUrlCommit(page: Page, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -129,6 +258,7 @@ async function waitForUrlCommit(page: Page, timeoutMs: number): Promise<string> 
 export class PopunderHunter {
   private browser: Browser | null = null;
   private fileTargets: PopunderTarget[] = [];
+  private huntCancelled = false;
 
   constructor(private readonly hunterConfig: PopunderHunterConfig) {}
 
@@ -154,6 +284,7 @@ export class PopunderHunter {
   }
 
   async cancel(): Promise<void> {
+    this.huntCancelled = true;
     console.warn(`Cancelling ${this.hunterConfig.displayName}Hunter browser...`);
     const browser = this.browser;
     this.browser = null;
@@ -330,6 +461,7 @@ export class PopunderHunter {
   private async huntInternal(
     options: PopunderHuntOptions,
   ): Promise<PopunderHuntResult> {
+    this.huntCancelled = false;
     const { hunterType, displayName, targetsFile } = this.hunterConfig;
 
     const target = await this.pickTarget(options.target);
@@ -448,7 +580,7 @@ export class PopunderHunter {
         try {
           await activePage.goto(subpageUrl, {
             waitUntil: "domcontentloaded",
-            timeout: 30_000,
+            timeout: SUBPAGE_GOTO_TIMEOUT_MS,
           });
         } catch (navError) {
           console.log(
@@ -458,11 +590,11 @@ export class PopunderHunter {
       }
 
       // Many popunder loaders (including ExoClick's popMagic/popunder1000.js)
-      // defer initialization and venor checks until window.load fires.
+      // defer initialization and vendor checks until window.load fires.
       await activePage
-        .waitForLoadState("load", { timeout: 15_000 })
+        .waitForLoadState("load", { timeout: PUBLISHER_LOAD_TIMEOUT_MS })
         .catch(() => undefined);
-      await activePage.waitForTimeout(2_500);
+      await activePage.waitForTimeout(2_000);
 
       // Attach popup listener BEFORE any clicks. Handle both popunders (new tab
       // gets the ad) and tabunders (original tab gets hijacked to the ad while
@@ -522,14 +654,26 @@ export class PopunderHunter {
               handledPages.add(newPage);
               popupsCaptured += 1;
 
-              const ad = await this.handleAdClick(
-                newPage,
-                userAgent,
-                target,
-                dryRun,
-                newPageTracker,
+              const outcome = await withPopupDeadline(
+                () =>
+                  this.handleAdClick(
+                    newPage,
+                    userAgent,
+                    target,
+                    dryRun,
+                    newPageTracker,
+                  ),
+                POPUP_HANDLE_TIMEOUT_MS,
+                () => {
+                  console.warn(
+                    `${displayName} popup handling timed out after ${POPUP_HANDLE_TIMEOUT_MS}ms; closing tab`,
+                  );
+                  if (!newPage.isClosed()) {
+                    void newPage.close().catch(() => undefined);
+                  }
+                },
               );
-              if (ad) capturedAds.push(ad);
+              if (outcome.value) capturedAds.push(outcome.value);
               return;
             }
 
@@ -548,13 +692,25 @@ export class PopunderHunter {
             await blockGoogleAnalytics(activePage).catch(() => undefined);
             await blockMailtoLinks(activePage).catch(() => undefined);
 
-            const ad = await this.handleAdClick(
-              currentOriginal,
-              userAgent,
-              target,
-              dryRun,
+            const outcome = await withPopupDeadline(
+              () =>
+                this.handleAdClick(
+                  currentOriginal,
+                  userAgent,
+                  target,
+                  dryRun,
+                ),
+              POPUP_HANDLE_TIMEOUT_MS,
+              () => {
+                console.warn(
+                  `${displayName} tabunder handling timed out after ${POPUP_HANDLE_TIMEOUT_MS}ms; closing tab`,
+                );
+                if (!currentOriginal.isClosed()) {
+                  void currentOriginal.close().catch(() => undefined);
+                }
+              },
             );
-            if (ad) capturedAds.push(ad);
+            if (outcome.value) capturedAds.push(outcome.value);
           } catch (error) {
             console.error(`Error handling ${displayName} ad popup:`, error);
           }
@@ -564,18 +720,41 @@ export class PopunderHunter {
       });
 
       // Trigger clicks with human-like delays; stop early once maxPopups reached.
-      for (let i = 0; i < maxClicks && popupsCaptured < maxPopups; i++) {
+      for (let i = 0; i < maxClicks && popupsCaptured < maxPopups && !this.huntCancelled; i++) {
         if (activePage.isClosed()) {
           break;
         }
         try {
           await this.performTriggerClick(activePage, target, i);
-          await activePage.waitForTimeout(randomInt(4, 8) * 1000);
+          const delayMs = randomInt(4, 8) * 1000;
+          const waitUntil = Date.now() + delayMs;
+          while (
+            Date.now() < waitUntil &&
+            popupsCaptured < maxPopups &&
+            !this.huntCancelled &&
+            !activePage.isClosed()
+          ) {
+            await activePage
+              .waitForTimeout(Math.min(500, waitUntil - Date.now()))
+              .catch(() => undefined);
+          }
         } catch (clickError) {
-          console.log(`${displayName} click ${i + 1} failed:`, clickError);
+          if (!this.huntCancelled) {
+            console.log(`${displayName} click ${i + 1} failed:`, clickError);
+          }
         }
       }
     } catch (error) {
+      if (this.huntCancelled) {
+        return {
+          status: "failed",
+          target: target.name,
+          url: target.url,
+          popupsCaptured,
+          ads: capturedAds,
+          reason: "cancelled",
+        };
+      }
       console.error(`Error navigating to site with ${displayName} ads:`, error);
       await logHunterEvent(hunterType, "error", `Navigation error: ${error}`, {
         site: target.url,
@@ -594,6 +773,17 @@ export class PopunderHunter {
       await activePage?.close().catch(() => undefined);
       await context?.close().catch(() => undefined);
       await this.close();
+    }
+
+    if (this.huntCancelled) {
+      return {
+        status: "failed",
+        target: target.name,
+        url: target.url,
+        popupsCaptured,
+        ads: capturedAds,
+        reason: "cancelled",
+      };
     }
 
     await logHunterEvent(hunterType, "cycle_end", `${displayName} hunt complete`, {
@@ -619,42 +809,92 @@ export class PopunderHunter {
     dryRun: boolean,
     existingTracker?: Awaited<ReturnType<typeof trackRedirectionPath>>,
   ): Promise<PopunderCapturedAd | null> {
-    const { displayName } = this.hunterConfig;
+    const { hunterType, displayName } = this.hunterConfig;
     const initialPopupUrl = page.url();
     const redirectTracker =
       existingTracker ?? (await trackRedirectionPath(page, initialPopupUrl));
 
-    await spoofWindowsChrome(page.context(), page, userAgent, {
-      skipWebGL: true,
-    }).catch(() => undefined);
-    await blockGoogleAnalytics(page).catch(() => undefined);
-    await blockMailtoLinks(page).catch(() => undefined);
-
-    const signalService = createSignalService();
-    let screenshot: Buffer | null = null;
-    let html: string | null = null;
-    let redirectionPath: string[] = [];
-    let signals: DetectedSignals = createEmptySignals();
+    const skipWhitelistedEarly = async (whitelistedUrl: string): Promise<null> => {
+      const tracked = redirectTracker
+        .getPath()
+        .filter((u) => typeof u === "string" && /^https?:\/\//i.test(u));
+      const adUrl =
+        tracked[0] ||
+        (/^https?:\/\//i.test(initialPopupUrl) ? initialPopupUrl : whitelistedUrl);
+      console.log(
+        `✅ Whitelisted domain detected early: ${whitelistedUrl} - Skipping ${displayName} popup load/classification`,
+      );
+      if (!dryRun) {
+        await logHunterEvent(
+          hunterType,
+          "whitelisted",
+          `Whitelisted: ${whitelistedUrl}`,
+          {
+            target: target.name,
+            url: adUrl,
+            final_url: whitelistedUrl,
+          },
+        );
+      }
+      return null;
+    };
 
     try {
+      if (!page.isClosed() && aiClassifierService.isWhitelisted(page.url())) {
+        return await skipWhitelistedEarly(page.url());
+      }
+
+      await spoofWindowsChrome(page.context(), page, userAgent, {
+        skipWebGL: true,
+      }).catch(() => undefined);
+      await blockGoogleAnalytics(page).catch(() => undefined);
+      await blockMailtoLinks(page).catch(() => undefined);
+
+      const signalService = createSignalService();
+      let screenshot: Buffer | null = null;
+      let html: string | null = null;
+      let redirectionPath: string[] = [];
+      let signals: DetectedSignals = createEmptySignals();
+
       await signalService.attachApiListeners(page);
-      await page
-        .waitForLoadState("load", { timeout: POPUP_LOAD_TIMEOUT_MS })
-        .catch(() => undefined);
+      const loadOutcome = await waitForPopupLoadOrWhitelist(
+        page,
+        POPUP_LOAD_TIMEOUT_MS,
+      );
+      if (loadOutcome.whitelisted) {
+        return await skipWhitelistedEarly(loadOutcome.url);
+      }
+
       await simulateRandomMouseMovements(page).catch(() => undefined);
-      await page.waitForTimeout(5_000);
+      await page.waitForTimeout(POPUP_SETTLE_MS);
+
+      if (!page.isClosed() && aiClassifierService.isWhitelisted(page.url())) {
+        return await skipWhitelistedEarly(page.url());
+      }
 
       const gateResult = await followClickGates(page);
       if (gateResult.hops > 0) {
-        await page
-          .waitForLoadState("load", { timeout: POPUP_LOAD_TIMEOUT_MS })
-          .catch(() => undefined);
+        const gateLoad = await waitForPopupLoadOrWhitelist(
+          page,
+          POPUP_GATE_LOAD_TIMEOUT_MS,
+        );
+        if (gateLoad.whitelisted) {
+          return await skipWhitelistedEarly(gateLoad.url);
+        }
         await simulateRandomMouseMovements(page).catch(() => undefined);
         await page.waitForTimeout(3_000);
       }
 
-      screenshot = await page.screenshot();
-      html = await page.content();
+      if (!page.isClosed() && aiClassifierService.isWhitelisted(page.url())) {
+        return await skipWhitelistedEarly(page.url());
+      }
+
+      screenshot = await page.screenshot({ timeout: POPUP_SCREENSHOT_TIMEOUT_MS });
+      html = await raceWithTimeout(
+        page.content(),
+        POPUP_CONTENT_TIMEOUT_MS,
+        `${displayName} popup page.content()`,
+      );
       const rawPath = redirectTracker
         .getPath()
         .filter((u) => typeof u === "string" && /^https?:\/\//i.test(u));
@@ -673,7 +913,15 @@ export class PopunderHunter {
         return null;
       }
 
-      await signalService.detectAllSignals(page, finalUrl);
+      if (aiClassifierService.isWhitelisted(finalUrl)) {
+        return await skipWhitelistedEarly(finalUrl);
+      }
+
+      await raceWithTimeout(
+        signalService.detectAllSignals(page, finalUrl),
+        POPUP_SIGNALS_TIMEOUT_MS,
+        `${displayName} popup detectAllSignals()`,
+      ).catch(() => undefined);
       signals = signalService.getSignals();
 
       if (signalService.hasWeightedSignal()) {
@@ -695,7 +943,9 @@ export class PopunderHunter {
         dryRun,
       );
     } catch (error) {
-      console.log(`Error handling ${displayName} ad popup: ${error}`);
+      if (!this.huntCancelled) {
+        console.log(`Error handling ${displayName} ad popup: ${error}`);
+      }
       return null;
     } finally {
       await page.close().catch(() => undefined);
@@ -730,8 +980,6 @@ export class PopunderHunter {
       return null;
     }
 
-    const classifierResult = await aiClassifierService.runInference(screenshot);
-
     if (aiClassifierService.isWhitelisted(finalUrl)) {
       console.log(
         `✅ Whitelisted domain detected: ${finalUrl} - Skipping ${displayName} ad processing`,
@@ -743,6 +991,8 @@ export class PopunderHunter {
       });
       return null;
     }
+
+    const classifierResult = await aiClassifierService.runInference(screenshot);
 
     const { isScam: rawIsScam, confidenceScore } = classifierResult;
     const decision = decideScam(rawIsScam, confidenceScore, signals);

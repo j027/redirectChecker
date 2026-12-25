@@ -248,6 +248,70 @@ export function resolvePhoneExtractionConfig(
   };
 }
 
+export interface SiblingDiscoveryConfig {
+  /** Whether DOM sibling harvesting and throttled verification are enabled. Defaults to true. */
+  enabled?: boolean;
+  /** Base interval in ms between queue drain checks (jitter is added). Defaults to 300000 (5 min). */
+  drainIntervalMs?: number;
+  /** Max confirmed sibling scams promoted and reported per rolling 24h. Defaults to 30. */
+  maxPromotionsPerDay?: number;
+  /** Max total queue drain checks (including dead/clean) per rolling 24h. Defaults to 90. */
+  maxChecksPerDay?: number;
+  /** Max sibling hostnames accepted from a single scam DOM capture. Defaults to 100. */
+  maxCandidatesPerScam?: number;
+  /** Skip Google Web Risk API for DOM-discovered sibling promotions. Defaults to false. */
+  skipWebRisk?: boolean;
+  /** Skip Discourse forum posting for DOM-discovered sibling promotions. Defaults to true. */
+  skipDiscourse?: boolean;
+}
+
+export interface ResolvedSiblingDiscoveryConfig {
+  enabled: boolean;
+  drainIntervalMs: number;
+  maxPromotionsPerDay: number;
+  maxChecksPerDay: number;
+  maxCandidatesPerScam: number;
+  skipWebRisk: boolean;
+  skipDiscourse: boolean;
+}
+
+export const DEFAULT_SIBLING_DISCOVERY_CONFIG: ResolvedSiblingDiscoveryConfig = {
+  enabled: true,
+  drainIntervalMs: 300_000,
+  maxPromotionsPerDay: 30,
+  maxChecksPerDay: 90,
+  maxCandidatesPerScam: 100,
+  skipWebRisk: false,
+  skipDiscourse: true,
+};
+
+export function resolveSiblingDiscoveryConfig(
+  cfg?: SiblingDiscoveryConfig
+): ResolvedSiblingDiscoveryConfig {
+  return {
+    enabled: cfg?.enabled ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.enabled,
+    drainIntervalMs:
+      typeof cfg?.drainIntervalMs === "number" && cfg.drainIntervalMs >= 10_000
+        ? cfg.drainIntervalMs
+        : DEFAULT_SIBLING_DISCOVERY_CONFIG.drainIntervalMs,
+    maxPromotionsPerDay:
+      typeof cfg?.maxPromotionsPerDay === "number" && cfg.maxPromotionsPerDay >= 1
+        ? Math.floor(cfg.maxPromotionsPerDay)
+        : DEFAULT_SIBLING_DISCOVERY_CONFIG.maxPromotionsPerDay,
+    maxChecksPerDay:
+      typeof cfg?.maxChecksPerDay === "number" && cfg.maxChecksPerDay >= 1
+        ? Math.floor(cfg.maxChecksPerDay)
+        : DEFAULT_SIBLING_DISCOVERY_CONFIG.maxChecksPerDay,
+    maxCandidatesPerScam:
+      typeof cfg?.maxCandidatesPerScam === "number" && cfg.maxCandidatesPerScam >= 1
+        ? Math.floor(cfg.maxCandidatesPerScam)
+        : DEFAULT_SIBLING_DISCOVERY_CONFIG.maxCandidatesPerScam,
+    skipWebRisk: cfg?.skipWebRisk ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.skipWebRisk,
+    skipDiscourse:
+      cfg?.skipDiscourse ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.skipDiscourse,
+  };
+}
+
 export type Config = {
   token: string;
   guildId: string;
@@ -294,6 +358,8 @@ export type Config = {
   decisionModel?: DecisionModelConfig;
   /** Optional scam phone number extraction / OpenRouter vision fallback settings. */
   phoneExtraction?: PhoneExtractionConfig;
+  /** Optional DOM sibling-domain harvesting and throttled verification settings. */
+  siblingDiscovery?: SiblingDiscoveryConfig;
   /**
    * Per-hunter enable flags for the ad hunter cycle. Absent hunters default
    * to enabled, so omitting this object preserves the original behavior.

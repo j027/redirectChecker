@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG,
+  DEFAULT_SIBLING_DISCOVERY_CONFIG,
   DEFAULT_TYPOSQUAT_CONFIG,
   DEFAULT_WEBPUSH_CONFIG,
   HUNTER_NAMES,
   isHunterEnabled,
   resolveChromeUnsafeSiteReportConfig,
+  resolveSiblingDiscoveryConfig,
   resolveTyposquatConfig,
   resolveWebPushConfig,
   validateChromeUnsafeSiteReportConfig,
@@ -215,5 +217,42 @@ describe("chromeUnsafeSiteReport config", () => {
         enhancedProtection: 1 as unknown as boolean,
       })
     ).toThrow(/enhancedProtection/);
+  });
+});
+
+describe("siblingDiscovery config", () => {
+  it("resolves defaults and applies overrides cleanly", () => {
+    expect(resolveSiblingDiscoveryConfig(undefined)).toEqual(
+      DEFAULT_SIBLING_DISCOVERY_CONFIG
+    );
+    expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.maxPromotionsPerDay).toBe(30);
+    expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.skipWebRisk).toBe(false);
+    expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.skipDiscourse).toBe(true);
+
+    expect(
+      resolveSiblingDiscoveryConfig({
+        enabled: false,
+        drainIntervalMs: 120_000,
+        maxPromotionsPerDay: 15,
+        skipWebRisk: true,
+        skipDiscourse: false,
+      })
+    ).toEqual({
+      enabled: false,
+      drainIntervalMs: 120_000,
+      maxPromotionsPerDay: 15,
+      maxChecksPerDay: 90,
+      maxCandidatesPerScam: 100,
+      skipWebRisk: true,
+      skipDiscourse: false,
+    });
+
+    // Invalid low values fall back to defaults
+    expect(
+      resolveSiblingDiscoveryConfig({
+        drainIntervalMs: 500,
+        maxPromotionsPerDay: 0,
+      })
+    ).toEqual(DEFAULT_SIBLING_DISCOVERY_CONFIG);
   });
 });

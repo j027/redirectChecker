@@ -119,6 +119,9 @@ describe("Netcraft report reasons", () => {
 
     const empty = buildNetcraftReportReason({ classification: {} });
     expect(empty).not.toContain("probability");
+    expect(empty).not.toContain("redirect-checker");
+    expect(empty).not.toContain("Automated report");
+    expect(empty).toContain("Tech support scam hunter");
     expect(empty).toContain("tech-support scam");
   });
 });

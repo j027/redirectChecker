@@ -218,7 +218,7 @@ export function buildNetcraftReportReason(params: {
   discoveryNote?: string | null;
 }): string {
   const parts = [
-    "Automated report from redirect-checker: this URL was classified as a tech-support scam.",
+    "Tech support scam hunter: this URL was classified as a tech-support scam.",
   ];
   const selected = selectSupportingScamScore(params.classification);
   if (selected.source === "decision_model" && selected.score != null) {

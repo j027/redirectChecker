@@ -5,7 +5,10 @@ import {
   formatDecisionModelScore,
   type SignalData,
 } from "../../src/utils/discordFormatting.js";
-import { buildScamDetectedDiscordEmbed } from "../../src/services/reporting/reportService.js";
+import {
+  applyCampaignAttributionToEmbed,
+  buildScamDetectedDiscordEmbed,
+} from "../../src/services/reporting/reportService.js";
 import {
   buildAddResultEmbed,
   evaluateAddClassification,
@@ -110,6 +113,45 @@ describe("Scam Detected Discord embed", () => {
     const fields = embed.toJSON().fields ?? [];
     expect(fields.find((f) => f.name === "Confidence")?.value).toBe("96%");
     expect(fields.find((f) => f.name === "Drex")).toBeUndefined();
+  });
+
+  it("applies and idempotently updates Campaign and Phone fields on an existing Scam Detected embed", () => {
+    const base = buildScamDetectedDiscordEmbed({
+      site: "https://node-01.example.com/page/index.html",
+      redirect: "https://cloaker.example.org/go",
+      confidenceScore: 0.96,
+    });
+
+    const attributed = applyCampaignAttributionToEmbed(base.toJSON(), {
+      redirectDestinationId: 42,
+      campaignId: 2,
+      campaignLabel: null,
+      matchReason: "new_campaign",
+      phones: ["+18995550201"],
+    });
+    const fields1 = attributed.toJSON().fields ?? [];
+    expect(fields1.find((f) => f.name === "Campaign")?.value).toBe(
+      "Campaign #2 (new)"
+    );
+    expect(fields1.find((f) => f.name === "Phone")?.value).toBe(
+      "`+1-899-555-0201`"
+    );
+
+    // Subsequent merge replaces Campaign without duplicating and preserves Phone
+    const merged = applyCampaignAttributionToEmbed(attributed.toJSON(), {
+      redirectDestinationId: 42,
+      campaignId: 1,
+      campaignLabel: "cluster-alpha",
+      matchReason: "cloudflare_ns",
+    });
+    const fields2 = merged.toJSON().fields ?? [];
+    expect(fields2.filter((f) => f.name === "Campaign")).toHaveLength(1);
+    expect(fields2.find((f) => f.name === "Campaign")?.value).toBe(
+      "cluster-alpha (#1) · cloudflare ns"
+    );
+    expect(fields2.find((f) => f.name === "Phone")?.value).toBe(
+      "`+1-899-555-0201`"
+    );
   });
 });
 

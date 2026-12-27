@@ -273,7 +273,11 @@ describe("ScamCampaignService vision fallback & auto-clustering", () => {
       return { rows: [], rowCount: 1 };
     });
 
-    const service = new ScamCampaignService({ queryFn });
+    const onCampaignAttributedFn = vi.fn(async () => true);
+    const service = new ScamCampaignService({
+      queryFn,
+      onCampaignAttributedFn,
+    });
     await service.attachInfraSnapshot(200, [
       "ns-beta.ns.cloudflare.com",
       "ns-alpha.ns.cloudflare.com",
@@ -292,5 +296,12 @@ describe("ScamCampaignService vision fallback & auto-clustering", () => {
       u.sql.includes("DELETE FROM scam_campaigns")
     );
     expect(deleteOld?.params).toEqual([99]);
+
+    expect(onCampaignAttributedFn).toHaveBeenCalledWith({
+      redirectDestinationId: 200,
+      campaignId: 5,
+      campaignLabel: null,
+      matchReason: "cloudflare_ns",
+    });
   });
 });

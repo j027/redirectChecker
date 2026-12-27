@@ -3,7 +3,7 @@ import { protos } from "@google-cloud/web-risk";
 import { readConfig } from "../../config.js";
 import { fetch } from "undici";
 import { discordClient } from "../../discordClient.js";
-import { TextChannel, EmbedBuilder } from "discord.js";
+import { TextChannel, EmbedBuilder, type APIEmbed, type Embed } from "discord.js";
 import { userAgentService } from "../browser/userAgentService.js";
 import { browserReportService } from "./browserReportService.js";
 import { chromeUnsafeSiteReportService } from "./chromeUnsafeSiteReportService.js";
@@ -1423,4 +1423,137 @@ async function sendMessageToDiscord(
       };
     }
   );
+}
+
+export interface DiscordCampaignAttribution {
+  redirectDestinationId: number;
+  campaignId: number;
+  campaignLabel?: string | null;
+  matchReason: string;
+  phones?: string[];
+}
+
+function formatAttributionPhone(e164: string): string {
+  const m = e164.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
+  return m ? `+1-${m[1]}-${m[2]}-${m[3]}` : e164;
+}
+
+/**
+ * Returns a copy of an existing `Scam Detected` embed with idempotent
+ * `Campaign` and `Phone` fields applied/updated.
+ */
+export function applyCampaignAttributionToEmbed(
+  existingEmbed: Embed | APIEmbed,
+  attribution: DiscordCampaignAttribution
+): EmbedBuilder {
+  const builder = EmbedBuilder.from(existingEmbed);
+  const existingFields = builder.data.fields ?? [];
+
+  const campaignName = attribution.campaignLabel
+    ? `${attribution.campaignLabel} (#${attribution.campaignId})`
+    : `Campaign #${attribution.campaignId}`;
+  const reasonSuffix =
+    attribution.matchReason === "new_campaign"
+      ? " (new)"
+      : attribution.matchReason
+        ? ` · ${attribution.matchReason.replaceAll("_", " ")}`
+        : "";
+  const campaignValue = `${campaignName}${reasonSuffix}`;
+
+  const phones = (attribution.phones ?? []).filter(
+    (p): p is string => typeof p === "string" && p.length > 0
+  );
+  const phoneValue =
+    phones.length > 0
+      ? phones
+          .slice(0, 2)
+          .map((p) => `\`${formatAttributionPhone(p)}\``)
+          .join(", ") + (phones.length > 2 ? ` (+${phones.length - 2})` : "")
+      : null;
+
+  const retainedFields = existingFields.filter((f) => {
+    if (f.name === "Campaign") return false;
+    if (f.name === "Phone" && phoneValue != null) return false;
+    return true;
+  });
+
+  const nextFields = [
+    ...retainedFields,
+    { name: "Campaign", value: campaignValue, inline: true },
+    ...(phoneValue != null
+      ? [{ name: "Phone", value: phoneValue, inline: true }]
+      : []),
+  ];
+
+  builder.setFields(nextFields);
+  return builder;
+}
+
+/**
+ * Best-effort in-place edit of the `Scam Detected` Discord embed once campaign
+ * attribution and phone extraction finish after commit. Never throws.
+ */
+export async function updateDiscordAlertWithCampaign(
+  attribution: DiscordCampaignAttribution
+): Promise<boolean> {
+  if (!discordClient.isReady()) {
+    return false;
+  }
+
+  try {
+    const res = await pool.query<{
+      external_id: string | null;
+      metadata: Record<string, unknown> | null;
+    }>(
+      `SELECT external_id, metadata
+       FROM report_submissions
+       WHERE redirect_destination_id = $1
+         AND channel = 'discord'
+         AND status = 'success'
+         AND external_id IS NOT NULL
+       ORDER BY id DESC
+       LIMIT 1`,
+      [attribution.redirectDestinationId]
+    );
+
+    const row = res.rows[0];
+    if (!row?.external_id) {
+      return false;
+    }
+
+    const metaChannelId =
+      typeof row.metadata?.channel_id === "string" &&
+      row.metadata.channel_id.length > 0
+        ? row.metadata.channel_id
+        : null;
+    const channelId = metaChannelId ?? (await readConfig()).channelId;
+    if (!channelId) {
+      return false;
+    }
+
+    const channel =
+      (discordClient.channels.cache.get(channelId) as TextChannel | undefined) ??
+      ((await discordClient.channels.fetch(channelId).catch(() => null)) as TextChannel | null);
+    if (!channel || !("messages" in channel)) {
+      return false;
+    }
+
+    const message = await channel.messages.fetch(row.external_id);
+    const existingEmbed = message.embeds[0];
+    if (!existingEmbed) {
+      return false;
+    }
+
+    const updatedEmbed = applyCampaignAttributionToEmbed(
+      existingEmbed,
+      attribution
+    );
+    await message.edit({ embeds: [updatedEmbed] });
+    return true;
+  } catch (error) {
+    console.warn(
+      `[scam-campaign] Could not edit Discord alert for dest=${attribution.redirectDestinationId}: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return false;
+  }
 }

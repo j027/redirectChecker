@@ -13,6 +13,10 @@ import {
   calculateImageDhashHex,
   calculateTlshDistance,
 } from "../../utils/trainingDataDedupe.js";
+import {
+  updateDiscordAlertWithCampaign,
+  type DiscordCampaignAttribution,
+} from "../reporting/reportService.js";
 
 export type PhoneSource = "url_param" | "dom_tel" | "dom_text" | "vision_ocr";
 export type CampaignMatchReason =
@@ -75,6 +79,9 @@ export interface ScamCampaignServiceDeps {
   queryFn?: QueryLike;
   fetchFn?: FetchLike;
   readConfigFn?: () => Promise<Partial<Config>>;
+  onCampaignAttributedFn?: (
+    attribution: DiscordCampaignAttribution
+  ) => Promise<unknown>;
 }
 
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -483,6 +490,9 @@ export class ScamCampaignService {
   private readonly queryFn: QueryLike;
   private readonly fetchFn: FetchLike;
   private readonly readConfigFn: () => Promise<Partial<Config>>;
+  private readonly onCampaignAttributedFn: (
+    attribution: DiscordCampaignAttribution
+  ) => Promise<unknown>;
 
   constructor(deps: ScamCampaignServiceDeps = {}) {
     this.queryFn =
@@ -494,6 +504,9 @@ export class ScamCampaignService {
     this.fetchFn =
       deps.fetchFn ?? ((input, init) => undiciFetch(input as string, init as any));
     this.readConfigFn = deps.readConfigFn ?? (() => readConfig());
+    this.onCampaignAttributedFn =
+      deps.onCampaignAttributedFn ??
+      ((attribution) => updateDiscordAlertWithCampaign(attribution));
   }
 
   /**
@@ -838,6 +851,7 @@ export class ScamCampaignService {
         }
       }
 
+      let campaignLabel: string | null = null;
       if (matchedCampaignId == null) {
         const created = await this.queryFn(
           `INSERT INTO scam_campaigns DEFAULT VALUES RETURNING id`
@@ -846,10 +860,14 @@ export class ScamCampaignService {
         matchReason = "new_campaign";
         matchedValue = null;
       } else {
-        await this.queryFn(
-          `UPDATE scam_campaigns SET last_seen = CURRENT_TIMESTAMP WHERE id = $1`,
+        const updated = await this.queryFn(
+          `UPDATE scam_campaigns SET last_seen = CURRENT_TIMESTAMP WHERE id = $1 RETURNING label`,
           [matchedCampaignId]
         );
+        campaignLabel =
+          typeof updated.rows[0]?.label === "string"
+            ? updated.rows[0].label
+            : null;
       }
 
       await this.queryFn(
@@ -877,6 +895,14 @@ export class ScamCampaignService {
       console.log(
         `[scam-campaign] dest=${input.redirectDestinationId} -> campaign #${matchedCampaignId} (${matchReason}${matchedValue ? `: ${matchedValue}` : ""}), phones=${phones.map((p) => `${p.e164}[${p.source}]`).join(",") || "none"}, kit_tokens=${kitTokens.length}`
       );
+
+      void this.onCampaignAttributedFn({
+        redirectDestinationId: input.redirectDestinationId,
+        campaignId: matchedCampaignId,
+        campaignLabel,
+        matchReason,
+        phones: phones.map((p) => p.e164),
+      });
 
       return {
         campaignId: matchedCampaignId,
@@ -963,10 +989,14 @@ export class ScamCampaignService {
          WHERE redirect_destination_id = $1`,
         [redirectDestinationId, targetCampaignId, cfNsPair]
       );
-      await this.queryFn(
-        `UPDATE scam_campaigns SET last_seen = CURRENT_TIMESTAMP WHERE id = $1`,
+      const mergedCampaign = await this.queryFn(
+        `UPDATE scam_campaigns SET last_seen = CURRENT_TIMESTAMP WHERE id = $1 RETURNING label`,
         [targetCampaignId]
       );
+      const mergedLabel =
+        typeof mergedCampaign.rows[0]?.label === "string"
+          ? mergedCampaign.rows[0].label
+          : null;
       await this.queryFn(
         `DELETE FROM scam_campaigns
          WHERE id = $1
@@ -980,6 +1010,13 @@ export class ScamCampaignService {
       console.log(
         `[scam-campaign] Merged singleton campaign #${currentCampaignId} -> #${targetCampaignId} for dest=${redirectDestinationId} via cloudflare_ns=${cfNsPair}`
       );
+
+      void this.onCampaignAttributedFn({
+        redirectDestinationId,
+        campaignId: targetCampaignId,
+        campaignLabel: mergedLabel,
+        matchReason: "cloudflare_ns",
+      });
     } catch (error) {
       console.error(
         `[scam-campaign] Failed to attach infra snapshot for dest ${redirectDestinationId}: ${error instanceof Error ? error.message : String(error)}`

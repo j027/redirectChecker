@@ -7,6 +7,10 @@ import {
   handleNetcraftIssueButton,
   isNetcraftIssueButton,
 } from "./commands/reportIssueReview.js";
+import {
+  handleCampaignComponent,
+  isCampaignComponent,
+} from "./commands/campaigns.js";
 import { closePool } from "./dbPool.js";
 import { discordClient } from "./discordClient.js";
 import { deployCommands } from "./deployCommands.js";
@@ -286,6 +290,34 @@ async function main() {
           }
         } catch (replyError) {
           console.error(`Failed to report button error to Discord: ${replyError}`);
+        }
+      }
+      return;
+    }
+
+    if (
+      (interaction.isButton() || interaction.isStringSelectMenu()) &&
+      isCampaignComponent(interaction.customId)
+    ) {
+      try {
+        await handleCampaignComponent(interaction);
+      } catch (error) {
+        console.error(
+          `Error handling campaign component ${interaction.customId}:`,
+          error
+        );
+        try {
+          const content =
+            "There was an error while updating the campaign view!";
+          if (interaction.replied || interaction.deferred) {
+            await interaction.followUp({ content, flags: "Ephemeral" });
+          } else {
+            await interaction.reply({ content, flags: "Ephemeral" });
+          }
+        } catch (replyError) {
+          console.error(
+            `Failed to report campaign component error to Discord: ${replyError}`
+          );
         }
       }
       return;

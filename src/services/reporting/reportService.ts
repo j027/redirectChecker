@@ -9,7 +9,12 @@ import { browserReportService } from "./browserReportService.js";
 import { chromeUnsafeSiteReportService } from "./chromeUnsafeSiteReportService.js";
 import pool from "../../dbPool.js";
 import { DetectedSignals } from '../classification/signalService.js';
-import { formatSignals, formatConfidence, SignalData } from '../../utils/discordFormatting.js';
+import {
+  formatSignals,
+  formatConfidence,
+  formatDecisionModelScore,
+  SignalData,
+} from '../../utils/discordFormatting.js';
 import { isMicrosoftHosted } from '../../utils/hostingDetection.js';
 import { reportToMsrc } from './msrcReportService.js';
 import { getMatchingXarfProvider, sendXarfReport } from './xarfReportService.js';
@@ -1230,7 +1235,8 @@ export async function reportSite(
       options?.signals,
       options?.confidenceScore,
       enrichedContext,
-      options?.discoveryNote
+      options?.discoveryNote,
+      options?.classification
     )
   );
 
@@ -1270,13 +1276,124 @@ export async function reportSite(
   await Promise.allSettled(reports);
 }
 
+export function buildScamDetectedDiscordEmbed(input: {
+  site: string;
+  redirect: string;
+  signals?: DetectedSignals;
+  confidenceScore?: number;
+  classification?: ReportClassificationSummary;
+  discoveryNote?: string;
+}): EmbedBuilder {
+  const { site, redirect, signals, confidenceScore, classification, discoveryNote } =
+    input;
+
+  const embed = new EmbedBuilder()
+    .setTitle('🚨 Scam Detected')
+    .setColor(0xff4444)
+    .setTimestamp();
+
+  // Add scam URL field
+  try {
+    const siteUrl = new URL(site);
+    embed.addFields({
+      name: 'Scam URL',
+      value: `[${siteUrl.hostname}](${site})`,
+      inline: false,
+    });
+  } catch {
+    embed.addFields({
+      name: 'Scam URL',
+      value: site,
+      inline: false,
+    });
+  }
+
+  // Add source/redirect field
+  if (redirect !== site) {
+    try {
+      const redirectUrl = new URL(redirect);
+      embed.addFields({
+        name: 'Source',
+        value: `[${redirectUrl.hostname}](${redirect})`,
+        inline: true,
+      });
+    } catch {
+      embed.addFields({
+        name: 'Source',
+        value: redirect,
+        inline: true,
+      });
+    }
+  }
+
+  // Add ONNX classifier confidence field
+  if (confidenceScore !== undefined) {
+    const baseConfidence = formatConfidence(confidenceScore);
+    const confidenceLabel =
+      classification?.classifierIsScam === false
+        ? `${baseConfidence} (not scam)`
+        : baseConfidence;
+    embed.addFields({
+      name: 'Confidence',
+      value: confidenceLabel,
+      inline: true,
+    });
+  }
+
+  // Add Drex decision-model score when available
+  const drexScore = formatDecisionModelScore(
+    classification?.decisionModel?.targetProbability,
+    classification?.decisionModel?.action,
+    classification?.decisionModel?.applied
+  );
+  if (drexScore != null) {
+    embed.addFields({
+      name: 'Drex',
+      value: drexScore,
+      inline: true,
+    });
+  }
+
+  // Add signals field
+  if (signals) {
+    const signalData: SignalData = {
+      fullscreen: signals.fullscreenRequested,
+      keyboardLock: signals.keyboardLockRequested,
+      pointerLock: signals.pointerLockRequested,
+      thirdPartyHosting: signals.isThirdPartyHosting,
+      ipAddress: signals.isIpAddress,
+      pageFrozen: signals.pageLoadFrozen,
+      workerBomb: signals.workerBombDetected,
+    };
+    const signalEmojis = formatSignals(signalData);
+    if (signalEmojis) {
+      embed.addFields({
+        name: 'Signals',
+        value: signalEmojis,
+        inline: true,
+      });
+    }
+  }
+
+  if (discoveryNote) {
+    embed.addFields({
+      name: 'Discovery',
+      value: discoveryNote,
+      inline: true,
+    });
+  }
+
+  return embed;
+}
+
 async function sendMessageToDiscord(
-  site: string, 
-  redirect: string, 
-  signals?: DetectedSignals, 
+  site: string,
+  redirect: string,
+  signals?: DetectedSignals,
   confidenceScore?: number,
   context?: ReportContext,
-  discoveryNote?: string
+  discoveryNote?: string,
+  classification?: ReportClassificationSummary
 ): Promise<ReportOutcome> {
   return trackReport(
     reportInput("discord", "notification", site, context),
@@ -1288,83 +1405,14 @@ async function sendMessageToDiscord(
         return { status: "error", errorMessage: "Discord channel not found" };
       }
 
-      // Build an embed for the scam report
-      const embed = new EmbedBuilder()
-        .setTitle('🚨 Scam Detected')
-        .setColor(0xff4444)
-        .setTimestamp();
-      
-      // Add scam URL field
-      try {
-        const siteUrl = new URL(site);
-        embed.addFields({
-          name: 'Scam URL',
-          value: `[${siteUrl.hostname}](${site})`,
-          inline: false
-        });
-      } catch {
-        embed.addFields({
-          name: 'Scam URL',
-          value: site,
-          inline: false
-        });
-      }
-      
-      // Add source/redirect field
-      if (redirect !== site) {
-        try {
-          const redirectUrl = new URL(redirect);
-          embed.addFields({
-            name: 'Source',
-            value: `[${redirectUrl.hostname}](${redirect})`,
-            inline: true
-          });
-        } catch {
-          embed.addFields({
-            name: 'Source',
-            value: redirect,
-            inline: true
-          });
-        }
-      }
-      
-      // Add confidence field
-      if (confidenceScore !== undefined) {
-        embed.addFields({
-          name: 'Confidence',
-          value: formatConfidence(confidenceScore),
-          inline: true
-        });
-      }
-      
-      // Add signals field
-      if (signals) {
-        const signalData: SignalData = {
-          fullscreen: signals.fullscreenRequested,
-          keyboardLock: signals.keyboardLockRequested,
-          pointerLock: signals.pointerLockRequested,
-          thirdPartyHosting: signals.isThirdPartyHosting,
-          ipAddress: signals.isIpAddress,
-          pageFrozen: signals.pageLoadFrozen,
-          workerBomb: signals.workerBombDetected,
-        };
-        const signalEmojis = formatSignals(signalData);
-        if (signalEmojis) {
-          embed.addFields({
-            name: 'Signals',
-            value: signalEmojis,
-            inline: true
-          });
-        }
-      }
-      
-      if (discoveryNote) {
-        embed.addFields({
-          name: 'Discovery',
-          value: discoveryNote,
-          inline: true
-        });
-      }
+      const embed = buildScamDetectedDiscordEmbed({
+        site,
+        redirect,
+        signals,
+        confidenceScore,
+        classification,
+        discoveryNote,
+      });
 
       const message = await channel.send({ embeds: [embed] });
       return {

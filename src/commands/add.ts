@@ -14,12 +14,15 @@ import { didLeaveStartHost } from "../services/redirects/browserRedirectService.
 import {
   aiClassifierService,
   ClassificationResult,
-  CONFIDENCE_THRESHOLD,
 } from "../services/classification/aiClassifierService.js";
-import { hasWeightedSignal } from "../services/classification/signalService.js";
+import {
+  decideScam,
+  type ScamDecision,
+} from "../services/classification/scamDecision.js";
 import { hasStrictRedirectToken, isValidUrl } from "../utils/urlUtils.js";
 import {
   formatConfidence,
+  formatDecisionModelScore,
   formatSignals,
   SignalData,
 } from "../utils/discordFormatting.js";
@@ -29,6 +32,124 @@ import { setTimeout as sleep } from "timers/promises";
 const DESTINATION_INLINE_LIMIT = 1000;
 const CLASSIFICATION_ATTEMPTS = 3;
 const CLASSIFICATION_RETRY_DELAY_MS = 2_000;
+
+export interface AddClassificationEvaluation {
+  baseDecision: ScamDecision;
+  effectiveScam: boolean;
+  /** Whether /add should add or reactivate the redirect in monitoring. */
+  shouldAdd: boolean;
+  effectiveVerdictLabel: string;
+  drexLabel: string;
+}
+
+export function evaluateAddClassification(
+  classificationResult: Pick<
+    ClassificationResult,
+    "isScam" | "confidenceScore" | "signals" | "decisionModel"
+  >
+): AddClassificationEvaluation {
+  const baseDecision = decideScam(
+    classificationResult.isScam,
+    classificationResult.confidenceScore,
+    classificationResult.signals
+  );
+  const dm = classificationResult.decisionModel ?? null;
+  const effectiveScam = dm?.finalIsScam ?? baseDecision.isScam;
+  const drexVetoed = dm?.applied === true && dm.finalIsScam === false;
+  // Add when effective decision is scam, or as manual-add fallback when ONNX
+  // flagged scam (even without browser signals) and Drex did not veto.
+  const shouldAdd =
+    effectiveScam || (classificationResult.isScam && !drexVetoed);
+
+  let effectiveVerdictLabel: string;
+  if (effectiveScam) {
+    if (dm?.applied && dm.action === "rescue") {
+      effectiveVerdictLabel = "Scam (Drex rescue)";
+    } else if (!dm?.applied && baseDecision.reason === "signal_override") {
+      effectiveVerdictLabel = "Scam (signal override)";
+    } else {
+      effectiveVerdictLabel = "Scam";
+    }
+  } else if (dm?.applied && dm.action === "affiliate_suppression") {
+    effectiveVerdictLabel = "Not flagged (affiliate veto)";
+  } else if (dm?.applied && dm.action === "veto") {
+    effectiveVerdictLabel = "Not flagged (Drex veto)";
+  } else {
+    effectiveVerdictLabel = "Not flagged";
+  }
+
+  const drexLabel =
+    formatDecisionModelScore(
+      dm?.targetProbability,
+      dm?.action,
+      dm?.applied
+    ) ?? "N/A";
+
+  return {
+    baseDecision,
+    effectiveScam,
+    shouldAdd,
+    effectiveVerdictLabel,
+    drexLabel,
+  };
+}
+
+export function buildAddResultEmbed(input: {
+  classificationResult: Pick<
+    ClassificationResult,
+    "isScam" | "confidenceScore" | "signals" | "decisionModel"
+  >;
+  evaluation: AddClassificationEvaluation;
+  action: string;
+  redirectDestination: string;
+}): EmbedBuilder {
+  const { classificationResult, evaluation, action, redirectDestination } =
+    input;
+  const signals: SignalData = {
+    fullscreen: classificationResult.signals.fullscreenRequested,
+    keyboardLock: classificationResult.signals.keyboardLockRequested,
+    pointerLock: classificationResult.signals.pointerLockRequested,
+    thirdPartyHosting: classificationResult.signals.isThirdPartyHosting,
+    ipAddress: classificationResult.signals.isIpAddress,
+    pageFrozen: classificationResult.signals.pageLoadFrozen,
+    workerBomb: classificationResult.signals.workerBombDetected,
+  };
+
+  const signalStr = formatSignals(signals);
+  const confidence = formatConfidence(classificationResult.confidenceScore);
+
+  const embed = new EmbedBuilder()
+    .setTitle(evaluation.shouldAdd ? "⚠️ Scam detected" : "✅ No scam detected")
+    .setColor(evaluation.shouldAdd ? 0xed4245 : 0x57f287)
+    .addFields(
+      {
+        name: "ONNX verdict",
+        value: `${classificationResult.isScam ? "SCAM" : "Not scam"} (${confidence})`,
+        inline: true,
+      },
+      {
+        name: "Drex",
+        value: evaluation.drexLabel,
+        inline: true,
+      },
+      {
+        name: "Effective verdict",
+        value: evaluation.effectiveVerdictLabel,
+        inline: true,
+      },
+      { name: "Signals", value: signalStr.length > 0 ? signalStr : "None" },
+      { name: "Action", value: action }
+    );
+
+  if (redirectDestination.length <= DESTINATION_INLINE_LIMIT) {
+    embed.addFields({
+      name: "Destination",
+      value: `\`${redirectDestination}\``,
+    });
+  }
+
+  return embed;
+}
 
 export const addCommand: CommandDefinition = {
   command: new SlashCommandBuilder()
@@ -195,13 +316,14 @@ export const addCommand: CommandDefinition = {
       });
       return;
     }
-    console.log(`[add] stage=classified isScam=${classificationResult.isScam}`);
+    const evaluation = evaluateAddClassification(classificationResult);
+    console.log(
+      `[add] stage=classified isScam=${classificationResult.isScam} effectiveScam=${evaluation.effectiveScam} shouldAdd=${evaluation.shouldAdd} drex=${evaluation.drexLabel}`,
+    );
 
-    const isScam = classificationResult.isScam;
-
-    // add to monitoring when classified as a scam
+    // add to monitoring when classified as a scam (or rescued by Drex)
     let action = "Not added: destination was not classified as a scam";
-    if (isScam) {
+    if (evaluation.shouldAdd) {
       const client = await pool.connect();
 
       try {
@@ -239,47 +361,12 @@ export const addCommand: CommandDefinition = {
       }
     }
 
-    const signals: SignalData = {
-      fullscreen: classificationResult.signals.fullscreenRequested,
-      keyboardLock: classificationResult.signals.keyboardLockRequested,
-      pointerLock: classificationResult.signals.pointerLockRequested,
-      thirdPartyHosting: classificationResult.signals.isThirdPartyHosting,
-      ipAddress: classificationResult.signals.isIpAddress,
-      pageFrozen: classificationResult.signals.pageLoadFrozen,
-      workerBomb: classificationResult.signals.workerBombDetected,
-    };
-
-    const signalStr = formatSignals(signals);
-    const confidence = formatConfidence(classificationResult.confidenceScore);
-    const effectiveScam =
-      classificationResult.isScam &&
-      classificationResult.confidenceScore >= CONFIDENCE_THRESHOLD &&
-      hasWeightedSignal(classificationResult.signals);
-
-    const embed = new EmbedBuilder()
-      .setTitle(isScam ? "⚠️ Scam detected" : "✅ No scam detected")
-      .setColor(isScam ? 0xed4245 : 0x57f287)
-      .addFields(
-        {
-          name: "Model verdict",
-          value: `${classificationResult.isScam ? "SCAM" : "Not scam"} (${confidence})`,
-          inline: true,
-        },
-        {
-          name: "Effective verdict",
-          value: effectiveScam ? "Scam" : "Not flagged",
-          inline: true,
-        },
-        { name: "Signals", value: signalStr.length > 0 ? signalStr : "None" },
-        { name: "Action", value: action },
-      );
-
-    if (redirectDestination.length <= DESTINATION_INLINE_LIMIT) {
-      embed.addFields({
-        name: "Destination",
-        value: `\`${redirectDestination}\``,
-      });
-    }
+    const embed = buildAddResultEmbed({
+      classificationResult,
+      evaluation,
+      action,
+      redirectDestination,
+    });
 
     const attachment = new AttachmentBuilder(
       classificationResult.screenshot,

@@ -1,5 +1,11 @@
 import { CommandDefinition } from "./commands.js";
-import { EMOJI, formatConfidence, formatSignals, SignalData } from "../utils/discordFormatting.js";
+import {
+  EMOJI,
+  formatConfidence,
+  formatDecisionModelScore,
+  formatSignals,
+  SignalData,
+} from "../utils/discordFormatting.js";
 import { SlashCommandBuilder, EmbedBuilder, ChatInputCommandInteraction } from "discord.js";
 import pool from "../dbPool.js";
 
@@ -58,6 +64,8 @@ export const adsCommand: CommandDefinition = {
     try {
       let query = `SELECT a.id, a.ad_type, a.initial_url, a.final_url, a.redirect_path,
                           a.classifier_is_scam, a.confidence_score, a.is_scam,
+                          a.decision_model_target_probability, a.decision_model_action,
+                          a.decision_model_applied,
                           a.first_seen, a.last_seen, a.last_updated,
                           a.signal_fullscreen, a.signal_keyboard_lock, a.signal_pointer_lock,
                           a.signal_third_party_hosting, a.signal_ip_address,
@@ -146,6 +154,11 @@ export const adsCommand: CommandDefinition = {
 
         const signalStr = formatSignals(signals);
         const confidence = formatConfidence(row.confidence_score);
+        const drexScore = formatDecisionModelScore(
+          row.decision_model_target_probability,
+          row.decision_model_action,
+          row.decision_model_applied
+        );
 
         // Truncate URLs for display
         const initialUrl = truncateUrl(row.initial_url, 60);
@@ -153,7 +166,7 @@ export const adsCommand: CommandDefinition = {
 
         let value = `**Source:** ${initialUrl}\n`;
         value += `**Dest:** ${finalUrl}\n`;
-        value += `**Confidence:** ${confidence} | **Classifier:** ${row.classifier_is_scam ? "Scam" : "Not Scam"}\n`;
+        value += `**Confidence:** ${confidence} | **Classifier:** ${row.classifier_is_scam ? "Scam" : "Not Scam"}${drexScore != null ? ` | **Drex:** ${drexScore}` : ""}\n`;
         value += `**First:** ${firstSeen} | **Last:** ${lastSeen}\n`;
         
         if (signalStr) {

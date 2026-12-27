@@ -7,6 +7,7 @@ import {
   formatUrl,
   formatSignals,
   formatConfidence,
+  formatDecisionModelScore,
   SignalData,
   getSignalLegend,
 } from "../utils/discordFormatting.js";
@@ -15,6 +16,53 @@ import pool from "../dbPool.js";
 import { getRedirectCheckerPacingStatus } from "../services/core/schedulerService.js";
 import { webPushInboxService } from "../services/hunters/webPushInboxService.js";
 import { formatPacingStatus } from "./proxy.js";
+
+export function formatStatusDestinationScores(dest: {
+  isScam: boolean;
+  classifierIsScam: boolean | null;
+  confidenceScore: number | null;
+  signals: SignalData;
+  decisionModelTargetProbability: number | null;
+  decisionModelAction: string | null;
+  decisionModelApplied: boolean | null;
+}): string {
+  const drexScore = formatDecisionModelScore(
+    dest.decisionModelTargetProbability,
+    dest.decisionModelAction,
+    dest.decisionModelApplied
+  );
+
+  if (dest.isScam) {
+    const signalEmojis = formatSignals(dest.signals);
+    const confidence = formatConfidence(dest.confidenceScore);
+    let scoreSummary: string;
+    if (drexScore != null) {
+      const onnxPart =
+        dest.classifierIsScam === false
+          ? `ONNX not scam ${confidence}`
+          : `ONNX ${confidence}`;
+      const drexInline = drexScore.replace(" (", " ").replace(")", "");
+      scoreSummary = `(${onnxPart} · Drex ${drexInline})`;
+    } else {
+      scoreSummary = `(${confidence})`;
+    }
+    return signalEmojis
+      ? `\n${signalEmojis} ${scoreSummary}`
+      : `\n${scoreSummary}`;
+  }
+
+  if (
+    dest.decisionModelApplied === true &&
+    drexScore != null &&
+    (dest.decisionModelAction === "veto" ||
+      dest.decisionModelAction === "affiliate_suppression")
+  ) {
+    const drexInline = drexScore.replace(" (", " ").replace(")", "");
+    return `\n(Drex ${drexInline})`;
+  }
+
+  return "";
+}
 
 export const statusCommand: CommandDefinition = {
   command: new SlashCommandBuilder()
@@ -36,7 +84,11 @@ export const statusCommand: CommandDefinition = {
                d.first_seen,
                d.last_seen,
                d.is_scam,
+               d.classifier_is_scam,
                d.confidence_score,
+               d.decision_model_target_probability,
+               d.decision_model_action,
+               d.decision_model_applied,
                d.signal_fullscreen,
                d.signal_keyboard_lock,
                d.signal_pointer_lock,
@@ -206,7 +258,11 @@ export const statusCommand: CommandDefinition = {
           firstSeen: string;
           lastSeen: string;
           isScam: boolean;
+          classifierIsScam: boolean | null;
           confidenceScore: number | null;
+          decisionModelTargetProbability: number | null;
+          decisionModelAction: string | null;
+          decisionModelApplied: boolean | null;
           signals: SignalData;
           firstSeenDate: Date;
           hasTakedownStatus: boolean;
@@ -241,7 +297,12 @@ export const statusCommand: CommandDefinition = {
             firstSeen,
             lastSeen,
             isScam: row.is_scam,
+            classifierIsScam: row.classifier_is_scam ?? null,
             confidenceScore: row.confidence_score,
+            decisionModelTargetProbability:
+              row.decision_model_target_probability ?? null,
+            decisionModelAction: row.decision_model_action ?? null,
+            decisionModelApplied: row.decision_model_applied ?? null,
             signals: {
               fullscreen: row.signal_fullscreen || false,
               keyboardLock: row.signal_keyboard_lock || false,
@@ -362,17 +423,8 @@ export const statusCommand: CommandDefinition = {
           
           let takedownStatus = takedownStatusLines.join(' | ');
           
-          // Build signals and confidence display for scams
-          let signalsDisplay = '';
-          if (dest.isScam) {
-            const signalEmojis = formatSignals(dest.signals);
-            const confidence = formatConfidence(dest.confidenceScore);
-            if (signalEmojis) {
-              signalsDisplay = `\n${signalEmojis} (${confidence})`;
-            } else {
-              signalsDisplay = `\n(${confidence})`;
-            }
-          }
+          // Build signals and confidence/Drex display
+          const signalsDisplay = formatStatusDestinationScores(dest);
           
           embed.addFields(
             {

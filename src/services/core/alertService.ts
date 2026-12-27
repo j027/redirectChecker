@@ -1,6 +1,7 @@
 import { EmbedBuilder, TextChannel } from "discord.js";
 import { readConfig } from "../../config.js";
 import { discordClient } from "../../discordClient.js";
+import { formatDecisionModelPercent } from "../../utils/discordFormatting.js";
 import type { DecisionModelResult } from "../classification/decisionModelService.js";
 
 // Add pornhubAd and adspyglass as new alert types
@@ -234,13 +235,9 @@ export async function sendAlert(payload: AlertPayload): Promise<void> {
     if (payload.decisionModel) {
       const model = payload.decisionModel;
       const target =
-        model.targetProbability != null
-          ? model.targetProbability.toFixed(4)
-          : "n/a";
+        formatDecisionModelPercent(model.targetProbability) ?? "n/a";
       const affiliate =
-        model.affiliateProbability != null
-          ? model.affiliateProbability.toFixed(4)
-          : "n/a";
+        formatDecisionModelPercent(model.affiliateProbability) ?? "n/a";
       const action = model.action ?? "none";
       const mode = model.mode ?? "advisory";
       const actionLabel =

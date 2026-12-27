@@ -58,6 +58,55 @@ export function formatConfidence(confidence: number | null): string {
   return `${Math.round(confidence * 100)}%`;
 }
 
+/**
+ * Formats a decision-model probability (0-1) as a 1-decimal percentage string
+ * like "99.2%". Returns null when missing or invalid.
+ */
+export function formatDecisionModelPercent(
+  probability: number | null | undefined
+): string | null {
+  if (
+    typeof probability !== "number" ||
+    !Number.isFinite(probability) ||
+    probability < 0 ||
+    probability > 1
+  ) {
+    return null;
+  }
+  return `${(probability * 100).toFixed(1)}%`;
+}
+
+/**
+ * Formats a decision-model score for Discord embeds, appending a concise action
+ * tag when the decision model actively changed the verdict (rescue / veto /
+ * affiliate veto).
+ */
+export function formatDecisionModelScore(
+  probability: number | null | undefined,
+  action?: string | null,
+  applied?: boolean | null
+): string | null {
+  const pct = formatDecisionModelPercent(probability);
+  if (pct == null) {
+    return null;
+  }
+  if (applied === false) {
+    return pct;
+  }
+  const normalizedAction =
+    typeof action === "string" ? action.toLowerCase() : null;
+  if (normalizedAction === "rescue") {
+    return `${pct} (rescue)`;
+  }
+  if (normalizedAction === "affiliate_suppression") {
+    return `${pct} (affiliate veto)`;
+  }
+  if (normalizedAction === "veto") {
+    return `${pct} (veto)`;
+  }
+  return pct;
+}
+
 export function formatTimeDifference(startDate: Date, endDate: Date): string {
   const diffMs = endDate.getTime() - startDate.getTime();
   const diffSeconds = Math.floor(diffMs / 1000);

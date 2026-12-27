@@ -99,7 +99,7 @@ export function buildChromeUnsafeSiteLaunchConfig(
   proxy?: { server: string; username?: string; password?: string } | null
 ): ChromeUnsafeSiteLaunchConfig {
   const args: string[] = [
-    ...getBrowserLaunchArgs(),
+    ...getBrowserLaunchArgs(undefined, { allowInsecureHttp: true }),
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-dev-shm-usage",

@@ -11,6 +11,7 @@ vi.mock("../../../src/dbPool.js", () => ({
 
 import pool from "../../../src/dbPool.js";
 import type { Config } from "../../../src/config.js";
+import { ALLOW_INSECURE_HTTP_ARGS } from "../../../src/services/browser/browserManagerService.js";
 import {
   AT_SPI_OPEN_MENU_SCRIPT,
   ChromeUnsafeSiteReportService,
@@ -135,6 +136,7 @@ describe("buildChromeUnsafeSiteLaunchConfig", () => {
     expect(cfg.args).toContain("--remote-debugging-pipe");
     expect(cfg.args).toContain("--disable-session-crashed-bubble");
     expect(cfg.args).toContain("--force-renderer-accessibility");
+    expect(cfg.args).toEqual(expect.arrayContaining([...ALLOW_INSECURE_HTTP_ARGS]));
     expect(cfg.args.some((a) => a.includes("OptimizationHints"))).toBe(false);
     expect(
       cfg.args.some((a) => a.startsWith("--enable-features=") && a.includes("ReportUnsafeSite"))

@@ -4,6 +4,7 @@ import {
   buildCymruOriginQuery,
   classifyEdgeProvider,
   expandIpv6ToNibbles,
+  isPublicIpv4,
   normalizeHostname,
   parseCymruAsTxt,
   parseCymruOriginTxt,
@@ -135,6 +136,49 @@ describe("destinationInfraService pure helpers", () => {
     expect(
       classifyEdgeProvider({ hostname: "direct-vm.example", asn: 16509 })
     ).toBeNull();
+    // Grey-clouded Cloudflare DNS pointing directly to a non-CDN origin ASN
+    expect(
+      classifyEdgeProvider({
+        hostname: "grey-cloud.example",
+        nameservers: ["zelda.ns.cloudflare.com"],
+        asn: 16509,
+      })
+    ).toBeNull();
+    // Dedicated WAF/CDN ASNs are still filtered out
+    expect(
+      classifyEdgeProvider({ hostname: "waf.example", asn: 19551 })
+    ).toBe("imperva");
+    expect(
+      classifyEdgeProvider({ hostname: "waf.example", asn: 30148 })
+    ).toBe("sucuri");
+    expect(
+      classifyEdgeProvider({ hostname: "cdn.example", asn: 15133 })
+    ).toBe("edgio");
+  });
+
+  it("validates globally routable public IPv4 addresses and rejects private/reserved ranges", () => {
+    expect(isPublicIpv4("93.184.216.34")).toBe(true);
+    expect(isPublicIpv4("1.1.1.1")).toBe(true);
+
+    for (const nonPublic of [
+      "127.0.0.1",
+      "10.0.0.1",
+      "172.16.0.1",
+      "192.168.1.1",
+      "169.254.169.254",
+      "100.64.0.1",
+      "0.0.0.0",
+      "192.0.2.10",
+      "198.51.100.12",
+      "203.0.113.5",
+      "198.18.0.1",
+      "224.0.0.1",
+      "255.255.255.255",
+      "2001:db8::1",
+      "not-an-ip",
+    ]) {
+      expect(isPublicIpv4(nonPublic)).toBe(false);
+    }
   });
 
   it("resolves authoritative RDAP base URLs from IANA bootstrap JSON", () => {
@@ -370,5 +414,65 @@ describe("DestinationInfraService orchestration", () => {
     await expect(
       errorService.captureSnapshotForDestination(42, "https://scam.com/", "discovery")
     ).resolves.toBeNull();
+  });
+
+  it("triggers origin IP discovery hook only for exposed public non-CDN discovery snapshots", async () => {
+    const discovered: unknown[] = [];
+    const runCapture = async (
+      url: string,
+      snapshotKind: "discovery" | "dns_down",
+      ip: string,
+      asn: number,
+      ns: string[] = ["ns1.example.net"]
+    ) => {
+      const fetchFn: FetchLike = vi.fn(async () => makeResponse(404, {}));
+      const service = new DestinationInfraService({
+        dnsResolver: makeDns({
+          resolve4: async () => [ip],
+          resolveNs: async () => ns,
+          resolveTxt: async (name) => {
+            if (name.includes("origin.asn.cymru.com")) {
+              return [[`${asn} | 93.184.216.0/24 | US | arin | 2000-01-01`]];
+            }
+            return [[`${asn} | US | arin | 2000-01-01 | EXAMPLE-HOST, US`]];
+          },
+        }),
+        fetchFn,
+        queryFn: vi.fn(async () => ({ rows: [], rowCount: 1 })),
+        readConfigFn: async () => ({ classifierProxy: "" }),
+        sleepFn: async () => {},
+        rdapSpacingMs: 0,
+        onOriginIpDiscoveredFn: async (input) => {
+          discovered.push(input);
+        },
+      });
+      await service.captureSnapshotForDestination(55, url, snapshotKind);
+    };
+
+    // Grey-clouded Cloudflare NS pointing straight to a public non-CDN origin -> triggers
+    await runCapture(
+      "https://grey.example.com/page/index.html",
+      "discovery",
+      "93.184.216.34",
+      16509,
+      ["zelda.ns.cloudflare.com"]
+    );
+    expect(discovered).toEqual([
+      {
+        destinationId: 55,
+        sourceUrl: "https://grey.example.com/page/index.html",
+        primaryIp: "93.184.216.34",
+        asn: 16509,
+        asOrg: "EXAMPLE-HOST, US",
+      },
+    ]);
+
+    // CDN ASN (Cloudflare 13335), private IP, dns_down, and already-IP hostname -> all skipped
+    discovered.length = 0;
+    await runCapture("https://proxied.example.com/", "discovery", "93.184.216.34", 13335);
+    await runCapture("https://internal.example.com/", "discovery", "10.0.0.5", 16509);
+    await runCapture("https://down.example.com/", "dns_down", "93.184.216.34", 16509);
+    await runCapture("http://93.184.216.34/page/index.html", "discovery", "93.184.216.34", 16509);
+    expect(discovered).toHaveLength(0);
   });
 });

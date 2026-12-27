@@ -106,7 +106,8 @@ export const statusCommand: CommandDefinition = {
                ts.host_status_reason,
                ts.host_status_url,
                CASE WHEN ts.id IS NULL THEN FALSE ELSE TRUE END AS has_takedown_status,
-               COALESCE(sib.sibling_count, 0)::int AS sibling_count
+               COALESCE(sib.sibling_count, 0)::int AS sibling_count,
+               COALESCE(sib.origin_ip_count, 0)::int AS origin_ip_count
         FROM redirects r
         LEFT JOIN (
           SELECT *, ROW_NUMBER() OVER (PARTITION BY redirect_id ORDER BY last_seen DESC) AS rn
@@ -114,9 +115,11 @@ export const statusCommand: CommandDefinition = {
           WHERE discovery_source = 'redirect'
         ) d ON r.id = d.redirect_id AND d.rn <= 8
         LEFT JOIN (
-          SELECT redirect_id, COUNT(*)::int AS sibling_count
+          SELECT redirect_id,
+                 COUNT(*) FILTER (WHERE discovery_source = 'dom_sibling')::int AS sibling_count,
+                 COUNT(*) FILTER (WHERE discovery_source = 'origin_ip')::int AS origin_ip_count
           FROM redirect_destinations
-          WHERE discovery_source = 'dom_sibling'
+          WHERE discovery_source IN ('dom_sibling', 'origin_ip')
           GROUP BY redirect_id
         ) sib ON r.id = sib.redirect_id
         LEFT JOIN takedown_status ts ON d.id = ts.redirect_destination_id
@@ -283,8 +286,16 @@ export const statusCommand: CommandDefinition = {
         if (!redirects.has(id)) {
           const sourceUrl = formatUrl(row.source_url);
           const siblingCount = Number(row.sibling_count ?? 0);
+          const originIpCount = Number(row.origin_ip_count ?? 0);
+          const discoveryParts: string[] = [];
+          if (siblingCount > 0) {
+            discoveryParts.push(`**DOM Siblings Promoted:** ${siblingCount}`);
+          }
+          if (originIpCount > 0) {
+            discoveryParts.push(`**Origin IPs Promoted:** ${originIpCount}`);
+          }
           const siblingLine =
-            siblingCount > 0 ? `\n**DOM Siblings Promoted:** ${siblingCount}` : "";
+            discoveryParts.length > 0 ? `\n${discoveryParts.join(" · ")}` : "";
           const header = `**Source URL:** [${sourceUrl.display}](${sourceUrl.full})\n**Type:** ${row.type}${siblingLine}`;
           redirects.set(id, { header, destinations: [] });
         }

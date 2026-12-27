@@ -1,4 +1,5 @@
 import dns from "dns/promises";
+import { isIP } from "node:net";
 import type { PoolClient } from "pg";
 import { parse as parseDomain } from "tldts";
 import { fetch as undiciFetch, ProxyAgent } from "undici";
@@ -21,7 +22,10 @@ import {
   reportSite,
   type ReportOptions,
 } from "../reporting/reportService.js";
-import { destinationInfraService } from "./destinationInfraService.js";
+import {
+  destinationInfraService,
+  isPublicIpv4,
+} from "./destinationInfraService.js";
 import {
   normalizeNanpPhone,
   scamCampaignService,
@@ -136,6 +140,48 @@ export function buildSiblingCandidateUrl(
   }
 
   parsed.hostname = normalizedHost;
+  parsed.hash = "";
+
+  const keysToDelete: string[] = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (CLICK_PARAM_KEYS.has(key.toLowerCase())) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    parsed.searchParams.delete(key);
+  }
+
+  return parsed.toString();
+}
+
+/**
+ * Builds an HTTP bare-IP probe URL from a confirmed scam URL and its exposed
+ * non-CDN origin IPv4 address, stripping single-use click tracking params.
+ * Always uses `http:` because bare-IP HTTPS almost always fails SNI validation.
+ */
+export function buildOriginIpCandidateUrl(
+  sourceUrl: string,
+  primaryIp: string
+): string | null {
+  const ip = primaryIp.trim();
+  if (!isPublicIpv4(ip)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(sourceUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+
+  parsed.protocol = "http:";
+  parsed.hostname = ip;
+  parsed.port = "";
   parsed.hash = "";
 
   const keysToDelete: string[] = [];
@@ -393,6 +439,8 @@ export interface SiblingDiscoveryServiceDeps {
   }) => Promise<unknown>;
 }
 
+export type SiblingCandidateKind = "dom_sibling" | "origin_ip";
+
 export interface EnqueueSiblingInput {
   redirectId: number;
   destinationId: number;
@@ -400,6 +448,14 @@ export interface EnqueueSiblingInput {
   html: string;
   /** Recursive discovery depth (1 = primary redirect scam, >1 = promoted sibling). Defaults to 1. */
   depth?: number;
+}
+
+export interface EnqueueOriginIpInput {
+  destinationId: number;
+  sourceUrl: string;
+  primaryIp: string;
+  asn?: number | null;
+  asOrg?: string | null;
 }
 
 export type DrainOutcome =
@@ -612,8 +668,8 @@ export class SiblingDiscoveryService {
         }
         const res = await this.queryFn(
           `INSERT INTO sibling_domain_candidates
-             (hostname, candidate_url, source_redirect_id, source_destination_id, source_hostname, depth)
-           VALUES ($1, $2, $3, $4, $5, $6)
+             (hostname, candidate_url, source_redirect_id, source_destination_id, source_hostname, candidate_kind, depth)
+           VALUES ($1, $2, $3, $4, $5, 'dom_sibling', $6)
            ON CONFLICT (hostname) DO NOTHING`,
           [
             host,
@@ -640,6 +696,98 @@ export class SiblingDiscoveryService {
         `[sibling-discovery] Failed to enqueue siblings for dest ${input.destinationId}: ${error instanceof Error ? error.message : String(error)}`
       );
       return 0;
+    }
+  }
+
+  /**
+   * Enqueues an exposed non-CDN origin IPv4 address for direct HTTP probing
+   * through the same throttled verification queue. Never throws.
+   */
+  async enqueueOriginIpCandidate(
+    input: EnqueueOriginIpInput
+  ): Promise<boolean> {
+    try {
+      const config = await this.readConfigFn();
+      const settings = resolveSiblingDiscoveryConfig(config.siblingDiscovery);
+      if (!settings.enabled || !settings.probeOriginIp) {
+        return false;
+      }
+
+      const ip = input.primaryIp.trim();
+      if (!isPublicIpv4(ip)) {
+        return false;
+      }
+
+      const pendingRes = await this.queryFn(
+        `SELECT COUNT(*)::int AS pending_count
+         FROM sibling_domain_candidates
+         WHERE status = 'pending'`
+      );
+      const pendingCount = Number(pendingRes.rows[0]?.pending_count ?? 0);
+      if (pendingCount >= settings.maxPendingQueue) {
+        console.log(
+          `[sibling-discovery] Pending queue at cap (${pendingCount}/${settings.maxPendingQueue}); skipping origin IP ${ip}`
+        );
+        return false;
+      }
+
+      const destRes = await this.queryFn(
+        `SELECT redirect_id, destination_url, hostname, is_scam
+         FROM redirect_destinations
+         WHERE id = $1
+         LIMIT 1`,
+        [input.destinationId]
+      );
+      const destRow = destRes.rows[0];
+      if (!destRow || destRow.is_scam !== true) {
+        return false;
+      }
+
+      const sourceRedirectId = Number(destRow.redirect_id);
+      const sourceHostname = String(destRow.hostname ?? "").toLowerCase();
+      const effectiveSourceUrl = input.sourceUrl.includes("://")
+        ? input.sourceUrl
+        : String(destRow.destination_url ?? "");
+      const candidateUrl = buildOriginIpCandidateUrl(effectiveSourceUrl, ip);
+      if (!candidateUrl || this.isWhitelistedFn(candidateUrl)) {
+        return false;
+      }
+
+      const knownRes = await this.queryFn(
+        `SELECT 1 FROM redirect_destinations WHERE LOWER(hostname) = LOWER($1) LIMIT 1`,
+        [ip]
+      );
+      if (knownRes.rows.length > 0) {
+        return false;
+      }
+
+      const insertRes = await this.queryFn(
+        `INSERT INTO sibling_domain_candidates
+           (hostname, candidate_url, source_redirect_id, source_destination_id, source_hostname, candidate_kind, depth)
+         VALUES ($1, $2, $3, $4, $5, 'origin_ip', 1)
+         ON CONFLICT (hostname) DO NOTHING`,
+        [
+          ip,
+          candidateUrl,
+          sourceRedirectId,
+          input.destinationId,
+          sourceHostname || ip,
+        ]
+      );
+
+      if ((insertRes.rowCount ?? 0) > 0) {
+        const asnNote = input.asn != null ? `, AS${input.asn}` : "";
+        console.log(
+          `[sibling-discovery] Enqueued origin IP candidate ${ip} from dest=${input.destinationId} (${sourceHostname}${asnNote})`
+        );
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error(
+        `[sibling-discovery] Failed to enqueue origin IP ${input.primaryIp} for dest ${input.destinationId}: ${error instanceof Error ? error.message : String(error)}`
+      );
+      return false;
     }
   }
 
@@ -785,6 +933,7 @@ export class SiblingDiscoveryService {
                 s.source_redirect_id,
                 s.source_destination_id,
                 s.source_hostname,
+                s.candidate_kind,
                 s.depth,
                 s.attempts,
                 r.source_url AS redirect_source_url
@@ -809,6 +958,9 @@ export class SiblingDiscoveryService {
           ? Number(row.source_destination_id)
           : null;
       const sourceHostname = String(row.source_hostname);
+      const candidateKind: SiblingCandidateKind =
+        row.candidate_kind === "origin_ip" ? "origin_ip" : "dom_sibling";
+      const isIpCandidate = isIP(hostname) !== 0;
       const candidateDepth =
         Number.isFinite(Number(row.depth)) && Number(row.depth) >= 1
           ? Math.floor(Number(row.depth))
@@ -842,19 +994,21 @@ export class SiblingDiscoveryService {
         return { action: "skipped", hostname, detail: "whitelisted" };
       }
 
-      // 3. Cheap DNS resolution check
-      const resolves = await this.dnsResolveFn(hostname);
-      if (!resolves) {
-        await this.markCandidate(
-          candidateId,
-          "dead",
-          "dns_unresolvable",
-          nextAttempts
-        );
-        console.log(
-          `[sibling-discovery] ${hostname} -> dead (dns_unresolvable)`
-        );
-        return { action: "dead", hostname, detail: "dns_unresolvable" };
+      // 3. Cheap DNS resolution check (skipped for bare IP candidates)
+      if (!isIpCandidate) {
+        const resolves = await this.dnsResolveFn(hostname);
+        if (!resolves) {
+          await this.markCandidate(
+            candidateId,
+            "dead",
+            "dns_unresolvable",
+            nextAttempts
+          );
+          console.log(
+            `[sibling-discovery] ${hostname} -> dead (dns_unresolvable)`
+          );
+          return { action: "dead", hostname, detail: "dns_unresolvable" };
+        }
       }
 
       // 4. Cheap HTTP pre-flight before launching Playwright
@@ -956,7 +1110,7 @@ export class SiblingDiscoveryService {
               signal_pointer_lock, signal_third_party_hosting, signal_ip_address,
               signal_page_frozen, signal_worker_bomb, discovery_source,
               discovered_from_destination_id)
-           VALUES ($1, $2, $3, true, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'dom_sibling', $13)
+           VALUES ($1, $2, $3, true, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
            ON CONFLICT (hostname) DO NOTHING
            RETURNING id`,
           [
@@ -972,6 +1126,7 @@ export class SiblingDiscoveryService {
             signals.isIpAddress,
             signals.pageLoadFrozen,
             signals.workerBombDetected,
+            candidateKind,
             sourceDestinationId,
           ]
         );
@@ -995,16 +1150,21 @@ export class SiblingDiscoveryService {
           client as unknown as PoolClient
         );
 
+        const discoveryLabel =
+          candidateKind === "origin_ip"
+            ? `Direct origin IP of ${sourceHostname}`
+            : `DOM sibling of ${sourceHostname}`;
+
         await this.logScamReportFn(effectiveDestination, "redirect");
         await this.logRedirectEventFn(
           "scam_found",
-          `DOM sibling scam verified: ${effectiveDestination} (from ${sourceHostname})`,
+          `${candidateKind === "origin_ip" ? "Direct origin IP" : "DOM sibling"} scam verified: ${effectiveDestination} (from ${sourceHostname})`,
           redirectSourceUrl,
           {
             destination: effectiveDestination,
             hostname,
             confidence: classificationResult.confidenceScore,
-            discovery_source: "dom_sibling",
+            discovery_source: candidateKind,
             source_hostname: sourceHostname,
             sibling_depth: candidateDepth,
           }
@@ -1022,7 +1182,7 @@ export class SiblingDiscoveryService {
             redirectDestinationId: promotedDestinationId,
             skipWebRisk: settings.skipWebRisk,
             skipDiscourse: settings.skipDiscourse,
-            discoveryNote: `DOM sibling of ${sourceHostname}`,
+            discoveryNote: discoveryLabel,
           }
         );
 
@@ -1064,7 +1224,11 @@ export class SiblingDiscoveryService {
         telHrefs: classificationResult.telHrefs,
       });
 
-      if (candidateDepth < settings.maxDepth && classificationResult.html) {
+      if (
+        candidateKind === "dom_sibling" &&
+        candidateDepth < settings.maxDepth &&
+        classificationResult.html
+      ) {
         await this.enqueueFromScamHtml({
           redirectId: sourceRedirectId,
           destinationId: promotedDestinationId,
@@ -1075,7 +1239,7 @@ export class SiblingDiscoveryService {
       }
 
       console.log(
-        `[sibling-discovery] Promoted & reported verified DOM sibling ${hostname} -> dest=${promotedDestinationId} (from ${sourceHostname}, depth=${candidateDepth})`
+        `[sibling-discovery] Promoted & reported verified ${candidateKind === "origin_ip" ? "origin IP" : "DOM sibling"} ${hostname} -> dest=${promotedDestinationId} (from ${sourceHostname}, depth=${candidateDepth})`
       );
 
       return {

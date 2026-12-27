@@ -228,6 +228,7 @@ describe("siblingDiscovery config", () => {
     expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.maxPromotionsPerDay).toBe(30);
     expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.maxDepth).toBe(5);
     expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.maxPendingQueue).toBe(500);
+    expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.probeOriginIp).toBe(true);
     expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.skipWebRisk).toBe(false);
     expect(DEFAULT_SIBLING_DISCOVERY_CONFIG.skipDiscourse).toBe(true);
 
@@ -238,6 +239,7 @@ describe("siblingDiscovery config", () => {
         maxPromotionsPerDay: 15,
         maxDepth: 3,
         maxPendingQueue: 250,
+        probeOriginIp: false,
         skipWebRisk: true,
         skipDiscourse: false,
       })
@@ -249,6 +251,7 @@ describe("siblingDiscovery config", () => {
       maxCandidatesPerScam: 100,
       maxDepth: 3,
       maxPendingQueue: 250,
+      probeOriginIp: false,
       skipWebRisk: true,
       skipDiscourse: false,
     });

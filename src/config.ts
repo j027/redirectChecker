@@ -263,6 +263,8 @@ export interface SiblingDiscoveryConfig {
   maxDepth?: number;
   /** Global safety ceiling on pending candidates in sibling_domain_candidates. Defaults to 500. */
   maxPendingQueue?: number;
+  /** Whether to probe exposed non-CDN origin IPs directly over HTTP through the verification queue. Defaults to true. */
+  probeOriginIp?: boolean;
   /** Skip Google Web Risk API for DOM-discovered sibling promotions. Defaults to false. */
   skipWebRisk?: boolean;
   /** Skip Discourse forum posting for DOM-discovered sibling promotions. Defaults to true. */
@@ -277,6 +279,7 @@ export interface ResolvedSiblingDiscoveryConfig {
   maxCandidatesPerScam: number;
   maxDepth: number;
   maxPendingQueue: number;
+  probeOriginIp: boolean;
   skipWebRisk: boolean;
   skipDiscourse: boolean;
 }
@@ -289,6 +292,7 @@ export const DEFAULT_SIBLING_DISCOVERY_CONFIG: ResolvedSiblingDiscoveryConfig = 
   maxCandidatesPerScam: 100,
   maxDepth: 5,
   maxPendingQueue: 500,
+  probeOriginIp: true,
   skipWebRisk: false,
   skipDiscourse: true,
 };
@@ -326,6 +330,8 @@ export function resolveSiblingDiscoveryConfig(
       cfg.maxPendingQueue >= 1
         ? Math.floor(cfg.maxPendingQueue)
         : DEFAULT_SIBLING_DISCOVERY_CONFIG.maxPendingQueue,
+    probeOriginIp:
+      cfg?.probeOriginIp ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.probeOriginIp,
     skipWebRisk: cfg?.skipWebRisk ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.skipWebRisk,
     skipDiscourse:
       cfg?.skipDiscourse ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.skipDiscourse,

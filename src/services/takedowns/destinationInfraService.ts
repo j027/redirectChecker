@@ -6,6 +6,7 @@ import { readConfig } from "../../config.js";
 import pool from "../../dbPool.js";
 import { isThirdPartyHostingHostname } from "../classification/signalService.js";
 import { scamCampaignService } from "./scamCampaignService.js";
+import { siblingDiscoveryService } from "./siblingDiscoveryService.js";
 
 export type InfraSnapshotKind = "discovery" | "dns_down" | "manual";
 export type InfraDnsStatus = "ok" | "nxdomain" | "nodata" | "error";
@@ -45,7 +46,7 @@ const EDGE_NS_SUFFIX_PROVIDERS: ReadonlyArray<{ suffix: string; provider: string
   { suffix: "ns.cloudflare.com", provider: "cloudflare" },
 ];
 
-// Only CDN-dedicated ASNs belong here so generic cloud VM ASNs (e.g. EC2/Azure)
+// Only CDN/WAF-dedicated ASNs belong here so generic cloud VM ASNs (e.g. EC2/Azure)
 // are not mislabeled as CDNs.
 const CDN_ASN_PROVIDERS: Readonly<Record<number, string>> = {
   13335: "cloudflare",
@@ -53,7 +54,59 @@ const CDN_ASN_PROVIDERS: Readonly<Record<number, string>> = {
   20940: "akamai",
   16625: "akamai",
   200325: "bunny",
+  19551: "imperva",
+  30148: "sucuri",
+  15133: "edgio",
 };
+
+export function isCdnAsn(asn: number | null | undefined): boolean {
+  return (
+    asn != null &&
+    Object.prototype.hasOwnProperty.call(CDN_ASN_PROVIDERS, asn)
+  );
+}
+
+/**
+ * Returns true only for globally routable public IPv4 addresses.
+ * Rejects RFC 1918 private networks, loopback, link-local / cloud metadata,
+ * CGNAT, multicast, reserved, and RFC 5737/2544 documentation/test blocks.
+ */
+export function isPublicIpv4(ip: string): boolean {
+  if (isIP(ip) !== 4) {
+    return false;
+  }
+  const parts = ip.split(".").map(Number);
+  if (
+    parts.length !== 4 ||
+    parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+  ) {
+    return false;
+  }
+  const [a, b, c] = parts;
+  if (a === 0) return false; // 0.0.0.0/8 ("this network")
+  if (a === 10) return false; // 10.0.0.0/8 (RFC 1918)
+  if (a === 100 && b >= 64 && b <= 127) return false; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return false; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return false; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12 (RFC 1918)
+  if (a === 192 && b === 0 && c === 0) return false; // 192.0.0.0/24 (IETF protocol)
+  if (a === 192 && b === 0 && c === 2) return false; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return false; // 192.88.99.0/24 (6to4 relay)
+  if (a === 192 && b === 168) return false; // 192.168.0.0/16 (RFC 1918)
+  if (a === 198 && (b === 18 || b === 19)) return false; // 198.18.0.0/15 (benchmark)
+  if (a === 198 && b === 51 && c === 100) return false; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return false; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return false; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return true;
+}
+
+export interface OriginIpDiscoveryInput {
+  destinationId: number;
+  sourceUrl: string;
+  primaryIp: string;
+  asn: number | null;
+  asOrg: string | null;
+}
 
 export interface DnsResolverLike {
   resolve4(hostname: string): Promise<string[]>;
@@ -128,6 +181,7 @@ export interface DestinationInfraDeps {
   sleepFn?: (ms: number) => Promise<void>;
   nowFn?: () => number;
   rdapSpacingMs?: number;
+  onOriginIpDiscoveredFn?: (input: OriginIpDiscoveryInput) => Promise<unknown>;
 }
 
 function defaultDnsResolver(): DnsResolverLike {
@@ -334,17 +388,22 @@ export function classifyEdgeProvider(input: {
     }
   }
 
-  for (const ns of input.nameservers ?? []) {
-    const cleanNs = ns.toLowerCase().replace(/\.$/, "");
-    for (const entry of EDGE_NS_SUFFIX_PROVIDERS) {
-      if (matchesSuffix(cleanNs, entry.suffix)) {
-        return entry.provider;
-      }
-    }
+  if (isCdnAsn(input.asn)) {
+    return CDN_ASN_PROVIDERS[input.asn!];
   }
 
-  if (input.asn != null && Object.prototype.hasOwnProperty.call(CDN_ASN_PROVIDERS, input.asn)) {
-    return CDN_ASN_PROVIDERS[input.asn];
+  // Only infer edge proxy from nameservers (e.g. ns.cloudflare.com) when we do
+  // not have a live non-CDN origin ASN. When Cloudflare DNS is grey-clouded
+  // (DNS-only) directly to a VPS IP, the origin is exposed rather than proxied.
+  if (input.asn == null) {
+    for (const ns of input.nameservers ?? []) {
+      const cleanNs = ns.toLowerCase().replace(/\.$/, "");
+      for (const entry of EDGE_NS_SUFFIX_PROVIDERS) {
+        if (matchesSuffix(cleanNs, entry.suffix)) {
+          return entry.provider;
+        }
+      }
+    }
   }
 
   return null;
@@ -562,6 +621,9 @@ export class DestinationInfraService {
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly nowFn: () => number;
   private readonly rdapSpacingMs: number;
+  private readonly onOriginIpDiscoveredFn: (
+    input: OriginIpDiscoveryInput
+  ) => Promise<unknown>;
 
   private ianaBootstrap: unknown = null;
   private ianaLoadedAt: number = 0;
@@ -587,6 +649,9 @@ export class DestinationInfraService {
       deps.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.nowFn = deps.nowFn ?? (() => Date.now());
     this.rdapSpacingMs = deps.rdapSpacingMs ?? RDAP_DEFAULT_SPACING_MS;
+    this.onOriginIpDiscoveredFn =
+      deps.onOriginIpDiscoveredFn ??
+      ((input) => siblingDiscoveryService.enqueueOriginIpCandidate(input));
   }
 
   /**
@@ -1085,6 +1150,23 @@ export class DestinationInfraService {
             redirectDestinationId,
             nsList
           );
+        }
+
+        if (
+          isIP(snapshot.hostname) === 0 &&
+          !snapshot.isSharedPlatform &&
+          snapshot.edgeProvider == null &&
+          snapshot.primaryIp != null &&
+          isPublicIpv4(snapshot.primaryIp) &&
+          !isCdnAsn(snapshot.asn)
+        ) {
+          void this.onOriginIpDiscoveredFn({
+            destinationId: redirectDestinationId,
+            sourceUrl: urlOrHostname,
+            primaryIp: snapshot.primaryIp,
+            asn: snapshot.asn,
+            asOrg: snapshot.asOrg,
+          });
         }
       }
 

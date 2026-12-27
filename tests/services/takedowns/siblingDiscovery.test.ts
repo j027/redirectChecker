@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   SiblingDiscoveryService,
+  buildOriginIpCandidateUrl,
   buildSiblingCandidateUrl,
   extractSiblingHostsFromHtml,
   isValidCandidateHostname,
@@ -35,6 +36,22 @@ describe("siblingDiscoveryService pure helpers", () => {
         "node-02.example.com"
       )
     ).toBe("https://node-02.example.com/page/index.html?ref=promo1");
+
+    expect(
+      buildOriginIpCandidateUrl(
+        "https://node-01.example.com/page/index.html?click_id=abc123&ref=promo1#frag",
+        "93.184.216.34"
+      )
+    ).toBe("http://93.184.216.34/page/index.html?ref=promo1");
+    expect(
+      buildOriginIpCandidateUrl("https://node-01.example.com/", "169.254.169.254")
+    ).toBeNull();
+    expect(
+      buildOriginIpCandidateUrl("https://node-01.example.com/", "127.0.0.1")
+    ).toBeNull();
+    expect(
+      buildOriginIpCandidateUrl("https://node-01.example.com/", "198.51.100.12")
+    ).toBeNull();
   });
 
   it("extracts sibling domains from anchored maps, arrays, and switch statements while rejecting unrelated maps", () => {
@@ -447,8 +464,8 @@ describe("SiblingDiscoveryService enqueue and drain lifecycle", () => {
     const insertCall = txQueries.find((q) =>
       q.sql.includes("INSERT INTO redirect_destinations")
     );
-    expect(insertCall?.sql).toContain("'dom_sibling'");
-    expect(insertCall?.params?.[12]).toBe(20);
+    expect(insertCall?.params?.[12]).toBe("dom_sibling");
+    expect(insertCall?.params?.[13]).toBe(20);
 
     expect(initTakedownFn).toHaveBeenCalledWith(901, true, mockClient);
     expect(reportSiteFn).toHaveBeenCalledWith(
@@ -597,5 +614,198 @@ describe("SiblingDiscoveryService enqueue and drain lifecycle", () => {
       destinationId: 902,
     });
     expect(atMaxDepth.insertedCandidates).toHaveLength(0);
+  });
+
+  it("enqueues exposed origin IPs for confirmed scams and skips non-scams, private IPs, or disabled config", async () => {
+    const inserted: unknown[][] = [];
+    const makeService = (opts: {
+      isScam?: boolean;
+      probeOriginIp?: boolean;
+      alreadyKnown?: boolean;
+    }) =>
+      new SiblingDiscoveryService({
+        queryFn: vi.fn(async (sql: string, params?: unknown[]) => {
+          if (sql.includes("pending_count")) {
+            return { rows: [{ pending_count: 1 }], rowCount: 1 };
+          }
+          if (sql.includes("SELECT redirect_id, destination_url")) {
+            return {
+              rows: [
+                {
+                  redirect_id: 10,
+                  destination_url:
+                    "https://node-01.example.com/page/index.html?click_id=xyz",
+                  hostname: "node-01.example.com",
+                  is_scam: opts.isScam ?? true,
+                },
+              ],
+              rowCount: 1,
+            };
+          }
+          if (sql.includes("FROM redirect_destinations WHERE LOWER(hostname)")) {
+            return {
+              rows: opts.alreadyKnown ? [{ "?column?": 1 }] : [],
+              rowCount: opts.alreadyKnown ? 1 : 0,
+            };
+          }
+          if (sql.includes("INSERT INTO sibling_domain_candidates")) {
+            inserted.push(params ?? []);
+            return { rows: [], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+        readConfigFn: async () => ({
+          siblingDiscovery: { probeOriginIp: opts.probeOriginIp ?? true },
+        }),
+        isWhitelistedFn: () => false,
+      });
+
+    expect(
+      await makeService({ isScam: true }).enqueueOriginIpCandidate({
+        destinationId: 20,
+        sourceUrl: "https://node-01.example.com/page/index.html?click_id=xyz",
+        primaryIp: "93.184.216.34",
+        asn: 16509,
+      })
+    ).toBe(true);
+    expect(inserted).toEqual([
+      [
+        "93.184.216.34",
+        "http://93.184.216.34/page/index.html",
+        10,
+        20,
+        "node-01.example.com",
+      ],
+    ]);
+
+    inserted.length = 0;
+    expect(
+      await makeService({ isScam: false }).enqueueOriginIpCandidate({
+        destinationId: 20,
+        sourceUrl: "https://node-01.example.com/",
+        primaryIp: "93.184.216.34",
+      })
+    ).toBe(false);
+    expect(
+      await makeService({ probeOriginIp: false }).enqueueOriginIpCandidate({
+        destinationId: 20,
+        sourceUrl: "https://node-01.example.com/",
+        primaryIp: "93.184.216.34",
+      })
+    ).toBe(false);
+    expect(
+      await makeService({ isScam: true }).enqueueOriginIpCandidate({
+        destinationId: 20,
+        sourceUrl: "https://node-01.example.com/",
+        primaryIp: "169.254.169.254",
+      })
+    ).toBe(false);
+    expect(inserted).toHaveLength(0);
+  });
+
+  it("drains origin_ip candidates without DNS resolution, promotes with discovery_source='origin_ip', and skips DOM recursion", async () => {
+    const dnsResolveFn = vi.fn(async () => false);
+    const reportSiteFn = vi.fn(async () => {});
+    const txQueries: Array<{ sql: string; params?: unknown[] }> = [];
+    const candidateInserts: unknown[][] = [];
+
+    const mockClient: ClientLike = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        txQueries.push({ sql, params });
+        if (sql.includes("INSERT INTO redirect_destinations")) {
+          return { rows: [{ id: 950 }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 1 };
+      }),
+      release: vi.fn(),
+    };
+
+    const service = new SiblingDiscoveryService({
+      queryFn: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("checks_24h")) {
+          return { rows: [{ checks_24h: 0, promotions_24h: 0 }], rowCount: 1 };
+        }
+        if (sql.includes("FROM sibling_domain_candidates s")) {
+          return {
+            rows: [
+              {
+                id: 99,
+                hostname: "93.184.216.34",
+                candidate_url: "http://93.184.216.34/page/index.html",
+                source_redirect_id: 10,
+                source_destination_id: 20,
+                source_hostname: "samplekit01.example.com",
+                candidate_kind: "origin_ip",
+                depth: 1,
+                attempts: 0,
+                redirect_source_url: "https://cloaker.example.org/go",
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("INSERT INTO sibling_domain_candidates")) {
+          candidateInserts.push(params ?? []);
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+      connectFn: async () => mockClient,
+      readConfigFn: async () => ({}),
+      isWhitelistedFn: () => false,
+      dnsResolveFn,
+      fetchFn: (async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        body: null,
+      })) as FetchLike,
+      classifyUrlFn: async (url) => ({
+        isScam: true,
+        confidenceScore: 0.96,
+        screenshot: Buffer.from("fake-png"),
+        html: `<html><body><script>const m = {"samplekit01.example.com":"G-TEST000001","samplekit02.example.com":"G-TEST000001","samplekit03.example.com":"G-TEST000001"}; const h = location.hostname;</script></body></html>`,
+        url,
+        signals: { ...createEmptySignals(), isIpAddress: true },
+        bombDetected: false,
+        decisionModel: null,
+        visibleText: "Call +1-899-555-0201",
+        telHrefs: [],
+      }),
+      reportSiteFn,
+      initTakedownFn: vi.fn(async () => {}),
+      logScamReportFn: vi.fn(async () => {}),
+      logRedirectEventFn: vi.fn(async () => {}),
+      updateDecisionSummaryFn: vi.fn(async () => {}),
+      captureInfraFn: vi.fn(async () => {}),
+      recordCampaignFn: vi.fn(async () => {}),
+    });
+
+    const outcome = await service.drainNextCandidate();
+    expect(outcome).toEqual({
+      action: "promoted",
+      hostname: "93.184.216.34",
+      destinationId: 950,
+    });
+    expect(dnsResolveFn).not.toHaveBeenCalled();
+
+    const insertCall = txQueries.find((q) =>
+      q.sql.includes("INSERT INTO redirect_destinations")
+    );
+    expect(insertCall?.params?.[12]).toBe("origin_ip");
+    expect(insertCall?.params?.[13]).toBe(20);
+
+    expect(reportSiteFn).toHaveBeenCalledWith(
+      "http://93.184.216.34/page/index.html",
+      "https://cloaker.example.org/go",
+      expect.any(Buffer),
+      expect.any(String),
+      expect.objectContaining({
+        redirectDestinationId: 950,
+        skipDiscourse: true,
+        discoveryNote: "Direct origin IP of samplekit01.example.com",
+      })
+    );
+    expect(candidateInserts).toHaveLength(0);
   });
 });

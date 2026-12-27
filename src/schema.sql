@@ -921,6 +921,7 @@ CREATE TABLE IF NOT EXISTS sibling_domain_candidates
     source_redirect_id      INTEGER     NOT NULL REFERENCES redirects (id) ON DELETE CASCADE,
     source_destination_id   INTEGER     REFERENCES redirect_destinations (id) ON DELETE SET NULL,
     source_hostname         TEXT        NOT NULL,
+    candidate_kind          TEXT        NOT NULL DEFAULT 'dom_sibling',
     depth                   INTEGER     NOT NULL DEFAULT 1,
     status                  TEXT        NOT NULL DEFAULT 'pending',
     status_detail           TEXT,
@@ -929,6 +930,8 @@ CREATE TABLE IF NOT EXISTS sibling_domain_candidates
     created_at              TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     checked_at              TIMESTAMPTZ,
 
+    CONSTRAINT sibling_domain_candidates_kind_check
+        CHECK (candidate_kind IN ('dom_sibling', 'origin_ip')),
     CONSTRAINT sibling_domain_candidates_status_check
         CHECK (status IN ('pending', 'scam', 'clean', 'dead', 'already_known', 'skipped', 'failed'))
 );

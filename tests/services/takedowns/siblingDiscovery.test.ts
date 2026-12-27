@@ -157,7 +157,125 @@ describe("SiblingDiscoveryService enqueue and drain lifecycle", () => {
       10,
       20,
       "samplekit01.example.com",
+      1,
     ]);
+  });
+
+  it("applies maxCandidatesPerScam after deduplicating known hosts so growing maps do not drop newly appended entries", async () => {
+    const inserted: unknown[][] = [];
+    const mapEntries: string[] = [];
+    for (let i = 1; i <= 12; i++) {
+      const padded = String(i).padStart(2, "0");
+      mapEntries.push(`"node-${padded}.example.com": "G-TEST000001"`);
+    }
+    const html = `<script>const m = {${mapEntries.join(",")}}; const h = location.hostname;</script>`;
+
+    const queryFn = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("pending_count")) {
+        return { rows: [{ pending_count: 0 }], rowCount: 1 };
+      }
+      if (sql.includes("FROM redirect_destinations")) {
+        // First 5 siblings (02..06) are already promoted in redirect_destinations
+        return {
+          rows: [
+            { hostname: "node-02.example.com" },
+            { hostname: "node-03.example.com" },
+            { hostname: "node-04.example.com" },
+            { hostname: "node-05.example.com" },
+            { hostname: "node-06.example.com" },
+          ],
+          rowCount: 5,
+        };
+      }
+      if (
+        sql.includes("FROM sibling_domain_candidates") &&
+        sql.includes("ANY($1::text[])")
+      ) {
+        // Next 3 siblings (07..09) are already tracked in sibling_domain_candidates
+        return {
+          rows: [
+            { hostname: "node-07.example.com" },
+            { hostname: "node-08.example.com" },
+            { hostname: "node-09.example.com" },
+          ],
+          rowCount: 3,
+        };
+      }
+      if (sql.includes("INSERT INTO sibling_domain_candidates")) {
+        inserted.push(params ?? []);
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    const service = new SiblingDiscoveryService({
+      queryFn,
+      readConfigFn: async () => ({
+        siblingDiscovery: { maxCandidatesPerScam: 2, maxPendingQueue: 500 },
+      }),
+      isWhitelistedFn: () => false,
+    });
+
+    const count = await service.enqueueFromScamHtml({
+      redirectId: 10,
+      destinationId: 20,
+      url: "https://node-01.example.com/page/index.html",
+      html,
+    });
+
+    // Even though maxCandidatesPerScam is 2 and 8 earlier entries were already known,
+    // the 2 brand-new entries near the bottom (node-10, node-11) are still discovered.
+    expect(count).toBe(2);
+    expect(inserted.map((p) => p[0])).toEqual([
+      "node-10.example.com",
+      "node-11.example.com",
+    ]);
+  });
+
+  it("enforces maxPendingQueue ceiling before inserting new sibling candidates", async () => {
+    const inserted: unknown[][] = [];
+    const html = `<script>const m = {"node-01.example.com":"G-TEST000001","node-02.example.com":"G-TEST000001","node-03.example.com":"G-TEST000001","node-04.example.com":"G-TEST000001"};</script>`;
+
+    const makeService = (pendingCount: number) =>
+      new SiblingDiscoveryService({
+        queryFn: vi.fn(async (sql: string, params?: unknown[]) => {
+          if (sql.includes("pending_count")) {
+            return { rows: [{ pending_count: pendingCount }], rowCount: 1 };
+          }
+          if (sql.includes("INSERT INTO sibling_domain_candidates")) {
+            inserted.push(params ?? []);
+            return { rows: [], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+        readConfigFn: async () => ({
+          siblingDiscovery: { maxCandidatesPerScam: 100, maxPendingQueue: 10 },
+        }),
+        isWhitelistedFn: () => false,
+      });
+
+    // Full queue -> 0 inserted
+    expect(
+      await makeService(10).enqueueFromScamHtml({
+        redirectId: 10,
+        destinationId: 20,
+        url: "https://node-01.example.com/page/index.html",
+        html,
+      })
+    ).toBe(0);
+    expect(inserted).toHaveLength(0);
+
+    // 9 pending / 10 max -> only 1 slot left
+    expect(
+      await makeService(9).enqueueFromScamHtml({
+        redirectId: 10,
+        destinationId: 20,
+        url: "https://node-01.example.com/page/index.html",
+        html,
+      })
+    ).toBe(1);
+    expect(inserted).toHaveLength(1);
+    expect(inserted[0][0]).toBe("node-02.example.com");
   });
 
   it("enforces daily promotion cap before querying pending candidates", async () => {
@@ -353,5 +471,131 @@ describe("SiblingDiscoveryService enqueue and drain lifecycle", () => {
     expect(recordCampaignFn).toHaveBeenCalledWith(
       expect.objectContaining({ redirectDestinationId: 901 })
     );
+  });
+
+  it("recursively enqueues newly discovered siblings from promoted scams until maxDepth is reached", async () => {
+    const runPromotionAtDepth = async (depth: number, maxDepth: number) => {
+      const insertedCandidates: unknown[][] = [];
+      const mockClient: ClientLike = {
+        query: vi.fn(async (sql: string) => {
+          if (sql.includes("INSERT INTO redirect_destinations")) {
+            return { rows: [{ id: 902 }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 1 };
+        }),
+        release: vi.fn(),
+      };
+
+      const service = new SiblingDiscoveryService({
+        queryFn: vi.fn(async (sql: string, params?: unknown[]) => {
+          if (sql.includes("checks_24h")) {
+            return { rows: [{ checks_24h: 0, promotions_24h: 0 }], rowCount: 1 };
+          }
+          if (sql.includes("FROM sibling_domain_candidates s")) {
+            return {
+              rows: [
+                {
+                  id: 88,
+                  hostname: "samplekit03.example.com",
+                  candidate_url:
+                    "https://samplekit03.example.com/page/index.html",
+                  source_redirect_id: 10,
+                  source_destination_id: 20,
+                  source_hostname: "samplekit01.example.com",
+                  depth,
+                  attempts: 0,
+                  redirect_source_url: "https://cloaker.example.org/go",
+                },
+              ],
+              rowCount: 1,
+            };
+          }
+          if (sql.includes("pending_count")) {
+            return { rows: [{ pending_count: 2 }], rowCount: 1 };
+          }
+          if (sql.includes("FROM redirect_destinations")) {
+            if (sql.includes("ANY($1::text[])")) {
+              return {
+                rows: [{ hostname: "samplekit01.example.com" }],
+                rowCount: 1,
+              };
+            }
+            return { rows: [], rowCount: 0 };
+          }
+          if (
+            sql.includes("FROM sibling_domain_candidates") &&
+            sql.includes("ANY($1::text[])")
+          ) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (sql.includes("INSERT INTO sibling_domain_candidates")) {
+            insertedCandidates.push(params ?? []);
+            return { rows: [], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 1 };
+        }),
+        connectFn: async () => mockClient,
+        readConfigFn: async () => ({
+          siblingDiscovery: { maxDepth },
+        }),
+        isWhitelistedFn: () => false,
+        dnsResolveFn: async () => true,
+        fetchFn: (async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          body: null,
+        })) as FetchLike,
+        classifyUrlFn: async (url) => ({
+          isScam: true,
+          confidenceScore: 0.97,
+          screenshot: Buffer.from("fake-png"),
+          html: `<html><body><script>const m = {"samplekit01.example.com":"G-TEST000001","samplekit03.example.com":"G-TEST000001","samplekit04.example.com":"G-TEST000001"};</script></body></html>`,
+          url,
+          signals: { ...createEmptySignals(), keyboardLockRequested: true },
+          bombDetected: false,
+          decisionModel: null,
+          visibleText: "Call +1-899-555-0201",
+          telHrefs: [],
+        }),
+        reportSiteFn: vi.fn(async () => {}),
+        initTakedownFn: vi.fn(async () => {}),
+        logScamReportFn: vi.fn(async () => {}),
+        logRedirectEventFn: vi.fn(async () => {}),
+        updateDecisionSummaryFn: vi.fn(async () => {}),
+        captureInfraFn: vi.fn(async () => {}),
+        recordCampaignFn: vi.fn(async () => {}),
+      });
+
+      const outcome = await service.drainNextCandidate();
+      return { outcome, insertedCandidates };
+    };
+
+    // Depth 1 < maxDepth 5 -> recursively enqueues samplekit04 at depth 2
+    const atDepth1 = await runPromotionAtDepth(1, 5);
+    expect(atDepth1.outcome).toEqual({
+      action: "promoted",
+      hostname: "samplekit03.example.com",
+      destinationId: 902,
+    });
+    expect(atDepth1.insertedCandidates).toEqual([
+      [
+        "samplekit04.example.com",
+        "https://samplekit04.example.com/page/index.html",
+        10,
+        902,
+        "samplekit03.example.com",
+        2,
+      ],
+    ]);
+
+    // Depth 5 === maxDepth 5 -> promoted, but does NOT recurse further
+    const atMaxDepth = await runPromotionAtDepth(5, 5);
+    expect(atMaxDepth.outcome).toEqual({
+      action: "promoted",
+      hostname: "samplekit03.example.com",
+      destinationId: 902,
+    });
+    expect(atMaxDepth.insertedCandidates).toHaveLength(0);
   });
 });

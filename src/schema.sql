@@ -62,10 +62,6 @@ CREATE TABLE IF NOT EXISTS redirect_destinations
     discovered_from_destination_id    INTEGER REFERENCES redirect_destinations (id) ON DELETE SET NULL
 );
 
-ALTER TABLE redirect_destinations
-    ADD COLUMN IF NOT EXISTS discovery_source TEXT NOT NULL DEFAULT 'redirect',
-    ADD COLUMN IF NOT EXISTS discovered_from_destination_id INTEGER REFERENCES redirect_destinations (id) ON DELETE SET NULL;
-
 CREATE INDEX IF NOT EXISTS idx_redirect_destinations_discovery_source
     ON redirect_destinations (redirect_id, discovery_source, last_seen DESC);
 
@@ -96,13 +92,6 @@ CREATE TABLE IF NOT EXISTS takedown_status
 
     UNIQUE (redirect_destination_id)
 );
-
--- Add columns for existing databases (schema.sql is also used as the baseline).
-ALTER TABLE takedown_status ADD COLUMN IF NOT EXISTS host_status_at TIMESTAMPTZ DEFAULT NULL;
-ALTER TABLE takedown_status ADD COLUMN IF NOT EXISTS host_status_kind TEXT DEFAULT NULL;
-ALTER TABLE takedown_status ADD COLUMN IF NOT EXISTS host_status_provider TEXT DEFAULT NULL;
-ALTER TABLE takedown_status ADD COLUMN IF NOT EXISTS host_status_reason TEXT DEFAULT NULL;
-ALTER TABLE takedown_status ADD COLUMN IF NOT EXISTS host_status_url TEXT DEFAULT NULL;
 
 -- Index for efficient lookup of active checks
 CREATE INDEX IF NOT EXISTS idx_takedown_status_active ON takedown_status (check_active);
@@ -932,6 +921,7 @@ CREATE TABLE IF NOT EXISTS sibling_domain_candidates
     source_redirect_id      INTEGER     NOT NULL REFERENCES redirects (id) ON DELETE CASCADE,
     source_destination_id   INTEGER     REFERENCES redirect_destinations (id) ON DELETE SET NULL,
     source_hostname         TEXT        NOT NULL,
+    depth                   INTEGER     NOT NULL DEFAULT 1,
     status                  TEXT        NOT NULL DEFAULT 'pending',
     status_detail           TEXT,
     attempts                INTEGER     NOT NULL DEFAULT 0,

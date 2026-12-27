@@ -257,8 +257,12 @@ export interface SiblingDiscoveryConfig {
   maxPromotionsPerDay?: number;
   /** Max total queue drain checks (including dead/clean) per rolling 24h. Defaults to 90. */
   maxChecksPerDay?: number;
-  /** Max sibling hostnames accepted from a single scam DOM capture. Defaults to 100. */
+  /** Max newly enqueued sibling hostnames accepted from a single scam DOM capture. Defaults to 100. */
   maxCandidatesPerScam?: number;
+  /** Max recursive discovery depth (1 = primary redirects only, >1 = promoted siblings also harvest new siblings). Defaults to 5. */
+  maxDepth?: number;
+  /** Global safety ceiling on pending candidates in sibling_domain_candidates. Defaults to 500. */
+  maxPendingQueue?: number;
   /** Skip Google Web Risk API for DOM-discovered sibling promotions. Defaults to false. */
   skipWebRisk?: boolean;
   /** Skip Discourse forum posting for DOM-discovered sibling promotions. Defaults to true. */
@@ -271,6 +275,8 @@ export interface ResolvedSiblingDiscoveryConfig {
   maxPromotionsPerDay: number;
   maxChecksPerDay: number;
   maxCandidatesPerScam: number;
+  maxDepth: number;
+  maxPendingQueue: number;
   skipWebRisk: boolean;
   skipDiscourse: boolean;
 }
@@ -281,6 +287,8 @@ export const DEFAULT_SIBLING_DISCOVERY_CONFIG: ResolvedSiblingDiscoveryConfig = 
   maxPromotionsPerDay: 30,
   maxChecksPerDay: 90,
   maxCandidatesPerScam: 100,
+  maxDepth: 5,
+  maxPendingQueue: 500,
   skipWebRisk: false,
   skipDiscourse: true,
 };
@@ -306,6 +314,18 @@ export function resolveSiblingDiscoveryConfig(
       typeof cfg?.maxCandidatesPerScam === "number" && cfg.maxCandidatesPerScam >= 1
         ? Math.floor(cfg.maxCandidatesPerScam)
         : DEFAULT_SIBLING_DISCOVERY_CONFIG.maxCandidatesPerScam,
+    maxDepth:
+      typeof cfg?.maxDepth === "number" &&
+      Number.isFinite(cfg.maxDepth) &&
+      cfg.maxDepth >= 1
+        ? Math.floor(cfg.maxDepth)
+        : DEFAULT_SIBLING_DISCOVERY_CONFIG.maxDepth,
+    maxPendingQueue:
+      typeof cfg?.maxPendingQueue === "number" &&
+      Number.isFinite(cfg.maxPendingQueue) &&
+      cfg.maxPendingQueue >= 1
+        ? Math.floor(cfg.maxPendingQueue)
+        : DEFAULT_SIBLING_DISCOVERY_CONFIG.maxPendingQueue,
     skipWebRisk: cfg?.skipWebRisk ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.skipWebRisk,
     skipDiscourse:
       cfg?.skipDiscourse ?? DEFAULT_SIBLING_DISCOVERY_CONFIG.skipDiscourse,

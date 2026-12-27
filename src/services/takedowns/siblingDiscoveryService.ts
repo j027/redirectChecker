@@ -30,6 +30,7 @@ import { initTakedownStatusForDestination } from "./takedownMonitorService.js";
 
 const PRECHECK_TIMEOUT_MS = 10_000;
 const MAX_TRANSIENT_ATTEMPTS = 2;
+const MAX_EXTRACTED_HOSTS_PER_HTML = 1000;
 const PRECHECK_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -280,7 +281,7 @@ export function extractSiblingHostsFromHtml(
 
   const currentBase = getRegistrableTail(currentHost);
   const currentStem = extractHostStem(currentHost);
-  const maxCandidates = options.maxCandidates ?? 100;
+  const maxCandidates = options.maxCandidates ?? MAX_EXTRACTED_HOSTS_PER_HTML;
   const isWhitelisted = options.isWhitelisted ?? (() => false);
 
   const siblings = new Set<string>();
@@ -397,6 +398,8 @@ export interface EnqueueSiblingInput {
   destinationId: number;
   url: string;
   html: string;
+  /** Recursive discovery depth (1 = primary redirect scam, >1 = promoted sibling). Defaults to 1. */
+  depth?: number;
 }
 
 export type DrainOutcome =
@@ -516,8 +519,9 @@ export class SiblingDiscoveryService {
   }
 
   /**
-   * Harvests sibling hostnames from a confirmed primary scam page and inserts
-   * unknown ones into `sibling_domain_candidates`. Never throws.
+   * Harvests sibling hostnames from a confirmed scam page (primary redirect or
+   * promoted sibling up to `maxDepth`) and inserts unknown ones into
+   * `sibling_domain_candidates`. Never throws.
    */
   async enqueueFromScamHtml(input: EnqueueSiblingInput): Promise<number> {
     try {
@@ -527,15 +531,45 @@ export class SiblingDiscoveryService {
         return 0;
       }
 
+      const depth =
+        typeof input.depth === "number" &&
+        Number.isFinite(input.depth) &&
+        input.depth >= 1
+          ? Math.floor(input.depth)
+          : 1;
+      if (depth > settings.maxDepth) {
+        return 0;
+      }
+
       const sourceHostname = new URL(input.url).hostname
         .toLowerCase()
         .replace(/\.$/, "");
       const siblingHosts = extractSiblingHostsFromHtml(input.html, input.url, {
-        maxCandidates: settings.maxCandidatesPerScam,
+        maxCandidates: Math.max(
+          MAX_EXTRACTED_HOSTS_PER_HTML,
+          settings.maxCandidatesPerScam
+        ),
         isWhitelisted: this.isWhitelistedFn,
       });
 
       if (siblingHosts.length === 0) {
+        return 0;
+      }
+
+      const pendingRes = await this.queryFn(
+        `SELECT COUNT(*)::int AS pending_count
+         FROM sibling_domain_candidates
+         WHERE status = 'pending'`
+      );
+      const pendingCount = Number(pendingRes.rows[0]?.pending_count ?? 0);
+      const remainingQueueSlots = Math.max(
+        0,
+        settings.maxPendingQueue - pendingCount
+      );
+      if (remainingQueueSlots === 0) {
+        console.log(
+          `[sibling-discovery] Pending queue at cap (${pendingCount}/${settings.maxPendingQueue}); skipping enqueue from dest=${input.destinationId}`
+        );
         return 0;
       }
 
@@ -549,8 +583,26 @@ export class SiblingDiscoveryService {
         knownRes.rows.map((r) => String(r.hostname ?? "").toLowerCase())
       );
 
+      const existingCandidatesRes = await this.queryFn(
+        `SELECT LOWER(hostname) AS hostname
+         FROM sibling_domain_candidates
+         WHERE LOWER(hostname) = ANY($1::text[])`,
+        [siblingHosts]
+      );
+      for (const r of existingCandidatesRes.rows) {
+        knownSet.add(String(r.hostname ?? "").toLowerCase());
+      }
+
+      const insertLimit = Math.min(
+        settings.maxCandidatesPerScam,
+        remainingQueueSlots
+      );
+
       let enqueued = 0;
       for (const host of siblingHosts) {
+        if (enqueued >= insertLimit) {
+          break;
+        }
         if (knownSet.has(host)) {
           continue;
         }
@@ -560,8 +612,8 @@ export class SiblingDiscoveryService {
         }
         const res = await this.queryFn(
           `INSERT INTO sibling_domain_candidates
-             (hostname, candidate_url, source_redirect_id, source_destination_id, source_hostname)
-           VALUES ($1, $2, $3, $4, $5)
+             (hostname, candidate_url, source_redirect_id, source_destination_id, source_hostname, depth)
+           VALUES ($1, $2, $3, $4, $5, $6)
            ON CONFLICT (hostname) DO NOTHING`,
           [
             host,
@@ -569,6 +621,7 @@ export class SiblingDiscoveryService {
             input.redirectId,
             input.destinationId,
             sourceHostname,
+            depth,
           ]
         );
         if ((res.rowCount ?? 0) > 0) {
@@ -578,7 +631,7 @@ export class SiblingDiscoveryService {
 
       if (enqueued > 0) {
         console.log(
-          `[sibling-discovery] Enqueued ${enqueued} sibling candidate(s) from dest=${input.destinationId} (${sourceHostname})`
+          `[sibling-discovery] Enqueued ${enqueued} sibling candidate(s) from dest=${input.destinationId} (${sourceHostname}, depth=${depth})`
         );
       }
       return enqueued;
@@ -732,6 +785,7 @@ export class SiblingDiscoveryService {
                 s.source_redirect_id,
                 s.source_destination_id,
                 s.source_hostname,
+                s.depth,
                 s.attempts,
                 r.source_url AS redirect_source_url
          FROM sibling_domain_candidates s
@@ -755,6 +809,10 @@ export class SiblingDiscoveryService {
           ? Number(row.source_destination_id)
           : null;
       const sourceHostname = String(row.source_hostname);
+      const candidateDepth =
+        Number.isFinite(Number(row.depth)) && Number(row.depth) >= 1
+          ? Math.floor(Number(row.depth))
+          : 1;
       const redirectSourceUrl = String(row.redirect_source_url);
       const nextAttempts = Number(row.attempts ?? 0) + 1;
 
@@ -948,6 +1006,7 @@ export class SiblingDiscoveryService {
             confidence: classificationResult.confidenceScore,
             discovery_source: "dom_sibling",
             source_hostname: sourceHostname,
+            sibling_depth: candidateDepth,
           }
         );
 
@@ -1005,8 +1064,18 @@ export class SiblingDiscoveryService {
         telHrefs: classificationResult.telHrefs,
       });
 
+      if (candidateDepth < settings.maxDepth && classificationResult.html) {
+        await this.enqueueFromScamHtml({
+          redirectId: sourceRedirectId,
+          destinationId: promotedDestinationId,
+          url: effectiveDestination,
+          html: classificationResult.html,
+          depth: candidateDepth + 1,
+        });
+      }
+
       console.log(
-        `[sibling-discovery] Promoted & reported verified DOM sibling ${hostname} -> dest=${promotedDestinationId} (from ${sourceHostname})`
+        `[sibling-discovery] Promoted & reported verified DOM sibling ${hostname} -> dest=${promotedDestinationId} (from ${sourceHostname}, depth=${candidateDepth})`
       );
 
       return {

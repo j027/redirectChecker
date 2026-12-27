@@ -1,6 +1,7 @@
 import { promises as fs } from "fs";
 import path from "path";
 import { fetch } from "undici";
+import { readConfig } from "../../config.js";
 import pool from "../../dbPool.js";
 import { userAgentService } from "../browser/userAgentService.js";
 import {
@@ -38,6 +39,17 @@ interface IssueGateRow {
   screenshot_sha256: string | null;
 }
 
+export type NetcraftIssueCandidateStatus =
+  | "candidate"
+  | "in_review"
+  | "submitted"
+  | "rejected"
+  | "failed"
+  | "resolved"
+  | "no_effect";
+
+export type NetcraftIssueReviewerType = "agent" | "human";
+
 export interface NetcraftIssueCandidate {
   id: number;
   channel: string;
@@ -47,12 +59,76 @@ export interface NetcraftIssueCandidate {
   url: string;
   status: string;
   reason: string | null;
+  reviewer_type: NetcraftIssueReviewerType | null;
+  reviewer_notes: string | null;
   evidence: Record<string, unknown>;
   payload: Record<string, unknown> | null;
   response: Record<string, unknown> | null;
   submitted_at: Date | null;
   resolved_at: Date | null;
   created_at: Date;
+  updated_at?: Date;
+}
+
+export interface EnrichedNetcraftIssueCandidate extends NetcraftIssueCandidate {
+  screenshot_path: string | null;
+  screenshot_sha256: string | null;
+  origin: string | null;
+  reported_at: Date | null;
+  netcraft_url_state: string | null;
+  discovery_source: string | null;
+  campaign_id: number | null;
+  phones: string[];
+  infra: {
+    primary_ip: string | null;
+    asn: number | null;
+    as_org: string | null;
+    edge_provider: string | null;
+    registrar: string | null;
+  } | null;
+}
+
+export interface SubmitNetcraftIssueOptions {
+  reviewerType?: NetcraftIssueReviewerType;
+  reviewerNotes?: string;
+}
+
+export interface RejectNetcraftIssueOptions {
+  reviewerType?: NetcraftIssueReviewerType;
+  reviewerNotes?: string;
+}
+
+export interface NetcraftIssueQueueStats {
+  candidate: number;
+  inReview: number;
+  submitted: number;
+  resolved: number;
+  noEffect: number;
+  rejected: number;
+  failed: number;
+  total: number;
+  byReviewer: {
+    agent: number;
+    human: number;
+    unattributed: number;
+  };
+}
+
+export interface UrlscanInvestigationDetails {
+  verdictScore?: number;
+  verdictCategories?: string[];
+  detectedBrands?: string[];
+  pageUrl?: string;
+  pageDomain?: string;
+  pageTitle?: string;
+  httpStatus?: string;
+  server?: string;
+  country?: string;
+  tlsAgeDays?: number;
+  tlsIssuer?: string;
+  redirected?: boolean;
+  externalLinks: string[];
+  domSnippet: string | null;
 }
 
 interface SubmitIssueResult {
@@ -389,7 +465,7 @@ export async function resolveNetcraftIssueCandidates(
            resolved_at = COALESCE(resolved_at, $2::timestamptz),
            updated_at = now()
        WHERE followup_id = $1
-         AND status IN ('candidate', 'submitted')
+         AND status IN ('candidate', 'in_review', 'submitted')
        RETURNING id, submitted_at`,
       [followupId, transitionAt],
     );
@@ -476,10 +552,401 @@ export async function finalizeExpiredNetcraftIssues(
   }
 }
 
+function normalizeReviewerType(value: unknown): NetcraftIssueReviewerType | null {
+  return value === "agent" || value === "human" ? value : null;
+}
+
+function hydrateEnrichedCandidate(
+  row: Record<string, unknown>,
+): EnrichedNetcraftIssueCandidate {
+  const hasInfra =
+    row.primary_ip != null ||
+    row.asn != null ||
+    row.as_org != null ||
+    row.edge_provider != null ||
+    row.registrar != null;
+
+  const rawPhones = Array.isArray(row.phones) ? row.phones : [];
+  const phones = rawPhones.filter(
+    (p): p is string => typeof p === "string" && p.length > 0,
+  );
+
+  return {
+    id: Number(row.id),
+    channel: String(row.channel),
+    followup_id: Number(row.followup_id),
+    report_submission_id: Number(row.report_submission_id),
+    submission_uuid: String(row.submission_uuid),
+    url: String(row.url),
+    status: String(row.status),
+    reason: typeof row.reason === "string" ? row.reason : null,
+    reviewer_type: normalizeReviewerType(row.reviewer_type),
+    reviewer_notes:
+      typeof row.reviewer_notes === "string" ? row.reviewer_notes : null,
+    evidence: asRecord(row.evidence),
+    payload: row.payload == null ? null : asRecord(row.payload),
+    response: row.response == null ? null : asRecord(row.response),
+    submitted_at: asDate(row.submitted_at),
+    resolved_at: asDate(row.resolved_at),
+    created_at: asDate(row.created_at) ?? new Date(0),
+    updated_at: asDate(row.updated_at) ?? undefined,
+    screenshot_path:
+      typeof row.screenshot_path === "string" ? row.screenshot_path : null,
+    screenshot_sha256:
+      typeof row.screenshot_sha256 === "string" ? row.screenshot_sha256 : null,
+    origin: typeof row.origin === "string" ? row.origin : null,
+    reported_at: asDate(row.reported_at),
+    netcraft_url_state:
+      typeof row.netcraft_url_state === "string"
+        ? row.netcraft_url_state
+        : null,
+    discovery_source:
+      typeof row.discovery_source === "string" ? row.discovery_source : null,
+    campaign_id: row.campaign_id != null ? Number(row.campaign_id) : null,
+    phones,
+    infra: hasInfra
+      ? {
+          primary_ip:
+            typeof row.primary_ip === "string" ? row.primary_ip : null,
+          asn: row.asn != null ? Number(row.asn) : null,
+          as_org: typeof row.as_org === "string" ? row.as_org : null,
+          edge_provider:
+            typeof row.edge_provider === "string" ? row.edge_provider : null,
+          registrar: typeof row.registrar === "string" ? row.registrar : null,
+        }
+      : null,
+  };
+}
+
+const ENRICHED_CANDIDATE_SELECT = `
+  SELECT candidate.*,
+         evidence.path AS screenshot_path,
+         evidence.sha256 AS screenshot_sha256,
+         followup.origin,
+         followup.reported_at,
+         netcraft.url_state AS netcraft_url_state,
+         dest.discovery_source,
+         fp.campaign_id,
+         COALESCE(phones.phone_list, ARRAY[]::text[]) AS phones,
+         infra.primary_ip,
+         infra.asn,
+         infra.as_org,
+         infra.edge_provider,
+         infra.registrar
+  FROM report_issue_candidates candidate
+  LEFT JOIN report_evidence evidence
+    ON evidence.report_submission_id = candidate.report_submission_id
+   AND evidence.kind = 'screenshot'
+  LEFT JOIN report_followups followup
+    ON followup.id = candidate.followup_id
+  LEFT JOIN netcraft_report_followups netcraft
+    ON netcraft.followup_id = candidate.followup_id
+  LEFT JOIN report_submissions submission
+    ON submission.id = candidate.report_submission_id
+  LEFT JOIN redirect_destinations dest
+    ON dest.id = submission.redirect_destination_id
+  LEFT JOIN destination_fingerprints fp
+    ON fp.redirect_destination_id = submission.redirect_destination_id
+  LEFT JOIN LATERAL (
+    SELECT ARRAY_AGG(DISTINCT dpn.phone_e164 ORDER BY dpn.phone_e164) AS phone_list
+    FROM destination_phone_numbers dpn
+    WHERE dpn.redirect_destination_id = submission.redirect_destination_id
+  ) phones ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT dis.primary_ip, dis.asn, dis.as_org, dis.edge_provider, dis.registrar
+    FROM destination_infra_snapshots dis
+    WHERE dis.redirect_destination_id = submission.redirect_destination_id
+    ORDER BY (dis.snapshot_kind = 'discovery') DESC, dis.captured_at DESC
+    LIMIT 1
+  ) infra ON TRUE
+`;
+
+export async function listNetcraftIssueCandidates(options?: {
+  status?: NetcraftIssueCandidateStatus | "all";
+  limit?: number;
+}): Promise<EnrichedNetcraftIssueCandidate[]> {
+  const status = options?.status ?? "candidate";
+  const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 20)));
+
+  const result =
+    status === "all"
+      ? await pool.query(
+          `${ENRICHED_CANDIDATE_SELECT}
+           WHERE candidate.channel = 'netcraft'
+           ORDER BY candidate.created_at DESC, candidate.id DESC
+           LIMIT $1`,
+          [limit],
+        )
+      : await pool.query(
+          `${ENRICHED_CANDIDATE_SELECT}
+           WHERE candidate.channel = 'netcraft'
+             AND candidate.status = $1
+           ORDER BY candidate.created_at ASC, candidate.id ASC
+           LIMIT $2`,
+          [status, limit],
+        );
+
+  return result.rows.map((row) =>
+    hydrateEnrichedCandidate(row as Record<string, unknown>),
+  );
+}
+
+export async function getNetcraftIssueCandidate(
+  candidateId: number,
+): Promise<EnrichedNetcraftIssueCandidate | null> {
+  const result = await pool.query(
+    `${ENRICHED_CANDIDATE_SELECT}
+     WHERE candidate.channel = 'netcraft'
+       AND candidate.id = $1::bigint
+     LIMIT 1`,
+    [candidateId],
+  );
+  const row = result.rows[0];
+  return row == null
+    ? null
+    : hydrateEnrichedCandidate(row as Record<string, unknown>);
+}
+
+/**
+ * Resets orphaned `in_review` claims back to `candidate` after `maxAgeMinutes`
+ * so a crashed or timed-out review run cannot leave candidates stuck forever.
+ */
+export async function reclaimStaleNetcraftIssueClaims(
+  maxAgeMinutes: number = 45,
+): Promise<number> {
+  const safeMinutes = Math.max(1, Math.floor(maxAgeMinutes));
+  const result = await pool.query<{ id: number }>(
+    `UPDATE report_issue_candidates
+     SET status = 'candidate',
+         reviewer_type = NULL,
+         updated_at = now()
+     WHERE channel = 'netcraft'
+       AND status = 'in_review'
+       AND updated_at < now() - make_interval(mins => $1::int)
+     RETURNING id`,
+    [safeMinutes],
+  );
+  return result.rowCount ?? result.rows.length;
+}
+
+export async function claimNetcraftIssueCandidate(
+  candidateId: number,
+  reviewerType: NetcraftIssueReviewerType = "agent",
+): Promise<boolean> {
+  const result = await pool.query<{ id: number }>(
+    `UPDATE report_issue_candidates
+     SET status = 'in_review',
+         reviewer_type = $2,
+         updated_at = now()
+     WHERE id = $1
+       AND channel = 'netcraft'
+       AND status IN ('candidate', 'failed')
+     RETURNING id`,
+    [candidateId, reviewerType],
+  );
+  return (result.rowCount ?? result.rows.length) > 0;
+}
+
+export async function getNetcraftIssueQueueStats(): Promise<NetcraftIssueQueueStats> {
+  const [statusRes, reviewerRes] = await Promise.all([
+    pool.query<{ status: string; count: string }>(
+      `SELECT status, COUNT(*)::text AS count
+       FROM report_issue_candidates
+       WHERE channel = 'netcraft'
+       GROUP BY status`,
+    ),
+    pool.query<{ reviewer_type: string | null; count: string }>(
+      `SELECT reviewer_type, COUNT(*)::text AS count
+       FROM report_issue_candidates
+       WHERE channel = 'netcraft'
+         AND status IN ('submitted', 'resolved', 'no_effect', 'rejected')
+       GROUP BY reviewer_type`,
+    ),
+  ]);
+
+  const counts: Record<NetcraftIssueCandidateStatus, number> = {
+    candidate: 0,
+    in_review: 0,
+    submitted: 0,
+    resolved: 0,
+    no_effect: 0,
+    rejected: 0,
+    failed: 0,
+  };
+  let total = 0;
+  for (const row of statusRes.rows) {
+    const n = parseInt(row.count, 10) || 0;
+    if (row.status in counts) {
+      counts[row.status as NetcraftIssueCandidateStatus] = n;
+    }
+    total += n;
+  }
+
+  const byReviewer = { agent: 0, human: 0, unattributed: 0 };
+  for (const row of reviewerRes.rows) {
+    const n = parseInt(row.count, 10) || 0;
+    if (row.reviewer_type === "agent") {
+      byReviewer.agent += n;
+    } else if (row.reviewer_type === "human") {
+      byReviewer.human += n;
+    } else {
+      byReviewer.unattributed += n;
+    }
+  }
+
+  return {
+    candidate: counts.candidate,
+    inReview: counts.in_review,
+    submitted: counts.submitted,
+    resolved: counts.resolved,
+    noEffect: counts.no_effect,
+    rejected: counts.rejected,
+    failed: counts.failed,
+    total,
+    byReviewer,
+  };
+}
+
+export function summarizeHtmlDom(rawHtml: string): string {
+  const withoutScripts = rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ");
+
+  const formMatches = [...withoutScripts.matchAll(/<form[^>]*>/gi)]
+    .slice(0, 5)
+    .map((m) => m[0].replace(/\s+/g, " ").trim());
+  const inputMatches = [...withoutScripts.matchAll(/<input[^>]*>/gi)]
+    .slice(0, 15)
+    .map((m) => m[0].replace(/\s+/g, " ").trim());
+
+  const visibleText = withoutScripts
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 1500);
+
+  const sections: string[] = [];
+  if (formMatches.length > 0) {
+    sections.push(`Forms (${formMatches.length}): ${formMatches.join(" | ")}`);
+  }
+  if (inputMatches.length > 0) {
+    sections.push(`Inputs (${inputMatches.length}): ${inputMatches.join(" | ")}`);
+  }
+  if (visibleText) {
+    sections.push(`Visible text: ${visibleText}`);
+  }
+  return sections.join("\n");
+}
+
+interface UrlscanResultPayload {
+  page?: {
+    url?: string;
+    domain?: string;
+    title?: string;
+    status?: string;
+    server?: string;
+    country?: string;
+    tlsAgeDays?: number;
+    tlsIssuer?: string;
+    redirected?: boolean;
+  };
+  verdicts?: {
+    urlscan?: {
+      score?: number;
+      categories?: string[];
+      brands?: Array<{ name?: string }>;
+    };
+  };
+  data?: {
+    links?: Array<{ url?: string }>;
+  };
+}
+
+export async function fetchUrlscanInvestigationDetails(
+  urlscanUuid: string,
+): Promise<UrlscanInvestigationDetails | null> {
+  const config = await readConfig();
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (config.urlscanApiKey) {
+    headers["API-Key"] = config.urlscanApiKey;
+  }
+
+  let resultData: UrlscanResultPayload | null = null;
+  try {
+    const resp = await fetch(
+      `https://urlscan.io/api/v1/result/${encodeURIComponent(urlscanUuid)}/`,
+      { headers, signal: AbortSignal.timeout(15_000) },
+    );
+    if (resp.ok) {
+      resultData = (await resp.json()) as UrlscanResultPayload;
+    }
+  } catch (error) {
+    console.warn(
+      `[netcraft-issue] Failed to fetch urlscan result ${urlscanUuid}: ${error}`,
+    );
+  }
+
+  let domSnippet: string | null = null;
+  try {
+    const domResp = await fetch(
+      `https://urlscan.io/dom/${encodeURIComponent(urlscanUuid)}/`,
+      {
+        headers: config.urlscanApiKey
+          ? { "API-Key": config.urlscanApiKey }
+          : undefined,
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (domResp.ok) {
+      const html = (await domResp.text()).slice(0, 120_000);
+      domSnippet = summarizeHtmlDom(html);
+    }
+  } catch (error) {
+    console.warn(
+      `[netcraft-issue] Failed to fetch urlscan DOM ${urlscanUuid}: ${error}`,
+    );
+  }
+
+  if (!resultData && !domSnippet) {
+    return null;
+  }
+
+  const pageDomain = resultData?.page?.domain ?? "";
+  const externalLinks = (resultData?.data?.links ?? [])
+    .map((l) => l.url)
+    .filter(
+      (u): u is string =>
+        Boolean(u) &&
+        (u!.startsWith("http://") || u!.startsWith("https://")) &&
+        (!pageDomain || !u!.includes(pageDomain)),
+    )
+    .slice(0, 12);
+
+  return {
+    verdictScore: resultData?.verdicts?.urlscan?.score,
+    verdictCategories: resultData?.verdicts?.urlscan?.categories,
+    detectedBrands: resultData?.verdicts?.urlscan?.brands
+      ?.map((b) => b.name)
+      .filter((n): n is string => Boolean(n)),
+    pageUrl: resultData?.page?.url,
+    pageDomain: resultData?.page?.domain,
+    pageTitle: resultData?.page?.title,
+    httpStatus: resultData?.page?.status,
+    server: resultData?.page?.server,
+    country: resultData?.page?.country,
+    tlsAgeDays: resultData?.page?.tlsAgeDays,
+    tlsIssuer: resultData?.page?.tlsIssuer,
+    redirected: resultData?.page?.redirected,
+    externalLinks,
+    domSnippet,
+  };
+}
+
 async function loadCandidate(candidateId: number): Promise<
   | (NetcraftIssueCandidate & {
-  screenshot_path: string | null;
-  screenshot_sha256: string | null;
+      screenshot_path: string | null;
+      screenshot_sha256: string | null;
     })
   | null
 > {
@@ -502,6 +969,9 @@ async function loadCandidate(candidateId: number): Promise<
 
   return {
     ...row,
+    reviewer_type: normalizeReviewerType(row.reviewer_type),
+    reviewer_notes:
+      typeof row.reviewer_notes === "string" ? row.reviewer_notes : null,
     evidence: asRecord(row.evidence),
     payload: row.payload == null ? null : asRecord(row.payload),
     response: row.response == null ? null : asRecord(row.response),
@@ -510,12 +980,17 @@ async function loadCandidate(candidateId: number): Promise<
 
 export async function submitNetcraftIssue(
   candidateId: number,
+  options?: SubmitNetcraftIssueOptions,
 ): Promise<SubmitIssueResult> {
   const candidate = await loadCandidate(candidateId);
   if (candidate == null) {
     return { ok: false, status: 404, message: "Candidate not found" };
   }
-  if (candidate.status !== "candidate" && candidate.status !== "failed") {
+  if (
+    candidate.status !== "candidate" &&
+    candidate.status !== "in_review" &&
+    candidate.status !== "failed"
+  ) {
     return {
       ok: false,
       status: 409,
@@ -526,11 +1001,20 @@ export async function submitNetcraftIssue(
     return { ok: false, status: 400, message: "Candidate has no payload" };
   }
 
+  const reviewerType: NetcraftIssueReviewerType =
+    options?.reviewerType ?? candidate.reviewer_type ?? "human";
+  const reviewerNotes: string | null =
+    options?.reviewerNotes !== undefined
+      ? options.reviewerNotes.trim() || null
+      : candidate.reviewer_notes;
+
   const payload = { ...candidate.payload };
   const urlMisclassifications = Array.isArray(payload.url_misclassifications)
     ? [...(payload.url_misclassifications as Array<Record<string, unknown>>)]
     : [];
-  const first = urlMisclassifications[0];
+  const first = urlMisclassifications[0]
+    ? { ...urlMisclassifications[0] }
+    : undefined;
   if (first == null) {
     return { ok: false, status: 400, message: "Candidate has no URL payload" };
   }
@@ -598,9 +1082,16 @@ export async function submitNetcraftIssue(
       `UPDATE report_issue_candidates
        SET status = 'failed',
            response = $2,
+           reviewer_type = $3,
+           reviewer_notes = $4,
            updated_at = now()
        WHERE id = $1`,
-      [candidateId, JSON.stringify({ error: message })],
+      [
+        candidateId,
+        JSON.stringify({ error: message }),
+        reviewerType,
+        reviewerNotes,
+      ],
     );
     return { ok: false, status: 0, message };
   }
@@ -620,10 +1111,19 @@ export async function submitNetcraftIssue(
        SET status = $2,
            response = $3,
            submitted_at = CASE WHEN $4 THEN now() ELSE submitted_at END,
+           reviewer_type = $5,
+           reviewer_notes = $6,
            updated_at = now()
        WHERE id = $1
        RETURNING followup_id`,
-      [candidateId, candidateStatus, JSON.stringify(responseJson), response.ok],
+      [
+        candidateId,
+        candidateStatus,
+        JSON.stringify(responseJson),
+        response.ok,
+        reviewerType,
+        reviewerNotes,
+      ],
     );
     const followupId = Number(
       updatedCandidate.rows[0]?.followup_id ?? candidate.followup_id,
@@ -696,6 +1196,8 @@ export async function submitNetcraftIssue(
     toValue: String(candidateId),
     details: {
       ...responseJson,
+      reviewer_type: reviewerType,
+      ...(reviewerNotes != null ? { reviewer_notes: reviewerNotes } : {}),
       ...(followupTransition != null
         ? { appeal_followup: followupTransition }
         : {}),
@@ -713,16 +1215,37 @@ export async function submitNetcraftIssue(
 
 export async function rejectNetcraftIssueCandidate(
   candidateId: number,
+  options?: RejectNetcraftIssueOptions,
 ): Promise<boolean> {
-  const result = await pool.query(
+  const reviewerType: NetcraftIssueReviewerType =
+    options?.reviewerType ?? "human";
+  const reviewerNotes: string | null = options?.reviewerNotes?.trim() || null;
+
+  const result = await pool.query<{ id: number; followup_id: number }>(
     `UPDATE report_issue_candidates
      SET status = 'rejected',
+         reviewer_type = $2,
+         reviewer_notes = COALESCE($3, reviewer_notes),
          updated_at = now()
      WHERE id = $1
        AND channel = 'netcraft'
-       AND status = 'candidate'
-     RETURNING id`,
-    [candidateId],
+       AND status IN ('candidate', 'in_review', 'failed')
+     RETURNING id, followup_id`,
+    [candidateId, reviewerType, reviewerNotes],
   );
-  return (result.rowCount ?? 0) > 0;
+  const row = result.rows[0];
+  if (row == null) {
+    return false;
+  }
+
+  await recordIssueEvent({
+    followupId: Number(row.followup_id),
+    eventType: "issue_rejected",
+    toValue: String(candidateId),
+    details: {
+      reviewer_type: reviewerType,
+      ...(reviewerNotes != null ? { reviewer_notes: reviewerNotes } : {}),
+    },
+  });
+  return true;
 }

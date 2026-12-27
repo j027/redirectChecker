@@ -36,6 +36,8 @@ interface CandidateRow {
   url: string;
   status: string;
   reason: string | null;
+  reviewer_type?: string | null;
+  reviewer_notes?: string | null;
   evidence: Record<string, unknown> | null;
   payload: Record<string, unknown> | null;
   response: Record<string, unknown> | null;
@@ -112,7 +114,8 @@ async function fetchCandidateById(
 ): Promise<CandidateRow | null> {
   const result = await pool.query<CandidateRow>(
     `SELECT c.id, c.followup_id, c.submission_uuid, c.url, c.status,
-            c.reason, c.evidence, c.payload, c.response, c.created_at,
+            c.reason, c.reviewer_type, c.reviewer_notes, c.evidence, c.payload,
+            c.response, c.created_at,
             c.submitted_at, c.resolved_at, f.origin, f.reported_at,
             n.url_state AS netcraft_url_state,
             e.path AS screenshot_path
@@ -221,10 +224,14 @@ export async function handleNetcraftIssueButton(
 
   let banner: string;
   if (parsed.action === "approve") {
-    const result = await submitNetcraftIssue(parsed.candidateId);
+    const result = await submitNetcraftIssue(parsed.candidateId, {
+      reviewerType: "human",
+    });
     banner = `${result.ok ? "✅" : "❌"} #${parsed.candidateId}: ${result.message} (HTTP ${result.status})`;
   } else if (parsed.action === "reject") {
-    const rejected = await rejectNetcraftIssueCandidate(parsed.candidateId);
+    const rejected = await rejectNetcraftIssueCandidate(parsed.candidateId, {
+      reviewerType: "human",
+    });
     banner = rejected
       ? `🗑️ Rejected #${parsed.candidateId}.`
       : `Candidate #${parsed.candidateId} was already handled.`;
@@ -309,7 +316,7 @@ export const reportIssueReviewCommand: CommandDefinition = {
 
     try {
       if (id != null && action === "approve") {
-        const result = await submitNetcraftIssue(id);
+        const result = await submitNetcraftIssue(id, { reviewerType: "human" });
         await interaction.editReply(
           `${result.ok ? "✅" : "❌"} ${result.message} (HTTP ${result.status})`
         );
@@ -317,7 +324,9 @@ export const reportIssueReviewCommand: CommandDefinition = {
       }
 
       if (id != null && action === "reject") {
-        const rejected = await rejectNetcraftIssueCandidate(id);
+        const rejected = await rejectNetcraftIssueCandidate(id, {
+          reviewerType: "human",
+        });
         await interaction.editReply(
           rejected
             ? `🗑️ Candidate ${id} rejected.`
@@ -429,6 +438,13 @@ function buildCandidateLines(row: CandidateRow): string[] {
     ),
     `Signals: ${signalNames.length > 0 ? signalNames.join(", ") : "none"}`,
   ];
+
+  if (typeof row.reviewer_type === "string" && row.reviewer_type.length > 0) {
+    lines.push(`Reviewer: \`${row.reviewer_type}\``);
+  }
+  if (typeof row.reviewer_notes === "string" && row.reviewer_notes.length > 0) {
+    lines.push(`Notes: ${truncate(row.reviewer_notes, 200)}`);
+  }
 
   const submittedAt = formatReviewTimestamp(row.submitted_at);
   if (submittedAt != null) {

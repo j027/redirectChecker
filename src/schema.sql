@@ -632,6 +632,8 @@ CREATE TABLE IF NOT EXISTS report_issue_candidates
     url                  TEXT NOT NULL,
     status               TEXT NOT NULL DEFAULT 'candidate',
     reason               TEXT,
+    reviewer_type        TEXT,
+    reviewer_notes       TEXT,
     evidence             JSONB NOT NULL DEFAULT '{}'::jsonb,
     payload              JSONB,
     response             JSONB,
@@ -641,7 +643,9 @@ CREATE TABLE IF NOT EXISTS report_issue_candidates
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
 
     CONSTRAINT report_issue_candidates_status_check
-        CHECK (status IN ('candidate', 'submitted', 'rejected', 'failed', 'resolved', 'no_effect')),
+        CHECK (status IN ('candidate', 'in_review', 'submitted', 'rejected', 'failed', 'resolved', 'no_effect')),
+    CONSTRAINT report_issue_candidates_reviewer_type_check
+        CHECK (reviewer_type IS NULL OR reviewer_type IN ('agent', 'human')),
     UNIQUE (channel, submission_uuid, url)
 );
 

@@ -312,6 +312,8 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
     const row = makeCandidateRow(293, {
       status: "resolved",
       reason: "netcraft_no_threats_drex_rescue",
+      reviewer_type: "agent",
+      reviewer_notes: "Confirmed fake security warning popup in screenshot",
       submitted_at: submittedAt,
       resolved_at: resolvedAt,
       evidence: {
@@ -356,6 +358,10 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
     expect(evidence).toContain("Basis: visual decision model rescue");
     expect(evidence).toContain("Decision model: 98.0% target · rescue");
     expect(evidence).toContain("Classifier: non-scam (99.0% confident)");
+    expect(evidence).toContain("Reviewer: `agent`");
+    expect(evidence).toContain(
+      "Notes: Confirmed fake security warning popup in screenshot",
+    );
     expect(evidence).toContain("Appeal submitted:");
     expect(evidence).toContain("Resolved:");
     expect(reply.embeds[0].toJSON().footer?.text).toBe("Status: resolved");
@@ -398,7 +404,9 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
 
     await handleNetcraftIssueButton(interaction);
 
-    expect(mockRejectNetcraftIssueCandidate).toHaveBeenCalledWith(292);
+    expect(mockRejectNetcraftIssueCandidate).toHaveBeenCalledWith(292, {
+      reviewerType: "human",
+    });
     const reply = editReply.mock.calls[0][0] as {
       content: string;
       attachments: unknown[];
@@ -460,7 +468,9 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
 
     await handleNetcraftIssueButton(interaction);
 
-    expect(mockSubmitNetcraftIssue).toHaveBeenCalledWith(292);
+    expect(mockSubmitNetcraftIssue).toHaveBeenCalledWith(292, {
+      reviewerType: "human",
+    });
     const reply = editReply.mock.calls[0][0] as {
       content: string;
       embeds: unknown[];

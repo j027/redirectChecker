@@ -330,7 +330,10 @@ export class AiClassifierService {
         // to finish painting before taking the screenshot.
         await page.waitForTimeout(12000).catch(() => {});
       } else {
-        await page.mouse.click(0, 0);
+        await page.mouse.click(0, 0).catch(() => {});
+        // Allow click-triggered overlays and short fade-ins (e.g. delayed
+        // phone number, footer, and call-support banners) to paint before capture.
+        await page.waitForTimeout(2000).catch(() => {});
       }
 
       // Redact server IPs from the rendered page before capturing

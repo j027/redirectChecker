@@ -17,6 +17,12 @@ import {
   rejectNetcraftIssueCandidate,
   submitNetcraftIssue,
 } from "../services/followups/netcraftIssueService.js";
+import {
+  describeNetcraftEvidenceBasis,
+  formatClassifierEvidence,
+  formatDecisionModelEvidence,
+  type NetcraftClassificationSummary,
+} from "../services/reporting/netcraftReportPayload.js";
 
 const MAX_INLINE_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const NETCRAFT_ISSUE_BUTTON_PREFIX = "netcraft_issue:";
@@ -372,16 +378,43 @@ function buildCandidateLines(row: CandidateRow): string[] {
     .filter(([, value]) => value === true)
     .map(([name]) => name.replaceAll("_", " "));
 
+  const basisSummary: NetcraftClassificationSummary = {
+    classifierIsScam:
+      typeof classifier.is_scam === "boolean" ? classifier.is_scam : null,
+    classifierConfidence:
+      typeof classifier.confidence === "number"
+        ? classifier.confidence
+        : null,
+    decisionModel: {
+      targetProbability:
+        typeof decisionModel.target_probability === "number"
+          ? decisionModel.target_probability
+          : null,
+      action:
+        typeof decisionModel.action === "string"
+          ? decisionModel.action
+          : null,
+      applied:
+        typeof decisionModel.applied === "boolean"
+          ? decisionModel.applied
+          : null,
+    },
+  };
+
   const lines = [
     `Status: \`${row.status}\``,
     `Netcraft: \`${row.netcraft_url_state ?? String(netcraft.url_state ?? "unknown")}\``,
     `Origin: \`${row.origin}\``,
     `Reason: \`${row.reason ?? "unknown"}\``,
-    `Classifier: ${formatPercent(classifier.confidence)}`,
-    `Decision model: ${formatPercent(decisionModel.target_probability)} target` +
-      (decisionModel.action != null
-        ? ` · ${String(decisionModel.action)}`
-        : ""),
+    `Basis: ${describeNetcraftEvidenceBasis(basisSummary)}`,
+    formatDecisionModelEvidence(
+      decisionModel.target_probability,
+      decisionModel.action
+    ),
+    formatClassifierEvidence(
+      basisSummary.classifierIsScam,
+      basisSummary.classifierConfidence
+    ),
     `Signals: ${signalNames.length > 0 ? signalNames.join(", ") : "none"}`,
   ];
 
@@ -457,13 +490,6 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
-}
-
-function formatPercent(value: unknown): string {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return "n/a";
-  }
-  return `${(value * 100).toFixed(1)}%`;
 }
 
 function truncate(value: string, max: number): string {

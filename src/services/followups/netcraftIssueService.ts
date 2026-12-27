@@ -3,10 +3,13 @@ import path from "path";
 import { fetch } from "undici";
 import pool from "../../dbPool.js";
 import { userAgentService } from "../browser/userAgentService.js";
+import {
+  encodeNetcraftScreenshot,
+  NETCRAFT_SCREENSHOT_MAX_BYTES,
+} from "../reporting/netcraftReportPayload.js";
 
 const NETCRAFT_ISSUE_URL =
   "https://report.netcraft.com/api/v3/submission";
-const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 
 interface IssueGateRow {
   redirect_destination_id: number | null;
@@ -452,12 +455,12 @@ export async function submitNetcraftIssue(
         throw new Error("evidence path escaped the evidence directory");
       }
       const stats = await fs.stat(absolutePath);
-      if (stats.size <= MAX_SCREENSHOT_BYTES) {
+      if (stats.size <= NETCRAFT_SCREENSHOT_MAX_BYTES) {
         const screenshot = await fs.readFile(absolutePath);
-        first.screenshot = {
-          base64: screenshot.toString("base64"),
-          ext: "png",
-        };
+        const encoded = encodeNetcraftScreenshot(screenshot).screenshot;
+        if (encoded != null) {
+          first.screenshot = encoded;
+        }
       }
     } catch (error) {
       console.error(

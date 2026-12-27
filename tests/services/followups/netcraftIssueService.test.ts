@@ -64,7 +64,7 @@ function makeCandidateRow(id: number, overrides: Record<string, unknown> = {}) {
     status: "candidate",
     reason: "netcraft_no_threats_strong_scam",
     evidence: {
-      classifier: { confidence: 0.99 },
+      classifier: { is_scam: true, confidence: 0.99 },
       decision_model: { target_probability: 0.999, action: "agree" },
       signals: { keyboard_lock: true },
       netcraft: { url_state: "no threats" },
@@ -276,6 +276,12 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
     expect(reply.embeds).toHaveLength(1);
     expect(reply.embeds[0].toJSON().title).toContain("#292");
     expect(reply.embeds[0].toJSON().footer?.text).toBe("Pending: 1 of 2");
+    const evidence = (
+      reply.embeds[0].toJSON() as { fields?: Array<{ name: string; value: string }> }
+    ).fields?.find((field) => field.name === "Evidence")?.value;
+    expect(evidence).toContain("Basis: visual decision model agree");
+    expect(evidence).toContain("Decision model: 99.9% target · agree");
+    expect(evidence).toContain("Classifier: scam (99.0% confident)");
     expect(reply.components).toHaveLength(1);
     expect(
       reply.components[0].toJSON().components.map((c) => c.custom_id)

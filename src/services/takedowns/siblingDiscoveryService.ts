@@ -16,7 +16,11 @@ import { decisionModelService } from "../classification/decisionModelService.js"
 import { decideScam } from "../classification/scamDecision.js";
 import { logRedirectEvent } from "../logging/redirectEventLogger.js";
 import { logScamReport } from "../logging/scamReportLogger.js";
-import { reportSite, type ReportOptions } from "../reporting/reportService.js";
+import {
+  classificationSummaryForReport,
+  reportSite,
+  type ReportOptions,
+} from "../reporting/reportService.js";
 import { destinationInfraService } from "./destinationInfraService.js";
 import {
   normalizeNanpPhone,
@@ -955,6 +959,7 @@ export class SiblingDiscoveryService {
           {
             signals,
             confidenceScore: classificationResult.confidenceScore,
+            classification: classificationSummaryForReport(classificationResult),
             redirectDestinationId: promotedDestinationId,
             skipWebRisk: settings.skipWebRisk,
             skipDiscourse: settings.skipDiscourse,

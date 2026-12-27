@@ -33,6 +33,12 @@ import {
   storeReportScreenshot,
 } from './reportEvidenceService.js';
 import {
+  buildNetcraftReportReason,
+  submitNetcraftUrlReport,
+  type NetcraftClassificationSummary,
+} from './netcraftReportPayload.js';
+import type { ClassificationResult } from '../classification/aiClassifierService.js';
+import {
   ReportContext,
   ReportOutcome,
   reportInput,
@@ -108,59 +114,89 @@ async function reportToGoogleSafeBrowsing(
   );
 }
 
-interface NetcraftApiResponse {
-  message: string;
-  uuid: string;
+export type ReportClassificationSummary = NetcraftClassificationSummary;
+
+export function classificationSummaryForReport(
+  result: ClassificationResult
+): ReportClassificationSummary {
+  const decisionModel = result.decisionModel;
+  return {
+    classifierIsScam: result.isScam,
+    classifierConfidence: result.confidenceScore,
+    decisionModel:
+      decisionModel == null
+        ? null
+        : {
+            targetProbability: decisionModel.targetProbability,
+            action: decisionModel.action ?? null,
+            applied: decisionModel.applied ?? null,
+            finalIsScam: decisionModel.finalIsScam ?? null,
+          },
+  };
 }
 
 export async function reportToNetcraft(
   site: string,
+  screenshot: Buffer | null,
+  reason: string,
   context?: ReportContext
 ): Promise<ReportOutcome> {
   return trackReport(
     reportInput("netcraft", "threat_intel", site, context),
     async () => {
       const { netcraftReportEmail } = await readConfig();
-
-      const response = await fetch("https://report.netcraft.com/api/v3/report/urls", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          email: netcraftReportEmail,
-          urls: [{ url: site, country: "US" }],
-        }),
+      const submission = await submitNetcraftUrlReport({
+        fetchImpl: fetch,
+        email: netcraftReportEmail,
+        url: site,
+        reason,
+        screenshot,
       });
-      const text = await readResponseSnippet(response);
-      const data = parseJson<NetcraftApiResponse>(text);
+      const data = submission.data;
+      const text = submission.responseText;
+      const message =
+        typeof data?.message === "string" ? data.message : undefined;
 
-      if (!response.ok) {
+      if (!submission.ok) {
         return {
           status: "error",
-          httpStatus: response.status,
+          httpStatus: submission.httpStatus,
           responseSnippet: text,
-          errorMessage: `HTTP ${response.status}`,
+          errorMessage: `HTTP ${submission.httpStatus}`,
+          metadata: {
+            ...submission.metadata,
+            ...(message != null ? { message } : {}),
+          },
         };
       }
 
       if (data?.uuid == null) {
         return {
           status: "error",
-          httpStatus: response.status,
+          httpStatus: submission.httpStatus,
           responseSnippet: text,
           errorMessage: "Netcraft response missing uuid",
+          metadata: {
+            ...submission.metadata,
+            ...(message != null ? { message } : {}),
+          },
         };
       }
 
-      console.info(`Netcraft report message: ${data.message} uuid: ${data.uuid}`);
+      const uuid = String(data.uuid);
+      console.info(
+        `Netcraft report message: ${message ?? ""} uuid: ${uuid}`
+      );
       return {
         status: "success",
-        httpStatus: response.status,
-        externalId: data.uuid,
-        externalUrl: `https://report.netcraft.com/submission/${data.uuid}`,
+        httpStatus: submission.httpStatus,
+        externalId: uuid,
+        externalUrl: `https://report.netcraft.com/submission/${uuid}`,
         responseSnippet: text,
-        metadata: { message: data.message },
+        metadata: {
+          ...submission.metadata,
+          ...(message != null ? { message } : {}),
+        },
       };
     },
     {
@@ -1043,6 +1079,8 @@ async function reportToGoogleWebRisk(
 export interface ReportOptions {
   signals?: DetectedSignals;
   confidenceScore?: number;
+  /** Classifier and decision-model evidence used for outbound report summaries. */
+  classification?: ReportClassificationSummary;
   redirectDestinationId?: number;
   adId?: string;
   /** Skip Google Web Risk API submission when true. */
@@ -1149,8 +1187,15 @@ export async function reportSite(
 
   // report to google safe browsing, netcraft, virustotal, kaspersky, metadefender, microsoft smartscreen,
   // checkphish, hybrid analysis, and crdf labs
+  const netcraftReason = buildNetcraftReportReason({
+    classification: options?.classification,
+    signals: options?.signals,
+    discoveryNote: options?.discoveryNote,
+  });
   const reports = [];
-  reports.push(reportToNetcraft(site, enrichedContext));
+  reports.push(
+    reportToNetcraft(site, screenshot, netcraftReason, enrichedContext)
+  );
   reports.push(reportToGoogleSafeBrowsing(site, screenshot, html, enrichedContext));
   reports.push(reportToVirusTotal(site, enrichedContext));
   reports.push(reportToKaspersky(site, enrichedContext));

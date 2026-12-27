@@ -5,7 +5,10 @@ import {
 } from "./redirectHandlerService.js";
 import { hasStrictRedirectToken } from "../../utils/urlUtils.js";
 import { RedirectType } from "../../redirectType.js";
-import { reportSite } from "../reporting/reportService.js";
+import {
+  classificationSummaryForReport,
+  reportSite,
+} from "../reporting/reportService.js";
 import { initTakedownStatusForDestination } from "../takedowns/takedownMonitorService.js";
 import { destinationInfraService } from "../takedowns/destinationInfraService.js";
 import { scamCampaignService } from "../takedowns/scamCampaignService.js";
@@ -603,6 +606,11 @@ async function reportScamDestination(
     sourceUrl,
     classificationResult.screenshot,
     classificationResult.html,
-    { signals, confidenceScore, redirectDestinationId }
+    {
+      signals,
+      confidenceScore,
+      classification: classificationSummaryForReport(classificationResult),
+      redirectDestinationId,
+    }
   );
 }

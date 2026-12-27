@@ -177,7 +177,8 @@ export class AiClassifierService {
     const browser = await BrowserManagerService.createBrowserWithRetry(
       false,
       3,
-      "AiClassifierService"
+      "AiClassifierService",
+      { allowInsecureHttp: true }
     );
     this.browser = browser;
     return browser;

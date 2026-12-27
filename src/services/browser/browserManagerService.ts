@@ -3,6 +3,19 @@ import { setTimeout as setTimeoutPromise } from "timers/promises";
 
 export type BrowserRenderer = "swiftshader" | "mesa";
 
+export interface BrowserLaunchOptions {
+  /**
+   * Disable Chrome's HTTPS-First / HTTPS-Upgrades interstitials so plain-HTTP
+   * bare-IP origins and HTTP-only scam landers are not aborted with
+   * `net::ERR_BLOCKED_BY_CLIENT`. Opt-in only (used by AiClassifierService).
+   */
+  allowInsecureHttp?: boolean;
+}
+
+export const ALLOW_INSECURE_HTTP_ARGS: readonly string[] = [
+  "--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,HttpsFirstModeV2,HttpsFirstModeV2ForTypicallySecureUsers,HttpsFirstModeV2ForEngagedSites,HttpsFirstModeIncognito",
+];
+
 export function getBrowserRenderer(): BrowserRenderer {
   return process.env.BROWSER_RENDERER?.trim().toLowerCase() === "mesa"
     ? "mesa"
@@ -10,24 +23,32 @@ export function getBrowserRenderer(): BrowserRenderer {
 }
 
 export function getBrowserLaunchArgs(
-  renderer: BrowserRenderer = getBrowserRenderer()
+  renderer: BrowserRenderer = getBrowserRenderer(),
+  options?: BrowserLaunchOptions
 ): string[] {
-  if (renderer === "mesa") {
-    return ["--use-gl=angle", "--use-angle=gl", "--ignore-gpu-blocklist"];
+  const baseArgs =
+    renderer === "mesa"
+      ? ["--use-gl=angle", "--use-angle=gl", "--ignore-gpu-blocklist"]
+      : ["--enable-unsafe-swiftshader"];
+  if (options?.allowInsecureHttp) {
+    return [...baseArgs, ...ALLOW_INSECURE_HTTP_ARGS];
   }
-  return ["--enable-unsafe-swiftshader"];
+  return baseArgs;
 }
 
 export class BrowserManagerService {
   /**
    * Creates a new browser instance.
    */
-  static async createBrowser(isHeadless: boolean = false): Promise<Browser> {
+  static async createBrowser(
+    isHeadless: boolean = false,
+    options?: BrowserLaunchOptions
+  ): Promise<Browser> {
     return await chromium.launch({
       headless: isHeadless,
       chromiumSandbox: true,
       channel: "chrome",
-      args: getBrowserLaunchArgs(),
+      args: getBrowserLaunchArgs(undefined, options),
     });
   }
 
@@ -39,7 +60,8 @@ export class BrowserManagerService {
   static async createBrowserWithRetry(
     isHeadless: boolean = false,
     maxRetries: number = 3,
-    label: string = "Browser"
+    label: string = "Browser",
+    options?: BrowserLaunchOptions
   ): Promise<Browser> {
     let lastError: Error | null = null;
 
@@ -48,7 +70,7 @@ export class BrowserManagerService {
         console.log(
           `Launching ${label} browser (attempt ${attempt}/${maxRetries})...`
         );
-        return await BrowserManagerService.createBrowser(isHeadless);
+        return await BrowserManagerService.createBrowser(isHeadless, options);
       } catch (error) {
         lastError = error as Error;
         console.error(

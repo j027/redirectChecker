@@ -191,9 +191,9 @@ describe("campaignsCommand", () => {
 
     const buttons = payload.components[0].toJSON().components;
     expect(buttons.map((b: any) => b.custom_id)).toEqual([
-      "campaigns:view:1:1:all",
-      "campaigns:view:1:2:all",
-      "campaigns:view:1:1:live",
+      "campaigns:view:1:1:all:prev",
+      "campaigns:view:1:2:all:next",
+      "campaigns:view:1:1:live:toggle",
       "campaigns:view:1:1:all:refresh",
       "campaigns:top:30",
     ]);
@@ -246,7 +246,7 @@ describe("campaignsCommand", () => {
       .mockResolvedValueOnce({ rows: [makeUrlRow(103)] } as any);
 
     const filterInteraction = {
-      customId: "campaigns:view:1:1:live",
+      customId: "campaigns:view:1:1:live:toggle",
       isStringSelectMenu: () => false,
       deferUpdate: vi.fn(async () => {}),
       editReply: vi.fn(async () => {}),
@@ -255,9 +255,14 @@ describe("campaignsCommand", () => {
     await handleCampaignComponent(filterInteraction);
     const urlsQuerySql = String(mockQuery.mock.calls[2][0]);
     expect(urlsQuerySql).toContain("ts.dns_unresolvable_at IS NULL");
-    const updatedEmbed =
-      filterInteraction.editReply.mock.calls[0][0].embeds[0].toJSON();
+    const filterReply = filterInteraction.editReply.mock.calls[0][0];
+    const updatedEmbed = filterReply.embeds[0].toJSON();
     expect(updatedEmbed.footer.text).toContain("Filter: Live only");
+    // Ensure all button custom_ids remain unique even on a 1-page live view
+    const liveButtonIds = filterReply.components[0]
+      .toJSON()
+      .components.map((b: any) => b.custom_id);
+    expect(new Set(liveButtonIds).size).toBe(liveButtonIds.length);
   });
 
   it("validates phone input and lists matching domains for /campaigns phone", async () => {

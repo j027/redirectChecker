@@ -150,7 +150,7 @@ export function parseCampaignComponentId(
   }
 
   const viewMatch = customId.match(
-    /^campaigns:view:(\d+):(\d+):(all|live)(?::refresh)?$/
+    /^campaigns:view:(\d+):(\d+):(all|live)(?::(?:prev|next|toggle|refresh))?$/
   );
   if (viewMatch) {
     const campaignId = Number(viewMatch[1]);
@@ -529,7 +529,7 @@ export async function buildCampaignDetailPayload(
   const buttons = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(
-        `${CAMPAIGNS_COMPONENT_PREFIX}view:${summary.id}:${prevPage}:${filter}`
+        `${CAMPAIGNS_COMPONENT_PREFIX}view:${summary.id}:${prevPage}:${filter}:prev`
       )
       .setLabel("Prev")
       .setEmoji("◀️")
@@ -537,7 +537,7 @@ export async function buildCampaignDetailPayload(
       .setDisabled(page <= 1),
     new ButtonBuilder()
       .setCustomId(
-        `${CAMPAIGNS_COMPONENT_PREFIX}view:${summary.id}:${nextPage}:${filter}`
+        `${CAMPAIGNS_COMPONENT_PREFIX}view:${summary.id}:${nextPage}:${filter}:next`
       )
       .setLabel("Next")
       .setEmoji("▶️")
@@ -545,7 +545,7 @@ export async function buildCampaignDetailPayload(
       .setDisabled(page >= totalPages),
     new ButtonBuilder()
       .setCustomId(
-        `${CAMPAIGNS_COMPONENT_PREFIX}view:${summary.id}:1:${nextFilter}`
+        `${CAMPAIGNS_COMPONENT_PREFIX}view:${summary.id}:1:${nextFilter}:toggle`
       )
       .setLabel(filter === "live" ? `Show All (${totalCount})` : `Live Only (${liveCount})`)
       .setEmoji(filter === "live" ? "📋" : "🟢")

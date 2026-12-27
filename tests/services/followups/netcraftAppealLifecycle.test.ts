@@ -186,7 +186,7 @@ describe("Netcraft appeal outcome tracking", () => {
 
     await resolveNetcraftIssueCandidates(11, "malicious", transitionAt);
 
-    expect(mockQuery.mock.calls[0][1]).toEqual([11, "malicious", transitionAt]);
+    expect(mockQuery.mock.calls[0][1]).toEqual([11, transitionAt]);
     const event = mockQuery.mock.calls[1];
     expect(String(event[0])).toContain("INSERT INTO report_followup_events");
     const params = event[1] as unknown[];

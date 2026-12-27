@@ -386,12 +386,12 @@ export async function resolveNetcraftIssueCandidates(
     }>(
       `UPDATE report_issue_candidates
        SET status = 'resolved',
-           resolved_at = COALESCE(resolved_at, $3),
+           resolved_at = COALESCE(resolved_at, $2::timestamptz),
            updated_at = now()
        WHERE followup_id = $1
          AND status IN ('candidate', 'submitted')
        RETURNING id, submitted_at`,
-      [followupId, urlState, transitionAt],
+      [followupId, transitionAt],
     );
 
     for (const row of result.rows) {
@@ -447,7 +447,7 @@ export async function finalizeExpiredNetcraftIssues(
     }>(
       `UPDATE report_issue_candidates
        SET status = 'no_effect',
-           resolved_at = COALESCE(resolved_at, $2),
+           resolved_at = COALESCE(resolved_at, $2::timestamptz),
            updated_at = now()
        WHERE followup_id = $1
          AND status = 'submitted'

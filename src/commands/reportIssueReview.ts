@@ -41,6 +41,7 @@ interface CandidateRow {
   response: Record<string, unknown> | null;
   created_at: Date;
   submitted_at: Date | null;
+  resolved_at?: Date | null;
   origin: string;
   reported_at: Date;
   netcraft_url_state: string | null;
@@ -112,7 +113,7 @@ async function fetchCandidateById(
   const result = await pool.query<CandidateRow>(
     `SELECT c.id, c.followup_id, c.submission_uuid, c.url, c.status,
             c.reason, c.evidence, c.payload, c.response, c.created_at,
-            c.submitted_at, f.origin, f.reported_at,
+            c.submitted_at, c.resolved_at, f.origin, f.reported_at,
             n.url_state AS netcraft_url_state,
             e.path AS screenshot_path
      FROM report_issue_candidates c
@@ -366,6 +367,17 @@ export const reportIssueReviewCommand: CommandDefinition = {
   },
 };
 
+function formatReviewTimestamp(value: Date | string | null | undefined): string | null {
+  if (value == null) {
+    return null;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+  return `<t:${Math.floor(date.getTime() / 1000)}:f>`;
+}
+
 function buildCandidateLines(row: CandidateRow): string[] {
   const evidence = asRecord(row.evidence);
   const links = asRecord(evidence.links);
@@ -417,6 +429,17 @@ function buildCandidateLines(row: CandidateRow): string[] {
     ),
     `Signals: ${signalNames.length > 0 ? signalNames.join(", ") : "none"}`,
   ];
+
+  const submittedAt = formatReviewTimestamp(row.submitted_at);
+  if (submittedAt != null) {
+    lines.push(`Appeal submitted: ${submittedAt}`);
+  }
+  const resolvedAt = formatReviewTimestamp(row.resolved_at);
+  if (resolvedAt != null) {
+    const label =
+      row.status === "no_effect" ? "Closed without effect" : "Resolved";
+    lines.push(`${label}: ${resolvedAt}`);
+  }
 
   const linkParts: string[] = [];
   if (typeof links.urlscan === "string") {

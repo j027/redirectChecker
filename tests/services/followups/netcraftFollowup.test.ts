@@ -18,6 +18,8 @@ vi.mock("../../../src/services/browser/userAgentService.js", () => ({
 }));
 
 vi.mock("../../../src/services/followups/netcraftIssueService.js", () => ({
+  finalizeExpiredNetcraftIssues: vi.fn(),
+  getUnresolvedNetcraftAppealSubmittedAt: vi.fn(),
   maybeCreateNetcraftIssueCandidate: vi.fn(),
   resolveNetcraftIssueCandidates: vi.fn(),
 }));
@@ -25,15 +27,27 @@ vi.mock("../../../src/services/followups/netcraftIssueService.js", () => ({
 import pool from "../../../src/dbPool.js";
 import { fetch } from "undici";
 import {
+  finalizeExpiredNetcraftIssues,
+  getUnresolvedNetcraftAppealSubmittedAt,
+  resolveNetcraftIssueCandidates,
+} from "../../../src/services/followups/netcraftIssueService.js";
+import {
   deriveNetcraftTiming,
   extractTagNames,
+  finalizeExpiredNetcraftFollowup,
   findNetcraftUrlRecord,
+  nextNetcraftAppealCheckDelayMs,
   nextNetcraftCheckDelayMs,
   pollNetcraftFollowup,
 } from "../../../src/services/followups/netcraftFollowupService.js";
 
 const mockQuery = vi.mocked(pool.query);
 const mockFetch = vi.mocked(fetch);
+const mockGetUnresolvedAppeal = vi.mocked(
+  getUnresolvedNetcraftAppealSubmittedAt,
+);
+const mockResolveIssueCandidates = vi.mocked(resolveNetcraftIssueCandidates);
+const mockFinalizeExpiredIssues = vi.mocked(finalizeExpiredNetcraftIssues);
 
 describe("netcraft follow-up helpers", () => {
   beforeEach(() => {
@@ -47,7 +61,7 @@ describe("netcraft follow-up helpers", () => {
         { name: "phishing" },
         { name: "credited" },
         { description: "no name" },
-      ])
+      ]),
     ).toEqual(["credited", "phishing"]);
   });
 
@@ -58,10 +72,10 @@ describe("netcraft follow-up helpers", () => {
     ];
 
     expect(findNetcraftUrlRecord(records, "https://Scam.Example/path/")).toBe(
-      records[1]
+      records[1],
     );
     expect(findNetcraftUrlRecord(records, "https://scam.example/path")).toBe(
-      records[1]
+      records[1],
     );
   });
 
@@ -78,10 +92,12 @@ describe("netcraft follow-up helpers", () => {
       ],
       reportedAt,
       "malicious",
-      new Date("2026-11-01T01:00:00Z")
+      new Date("2026-11-01T01:00:00Z"),
     );
 
-    expect(timing.firstMaliciousAt?.toISOString()).toBe(maliciousAt.toISOString());
+    expect(timing.firstMaliciousAt?.toISOString()).toBe(
+      maliciousAt.toISOString(),
+    );
     expect(timing.alreadyFlaggedAt).toBeNull();
     expect(timing.flagTimeSource).toBe("provider_log");
   });
@@ -99,11 +115,11 @@ describe("netcraft follow-up helpers", () => {
       ],
       reportedAt,
       "malicious",
-      new Date("2026-11-01T13:00:00Z")
+      new Date("2026-11-01T13:00:00Z"),
     );
 
     expect(timing.alreadyFlaggedAt?.toISOString()).toBe(
-      maliciousAt.toISOString()
+      maliciousAt.toISOString(),
     );
   });
 
@@ -113,11 +129,46 @@ describe("netcraft follow-up helpers", () => {
       undefined,
       new Date("2026-11-01T12:00:00Z"),
       "malicious",
-      observedAt
+      observedAt,
     );
 
-    expect(timing.firstMaliciousAt?.toISOString()).toBe(observedAt.toISOString());
+    expect(timing.firstMaliciousAt?.toISOString()).toBe(
+      observedAt.toISOString(),
+    );
     expect(timing.flagTimeSource).toBe("observed");
+  });
+
+  it("uses a faster cadence anchored to appeal submission time", () => {
+    const submittedAt = new Date("2026-11-01T00:00:00Z");
+
+    expect(
+      nextNetcraftAppealCheckDelayMs(
+        submittedAt,
+        new Date("2026-11-01T00:10:00Z"),
+        0,
+      ),
+    ).toBe(5 * 60_000);
+    expect(
+      nextNetcraftAppealCheckDelayMs(
+        submittedAt,
+        new Date("2026-11-01T02:00:00Z"),
+        0,
+      ),
+    ).toBe(15 * 60_000);
+    expect(
+      nextNetcraftAppealCheckDelayMs(
+        submittedAt,
+        new Date("2026-11-03T00:00:00Z"),
+        0,
+      ),
+    ).toBe(60 * 60_000);
+    expect(
+      nextNetcraftAppealCheckDelayMs(
+        submittedAt,
+        new Date("2026-11-03T00:00:00Z"),
+        2,
+      ),
+    ).toBe(60 * 60_000);
   });
 
   it("uses the adaptive polling schedule", () => {
@@ -126,25 +177,13 @@ describe("netcraft follow-up helpers", () => {
 
     expect(nextNetcraftCheckDelayMs(reportedAt, now, 0)).toBe(60_000);
     expect(
-      nextNetcraftCheckDelayMs(
-        reportedAt,
-        new Date("2026-11-01T01:00:00Z"),
-        0
-      )
+      nextNetcraftCheckDelayMs(reportedAt, new Date("2026-11-01T01:00:00Z"), 0),
     ).toBe(5 * 60_000);
     expect(
-      nextNetcraftCheckDelayMs(
-        reportedAt,
-        new Date("2026-11-01T13:00:00Z"),
-        0
-      )
+      nextNetcraftCheckDelayMs(reportedAt, new Date("2026-11-01T13:00:00Z"), 0),
     ).toBe(15 * 60_000);
     expect(
-      nextNetcraftCheckDelayMs(
-        reportedAt,
-        new Date("2026-11-04T00:00:00Z"),
-        0
-      )
+      nextNetcraftCheckDelayMs(reportedAt, new Date("2026-11-04T00:00:00Z"), 0),
     ).toBe(60 * 60_000);
   });
 });
@@ -244,13 +283,13 @@ describe("pollNetcraftFollowup", () => {
               incident_report_url: "https://incident.example/123",
             },
           ],
-        })
+        }),
       )
       .mockResolvedValueOnce(
         mockJsonResponse({
           state: "malicious",
           tags: [],
-        })
+        }),
       );
 
     const result = await pollNetcraftFollowup(makeFollowup(), undefined);
@@ -258,7 +297,7 @@ describe("pollNetcraftFollowup", () => {
     expect(result.ok).toBe(true);
 
     const update = mockQuery.mock.calls.find(([sql]) =>
-      String(sql).includes("UPDATE netcraft_report_followups")
+      String(sql).includes("UPDATE netcraft_report_followups"),
     );
     expect(update).toBeDefined();
     const params = update?.[1] as unknown[];
@@ -296,7 +335,7 @@ describe("pollNetcraftFollowup", () => {
               ],
             },
           ],
-        })
+        }),
       )
       .mockResolvedValueOnce(
         mockJsonResponse({
@@ -308,21 +347,25 @@ describe("pollNetcraftFollowup", () => {
               description: "This submission has takedowns",
             },
           ],
-        })
+        }),
       );
 
     const result = await pollNetcraftFollowup(
       makeFollowup({ check_count: 15 }),
-      undefined
+      undefined,
     );
 
     expect(result.ok).toBe(true);
     expect(mockFetch).toHaveBeenCalledTimes(2);
-    expect(String(mockFetch.mock.calls[0][0])).toContain("/submission/submission-1/urls");
-    expect(String(mockFetch.mock.calls[1][0])).toMatch(/\/submission\/submission-1$/);
+    expect(String(mockFetch.mock.calls[0][0])).toContain(
+      "/submission/submission-1/urls",
+    );
+    expect(String(mockFetch.mock.calls[1][0])).toMatch(
+      /\/submission\/submission-1$/,
+    );
 
     const update = mockQuery.mock.calls.find(([sql]) =>
-      String(sql).includes("UPDATE netcraft_report_followups")
+      String(sql).includes("UPDATE netcraft_report_followups"),
     );
     const params = update?.[1] as unknown[];
     expect(params[3]).toBe("malicious");
@@ -334,7 +377,7 @@ describe("pollNetcraftFollowup", () => {
     const takedownEvent = mockQuery.mock.calls.find(
       ([sql, p]) =>
         String(sql).includes("INSERT INTO report_followup_events") &&
-        (p as unknown[])?.[2] === "takedown_state"
+        (p as unknown[])?.[2] === "takedown_state",
     );
     expect(takedownEvent).toBeDefined();
     expect((takedownEvent?.[1] as unknown[])[4]).toBe("has takedowns");
@@ -367,19 +410,19 @@ describe("pollNetcraftFollowup", () => {
             tags: [{ name: "credited" }],
           },
         ],
-      })
+      }),
     );
 
     const result = await pollNetcraftFollowup(
       makeFollowup({ check_count: 20 }),
-      undefined
+      undefined,
     );
 
     expect(result.ok).toBe(true);
     expect(mockFetch).toHaveBeenCalledTimes(1);
 
     const update = mockQuery.mock.calls.find(([sql]) =>
-      String(sql).includes("UPDATE netcraft_report_followups")
+      String(sql).includes("UPDATE netcraft_report_followups"),
     );
     const params = update?.[1] as unknown[];
     expect(params[14]).toEqual(["credited", "has_takedowns"]);
@@ -415,18 +458,18 @@ describe("pollNetcraftFollowup", () => {
               ],
             },
           ],
-        })
+        }),
       )
       .mockResolvedValueOnce(mockJsonResponse({ error: "rate limited" }, 429));
 
     const result = await pollNetcraftFollowup(
       makeFollowup({ check_count: 5 }),
-      undefined
+      undefined,
     );
 
     expect(result.ok).toBe(true);
     const update = mockQuery.mock.calls.find(([sql]) =>
-      String(sql).includes("UPDATE netcraft_report_followups")
+      String(sql).includes("UPDATE netcraft_report_followups"),
     );
     const params = update?.[1] as unknown[];
     expect(params[3]).toBe("processing");
@@ -454,27 +497,112 @@ describe("pollNetcraftFollowup", () => {
               tags: [],
             },
           ],
-        })
+        }),
       )
       .mockResolvedValueOnce(
         mockJsonResponse({
           state: "no threats",
           tags: [],
-        })
+        }),
       );
 
     const result = await pollNetcraftFollowup(
       makeFollowup({ check_count: 4 }),
-      undefined
+      undefined,
     );
 
     expect(result.ok).toBe(true);
     const update = mockQuery.mock.calls.find(([sql]) =>
-      String(sql).includes("UPDATE netcraft_report_followups")
+      String(sql).includes("UPDATE netcraft_report_followups"),
     );
     const params = update?.[1] as unknown[];
     expect(params[3]).toBe("no threats");
     expect(params[16]).toBeNull();
     expect(params[21]).toBeNull();
+  });
+
+  it("passes the provider transition time when resolving a submitted appeal", async () => {
+    const maliciousAt = new Date("2026-11-02T03:00:00Z");
+    const detail = makeDetail({
+      url_state: "no threats",
+      submission_state: "no threats",
+    });
+
+    mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
+    mockFetch
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          urls: [
+            {
+              url: "https://scam.example/",
+              url_state: "malicious",
+              classification_log: [
+                {
+                  date: Math.floor(maliciousAt.getTime() / 1000),
+                  from_state: "no threats",
+                  to_state: "malicious",
+                },
+              ],
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(mockJsonResponse({ state: "malicious" }));
+
+    await pollNetcraftFollowup(makeFollowup(), undefined);
+
+    expect(mockResolveIssueCandidates).toHaveBeenCalledWith(
+      1,
+      "malicious",
+      maliciousAt,
+    );
+  });
+
+  it("returns an appeal-aware next delay while an appeal is unresolved", async () => {
+    const detail = makeDetail({
+      url_state: "no threats",
+      submission_state: "no threats",
+    });
+    const submittedAt = new Date(Date.now() - 10 * 60 * 1000);
+
+    mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
+    mockGetUnresolvedAppeal.mockResolvedValueOnce(submittedAt);
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse({
+        urls: [{ url: "https://scam.example/", url_state: "no threats" }],
+      }),
+    );
+
+    const result = await pollNetcraftFollowup(makeFollowup(), undefined);
+
+    expect(result).toMatchObject({ ok: true, nextDelayMs: 5 * 60_000 });
+  });
+
+  it("does a final poll and closes submitted appeals with no effect at expiry", async () => {
+    const detail = makeDetail({
+      url_state: "no threats",
+      submission_state: "no threats",
+    });
+    mockGetUnresolvedAppeal.mockResolvedValueOnce(
+      new Date("2026-11-01T01:00:00Z"),
+    );
+    mockQuery.mockResolvedValueOnce({ rows: [detail] } as any);
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 } as any);
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse({
+        urls: [{ url: "https://scam.example/", url_state: "no threats" }],
+      }),
+    );
+
+    await finalizeExpiredNetcraftFollowup(
+      makeFollowup({
+        expires_at: new Date("2026-11-08T00:00:00Z"),
+      }),
+    );
+
+    expect(mockFetch).toHaveBeenCalled();
+    expect(mockFinalizeExpiredIssues).toHaveBeenCalledWith(1, expect.any(Date));
   });
 });

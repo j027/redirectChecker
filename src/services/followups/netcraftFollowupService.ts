@@ -3,6 +3,8 @@ import { fetch } from "undici";
 import pool from "../../dbPool.js";
 import { userAgentService } from "../browser/userAgentService.js";
 import {
+  finalizeExpiredNetcraftIssues,
+  getUnresolvedNetcraftAppealSubmittedAt,
   maybeCreateNetcraftIssueCandidate,
   resolveNetcraftIssueCandidates,
 } from "./netcraftIssueService.js";
@@ -31,6 +33,7 @@ export interface NetcraftPollResult {
   notFound?: boolean;
   fatal?: boolean;
   retryAfterMs?: number;
+  nextDelayMs?: number;
   error?: string;
 }
 
@@ -164,7 +167,7 @@ async function processNetcraftQueue(): Promise<void> {
 
 async function fetchNetcraftJson<T>(
   url: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
 ): Promise<NetcraftApiResponse<T>> {
   const response = await enqueueNetcraftRequest(async () => {
     const userAgent = await userAgentService.getUserAgent();
@@ -231,7 +234,7 @@ function extractSubmissionTags(payload: unknown): NetcraftTag[] {
 
 function mergeNetcraftTags(
   urlTags: NetcraftTag[] | undefined,
-  submissionTags: NetcraftTag[] | undefined
+  submissionTags: NetcraftTag[] | undefined,
 ): NetcraftTag[] {
   const merged: NetcraftTag[] = [];
   const seenNames = new Set<string>();
@@ -263,7 +266,10 @@ function normalizeUrlForMatch(value: string): string {
 
 function sameHostname(left: string, right: string): boolean {
   try {
-    return new URL(left).hostname.toLowerCase() === new URL(right).hostname.toLowerCase();
+    return (
+      new URL(left).hostname.toLowerCase() ===
+      new URL(right).hostname.toLowerCase()
+    );
   } catch {
     return false;
   }
@@ -271,7 +277,7 @@ function sameHostname(left: string, right: string): boolean {
 
 export function findNetcraftUrlRecord(
   records: NetcraftSubmissionUrl[],
-  reportedUrl: string
+  reportedUrl: string,
 ): NetcraftSubmissionUrl | null {
   const exact = records.find((record) => record.url === reportedUrl);
   if (exact != null) {
@@ -280,7 +286,7 @@ export function findNetcraftUrlRecord(
 
   const normalized = normalizeUrlForMatch(reportedUrl);
   const normalizedMatch = records.find(
-    (record) => normalizeUrlForMatch(record.url) === normalized
+    (record) => normalizeUrlForMatch(record.url) === normalized,
   );
   if (normalizedMatch != null) {
     return normalizedMatch;
@@ -308,7 +314,7 @@ export function deriveNetcraftTiming(
   log: NetcraftClassificationLogEntry[] | undefined,
   reportedAt: Date,
   currentUrlState: string | undefined,
-  observedAt: Date
+  observedAt: Date,
 ): NetcraftTiming {
   const entries = (log ?? [])
     .filter((entry) => Number.isFinite(entry.date))
@@ -358,7 +364,7 @@ export function deriveNetcraftTiming(
 export function nextNetcraftCheckDelayMs(
   reportedAt: Date,
   now: Date,
-  consecutiveErrors: number
+  consecutiveErrors: number,
 ): number {
   const ageMs = Math.max(0, now.getTime() - reportedAt.getTime());
   let delayMs: number;
@@ -376,10 +382,34 @@ export function nextNetcraftCheckDelayMs(
   if (consecutiveErrors > 0) {
     delayMs = Math.min(
       delayMs * 2 ** Math.min(consecutiveErrors, 4),
-      60 * 60 * 1000
+      60 * 60 * 1000,
     );
   }
 
+  return delayMs;
+}
+
+export function nextNetcraftAppealCheckDelayMs(
+  submittedAt: Date,
+  now: Date,
+  consecutiveErrors: number,
+): number {
+  const ageMs = Math.max(0, now.getTime() - submittedAt.getTime());
+  let delayMs: number;
+  if (ageMs < 60 * 60 * 1000) {
+    delayMs = 5 * 60 * 1000;
+  } else if (ageMs < 24 * 60 * 60 * 1000) {
+    delayMs = 15 * 60 * 1000;
+  } else {
+    delayMs = 60 * 60 * 1000;
+  }
+
+  if (consecutiveErrors > 0) {
+    delayMs = Math.min(
+      delayMs * 2 ** Math.min(consecutiveErrors, 4),
+      60 * 60 * 1000,
+    );
+  }
   return delayMs;
 }
 
@@ -419,21 +449,21 @@ async function recordEvent(params: {
         params.observedAt,
         params.dedupeKey,
         JSON.stringify(params.details ?? {}),
-      ]
+      ],
     );
   } catch (error) {
     console.error(
-      `Failed to record follow-up event for ${params.followupId}: ${error}`
+      `Failed to record follow-up event for ${params.followupId}: ${error}`,
     );
   }
 }
 
 async function loadNetcraftDetail(
-  followupId: number
+  followupId: number,
 ): Promise<NetcraftDetailRow | null> {
   const result = await pool.query<NetcraftDetailRow>(
     `SELECT * FROM netcraft_report_followups WHERE followup_id = $1`,
-    [followupId]
+    [followupId],
   );
   return result.rows[0] ?? null;
 }
@@ -465,7 +495,7 @@ async function updateNetcraftDetail(
     takedownResolvedAt: Date | null;
     lastSubmissionPayload: unknown;
     lastUrlPayload: unknown;
-  }
+  },
 ): Promise<void> {
   await pool.query(
     `UPDATE netcraft_report_followups
@@ -532,7 +562,7 @@ async function updateNetcraftDetail(
       detail.lastUrlPayload == null
         ? null
         : JSON.stringify(detail.lastUrlPayload),
-    ]
+    ],
   );
 }
 
@@ -540,7 +570,7 @@ async function updateParentState(
   followupId: number,
   state: string | null,
   stateAt: Date | null,
-  firstFlaggedAt: Date | null
+  firstFlaggedAt: Date | null,
 ): Promise<void> {
   await pool.query(
     `UPDATE report_followups
@@ -549,7 +579,7 @@ async function updateParentState(
          first_flagged_at = COALESCE(first_flagged_at, $4),
          updated_at = now()
      WHERE id = $1`,
-    [followupId, state, stateAt, firstFlaggedAt]
+    [followupId, state, stateAt, firstFlaggedAt],
   );
 }
 
@@ -564,7 +594,7 @@ export async function createNetcraftFollowup(input: {
 
     const existing = await client.query<{ followup_id: number }>(
       `SELECT followup_id FROM netcraft_report_followups WHERE submission_uuid = $1`,
-      [input.submissionUuid]
+      [input.submissionUuid],
     );
     if (existing.rows[0] != null) {
       await client.query("COMMIT");
@@ -590,14 +620,14 @@ export async function createNetcraftFollowup(input: {
        WHERE id = $1
        ON CONFLICT (report_submission_id) DO NOTHING
        RETURNING id`,
-      [input.reportSubmissionId]
+      [input.reportSubmissionId],
     );
 
     let followupId = parent.rows[0]?.id;
     if (followupId == null) {
       const existingParent = await client.query<{ id: number }>(
         `SELECT id FROM report_followups WHERE report_submission_id = $1`,
-        [input.reportSubmissionId]
+        [input.reportSubmissionId],
       );
       followupId = existingParent.rows[0]?.id;
     }
@@ -605,7 +635,7 @@ export async function createNetcraftFollowup(input: {
     if (followupId == null) {
       await client.query("ROLLBACK");
       console.error(
-        `Could not create follow-up for report submission ${input.reportSubmissionId}`
+        `Could not create follow-up for report submission ${input.reportSubmissionId}`,
       );
       return null;
     }
@@ -614,7 +644,7 @@ export async function createNetcraftFollowup(input: {
       `INSERT INTO netcraft_report_followups (followup_id, submission_uuid)
        VALUES ($1, $2)
        ON CONFLICT (submission_uuid) DO NOTHING`,
-      [followupId, input.submissionUuid]
+      [followupId, input.submissionUuid],
     );
 
     await client.query("COMMIT");
@@ -622,7 +652,7 @@ export async function createNetcraftFollowup(input: {
   } catch (error) {
     await client.query("ROLLBACK");
     console.error(
-      `Failed to create Netcraft follow-up for ${input.submissionUuid}: ${error}`
+      `Failed to create Netcraft follow-up for ${input.submissionUuid}: ${error}`,
     );
     return null;
   } finally {
@@ -632,7 +662,7 @@ export async function createNetcraftFollowup(input: {
 
 export async function pollNetcraftFollowup(
   followup: ReportFollowupRow,
-  signal?: AbortSignal
+  signal?: AbortSignal,
 ): Promise<NetcraftPollResult> {
   const detail = await loadNetcraftDetail(followup.id);
   if (detail == null) {
@@ -644,14 +674,15 @@ export async function pollNetcraftFollowup(
 
   const urlsResponse = await fetchNetcraftJson<NetcraftSubmissionUrlsResponse>(
     `${NETCRAFT_API_BASE}/submission/${detail.submission_uuid}/urls`,
-    signal
+    signal,
   );
 
   if (!urlsResponse.ok) {
     if (urlsResponse.status === 404) {
-      const detailResponse = await fetchNetcraftJson<NetcraftSubmissionResponse>(
+      const detailResponse =
+        await fetchNetcraftJson<NetcraftSubmissionResponse>(
         `${NETCRAFT_API_BASE}/submission/${detail.submission_uuid}`,
-        signal
+          signal,
       );
       if (detailResponse.ok && detailResponse.data != null) {
         submission = detailResponse.data;
@@ -660,7 +691,7 @@ export async function pollNetcraftFollowup(
             followup.id,
             submission.state ?? detail.url_state,
             now,
-            null
+            null,
           );
           return { ok: false, archived: true, error: "archived" };
         }
@@ -703,7 +734,7 @@ export async function pollNetcraftFollowup(
 
   const urlState = record.url_state ?? detail.url_state;
   const cachedSubmissionTags = extractSubmissionTags(
-    detail.last_submission_payload
+    detail.last_submission_payload,
   );
   const existingHasTakedownsTag =
     detail.tag_names.includes("has_takedowns") ||
@@ -732,18 +763,18 @@ export async function pollNetcraftFollowup(
       const submissionResponse =
         await fetchNetcraftJson<NetcraftSubmissionResponse>(
           `${NETCRAFT_API_BASE}/submission/${detail.submission_uuid}`,
-          signal
+          signal,
         );
       if (submissionResponse.ok) {
         submission = submissionResponse.data;
       } else {
         console.warn(
-          `[netcraft] Secondary submission fetch for ${detail.submission_uuid} returned HTTP ${submissionResponse.status}; keeping URL poll update`
+          `[netcraft] Secondary submission fetch for ${detail.submission_uuid} returned HTTP ${submissionResponse.status}; keeping URL poll update`,
         );
       }
     } catch (error) {
       console.warn(
-        `[netcraft] Secondary submission fetch for ${detail.submission_uuid} failed (${error instanceof Error ? error.message : String(error)}); keeping URL poll update`
+        `[netcraft] Secondary submission fetch for ${detail.submission_uuid} failed (${error instanceof Error ? error.message : String(error)}); keeping URL poll update`,
       );
     }
   }
@@ -765,7 +796,7 @@ export async function pollNetcraftFollowup(
     record.classification_log,
     followup.reported_at,
     record.url_state ?? undefined,
-    now
+    now,
   );
 
   const providerSubmittedAt =
@@ -836,12 +867,12 @@ export async function pollNetcraftFollowup(
     followup.id,
     urlState ?? submissionState,
     urlStateAt,
-    timing.firstMaliciousAt
+    timing.firstMaliciousAt,
   );
 
   const logHasTransition = (record.classification_log ?? []).some(
     (entry) =>
-      entry.from_state === detail.url_state && entry.to_state === urlState
+      entry.from_state === detail.url_state && entry.to_state === urlState,
   );
 
   if (detail.url_state !== urlState && !logHasTransition) {
@@ -920,7 +951,11 @@ export async function pollNetcraftFollowup(
     urlState != null &&
     ["malicious", "suspicious"].includes(urlState.toLowerCase())
   ) {
-    await resolveNetcraftIssueCandidates(followup.id, urlState);
+    await resolveNetcraftIssueCandidates(
+      followup.id,
+      urlState,
+      timing.firstMaliciousAt ?? timing.firstSuspiciousAt ?? now,
+    );
   } else if (
     followup.origin === "redirect_checker" &&
     urlState != null &&
@@ -936,5 +971,49 @@ export async function pollNetcraftFollowup(
     });
   }
 
-  return { ok: true };
+  let nextDelayMs: number | undefined;
+  try {
+    const appealSubmittedAt = await getUnresolvedNetcraftAppealSubmittedAt(
+      followup.id,
+    );
+    if (appealSubmittedAt != null) {
+      nextDelayMs = nextNetcraftAppealCheckDelayMs(appealSubmittedAt, now, 0);
+    }
+  } catch (error) {
+    console.warn(
+      `[netcraft] Could not determine appeal polling cadence for follow-up ${followup.id}: ${error}`,
+    );
+  }
+
+  return nextDelayMs != null ? { ok: true, nextDelayMs } : { ok: true };
+}
+
+/**
+ * Runs one final provider poll when a submitted appeal reaches the end of its
+ * window, then closes any still-submitted candidates as no_effect.
+ */
+export async function finalizeExpiredNetcraftFollowup(
+  followup: ReportFollowupRow,
+): Promise<void> {
+  let hasSubmittedAppeal = false;
+  try {
+    hasSubmittedAppeal =
+      (await getUnresolvedNetcraftAppealSubmittedAt(followup.id)) != null;
+  } catch (error) {
+    console.warn(
+      `[netcraft] Could not inspect expired appeal for follow-up ${followup.id}: ${error}`,
+    );
+  }
+
+  if (hasSubmittedAppeal) {
+    try {
+      await pollNetcraftFollowup(followup);
+    } catch (error) {
+      console.warn(
+        `[netcraft] Final poll for expired follow-up ${followup.id} failed: ${error}`,
+      );
+    }
+  }
+
+  await finalizeExpiredNetcraftIssues(followup.id, new Date());
 }

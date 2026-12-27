@@ -4,6 +4,7 @@ import type {
   ReportFollowupRow,
 } from "./followupHelpers.js";
 import {
+  finalizeExpiredNetcraftFollowup,
   nextNetcraftCheckDelayMs,
   pollNetcraftFollowup,
 } from "./netcraftFollowupService.js";
@@ -40,6 +41,7 @@ export interface FollowupChannelAdapter {
   ): Promise<FollowupPollResult>;
   nextDelayMs(reportedAt: Date, now: Date, consecutiveErrors: number): number;
   backfill(lookbackDays: number): Promise<number>;
+  finalizeExpired?(followup: ReportFollowupRow): Promise<void>;
 }
 
 /**
@@ -208,6 +210,7 @@ const ADAPTERS: Record<string, FollowupChannelAdapter> = {
     poll: (followup, signal) => pollNetcraftFollowup(followup, signal),
     nextDelayMs: nextNetcraftCheckDelayMs,
     backfill: backfillNetcraftFollowups,
+    finalizeExpired: finalizeExpiredNetcraftFollowup,
   },
   web_risk: {
     channel: "web_risk",
@@ -264,10 +267,16 @@ export function computeFollowupNextCheckAt(
 
   const errors = row.consecutive_errors + (result.ok ? 0 : 1);
   const adapter = getFollowupAdapter(row.channel);
-  const baseDelay =
-    adapter != null
-      ? adapter.nextDelayMs(row.reported_at, now, errors)
-      : nextNetcraftCheckDelayMs(row.reported_at, now, errors);
+  let baseDelay: number;
+  if (result.nextDelayMs != null) {
+    const backoff = errors > 0 ? 2 ** Math.min(errors, 4) : 1;
+    baseDelay = Math.min(result.nextDelayMs * backoff, 60 * 60 * 1000);
+  } else {
+    baseDelay =
+      adapter != null
+        ? adapter.nextDelayMs(row.reported_at, now, errors)
+        : nextNetcraftCheckDelayMs(row.reported_at, now, errors);
+  }
   const delay = Math.max(baseDelay, result.retryAfterMs ?? 0);
   const next = new Date(now.getTime() + delay);
   return next > row.expires_at ? row.expires_at : next;
@@ -354,7 +363,17 @@ async function updateFollowupAfterPoll(
 
 async function pollOne(followup: DueFollowupRow): Promise<void> {
   const now = new Date();
+  const adapter = getFollowupAdapter(followup.channel);
   if (now >= followup.expires_at) {
+    if (adapter?.finalizeExpired != null) {
+      try {
+        await adapter.finalizeExpired(followup);
+      } catch (error) {
+        console.error(
+          `Failed to finalize expired follow-up ${followup.id}: ${error}`
+        );
+      }
+    }
     await pool.query(
       `UPDATE report_followups
        SET status = 'expired', updated_at = now()
@@ -364,7 +383,6 @@ async function pollOne(followup: DueFollowupRow): Promise<void> {
     return;
   }
 
-  const adapter = getFollowupAdapter(followup.channel);
   let result: FollowupPollResult;
   try {
     if (adapter != null) {

@@ -15,17 +15,22 @@ vi.mock("../../../src/dbPool.js", () => ({
   },
 }));
 
-vi.mock("../../../src/services/followups/netcraftIssueService.js", async (importOriginal) => {
-  const actual = await importOriginal<
+vi.mock(
+  "../../../src/services/followups/netcraftIssueService.js",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
     typeof import("../../../src/services/followups/netcraftIssueService.js")
   >();
   return {
     ...actual,
-    submitNetcraftIssue: (...args: unknown[]) => mockSubmitNetcraftIssue(...args),
+      submitNetcraftIssue: (...args: unknown[]) =>
+        mockSubmitNetcraftIssue(...args),
     rejectNetcraftIssueCandidate: (...args: unknown[]) =>
       mockRejectNetcraftIssueCandidate(...args),
   };
-});
+  },
+);
 
 import {
   buildAdditionalInfo,
@@ -105,7 +110,7 @@ describe("classifyNetcraftIssueEligibility", () => {
         decision_model_target_probability: 0.9992,
         decision_model_action: "rescue",
         decision_model_applied: true,
-      })
+      }),
     );
     expect(result).toEqual({
       eligible: true,
@@ -122,7 +127,7 @@ describe("classifyNetcraftIssueEligibility", () => {
         decision_model_target_probability: 0.95,
         decision_model_action: "rescue",
         decision_model_applied: true,
-      })
+      }),
     );
     expect(result).toEqual({
       eligible: true,
@@ -134,11 +139,11 @@ describe("classifyNetcraftIssueEligibility", () => {
   it("rejects candidates without a stored screenshot", () => {
     expect(
       classifyNetcraftIssueEligibility(baseGateRow({ screenshot_path: null }))
-        .eligible
+        .eligible,
     ).toBe(false);
     expect(
       classifyNetcraftIssueEligibility(baseGateRow({ screenshot_path: "   " }))
-        .eligible
+        .eligible,
     ).toBe(false);
   });
 
@@ -148,7 +153,7 @@ describe("classifyNetcraftIssueEligibility", () => {
         confidence_score: 0.62,
         decision_model_action: "rescue",
         decision_model_applied: false,
-      })
+      }),
     );
     expect(result.eligible).toBe(false);
     expect(result.reasonSuffix).toBeNull();
@@ -156,30 +161,31 @@ describe("classifyNetcraftIssueEligibility", () => {
 
   it("rejects non-scams, vetoes, affiliate suppressions, and low Drex scores", () => {
     expect(
-      classifyNetcraftIssueEligibility(baseGateRow({ is_scam: false })).eligible
+      classifyNetcraftIssueEligibility(baseGateRow({ is_scam: false }))
+        .eligible,
     ).toBe(false);
     expect(
       classifyNetcraftIssueEligibility(
-        baseGateRow({ decision_model_action: "veto" })
-      ).eligible
+        baseGateRow({ decision_model_action: "veto" }),
+      ).eligible,
     ).toBe(false);
     expect(
       classifyNetcraftIssueEligibility(
-        baseGateRow({ decision_model_action: "affiliate_suppression" })
-      ).eligible
+        baseGateRow({ decision_model_action: "affiliate_suppression" }),
+      ).eligible,
     ).toBe(false);
     expect(
       classifyNetcraftIssueEligibility(
-        baseGateRow({ decision_model_affiliate_is_scareware: true })
-      ).eligible
+        baseGateRow({ decision_model_affiliate_is_scareware: true }),
+      ).eligible,
     ).toBe(false);
     expect(
       classifyNetcraftIssueEligibility(
         baseGateRow({
           decision_model_is_target: false,
           decision_model_target_probability: 0.39,
-        })
-      ).eligible
+        }),
+      ).eligible,
     ).toBe(false);
   });
 });
@@ -199,20 +205,22 @@ describe("buildAdditionalInfo", () => {
     });
 
     expect(text).toContain(
-      "Misclassification report from a tech support scam hunter investigation."
+      "Misclassification report from a tech support scam hunter investigation.",
     );
     expect(text).toContain(
-      "Note: This page is a tech support scam. These pages sometimes use cloaking (IP/browser/referer filtering) or require user interaction (such as clicking a fake consent or age-gate overlay) before showing the full scam alert, so automated scanners may see a benign, decoy, or incomplete page."
+      "Note: This page is a tech support scam. These pages sometimes use cloaking (IP/browser/referer filtering) or require user interaction (such as clicking a fake consent or age-gate overlay) before showing the full scam alert, so automated scanners may see a benign, decoy, or incomplete page.",
     );
     expect(text).toContain("Observed browser signals: keyboard lock.");
     expect(text).toContain(
-      "A screenshot captured live at report time is attached as evidence."
+      "A screenshot captured live at report time is attached as evidence.",
     );
     expect(text).toContain("URLScan: https://urlscan.io/result/u1/");
     expect(text).toContain(
-      "Cloudflare Radar: https://radar.cloudflare.com/scan/c1"
+      "Cloudflare Radar: https://radar.cloudflare.com/scan/c1",
     );
-    expect(text).not.toMatch(/Our classifier|Decision model|affiliate probability/i);
+    expect(text).not.toMatch(
+      /Our classifier|Decision model|affiliate probability/i,
+    );
   });
 
   it("omits optional links and screenshot sentence when unavailable", () => {
@@ -242,7 +250,7 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
 
   it("exposes id and action options without limit", () => {
     const optionNames = (reportIssueReviewCommand.command.options ?? []).map(
-      (o) => o.name
+      (o) => o.name,
     );
     expect(optionNames).toEqual(["id", "action"]);
     expect(isNetcraftIssueButton("netcraft_issue:approve:292")).toBe(true);
@@ -270,26 +278,87 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
     expect(firstSql).toMatch(/ORDER BY c\.created_at DESC,\s*c\.id DESC/);
 
     const reply = editReply.mock.calls[0][0] as {
-      embeds: Array<{ toJSON: () => { title?: string; footer?: { text: string } } }>;
-      components: Array<{ toJSON: () => { components: Array<{ custom_id: string }> } }>;
+      embeds: Array<{
+        toJSON: () => { title?: string; footer?: { text: string } };
+      }>;
+      components: Array<{
+        toJSON: () => { components: Array<{ custom_id: string }> };
+      }>;
     };
     expect(reply.embeds).toHaveLength(1);
     expect(reply.embeds[0].toJSON().title).toContain("#292");
     expect(reply.embeds[0].toJSON().footer?.text).toBe("Pending: 1 of 2");
     const evidence = (
-      reply.embeds[0].toJSON() as { fields?: Array<{ name: string; value: string }> }
+      reply.embeds[0].toJSON() as {
+        fields?: Array<{ name: string; value: string }>;
+      }
     ).fields?.find((field) => field.name === "Evidence")?.value;
     expect(evidence).toContain("Basis: visual decision model agree");
     expect(evidence).toContain("Decision model: 99.9% target · agree");
     expect(evidence).toContain("Classifier: scam (99.0% confident)");
     expect(reply.components).toHaveLength(1);
     expect(
-      reply.components[0].toJSON().components.map((c) => c.custom_id)
+      reply.components[0].toJSON().components.map((c) => c.custom_id),
     ).toEqual([
       "netcraft_issue:approve:292",
       "netcraft_issue:reject:292",
       "netcraft_issue:skip:292",
     ]);
+  });
+
+  it("shows a rescue basis and appeal lifecycle timestamps when inspecting a candidate", async () => {
+    const submittedAt = new Date("2026-12-18T12:05:00Z");
+    const resolvedAt = new Date("2026-12-18T13:00:00Z");
+    const row = makeCandidateRow(293, {
+      status: "resolved",
+      reason: "netcraft_no_threats_drex_rescue",
+      submitted_at: submittedAt,
+      resolved_at: resolvedAt,
+      evidence: {
+        classifier: { is_scam: false, confidence: 0.99 },
+        decision_model: {
+          target_probability: 0.98,
+          action: "rescue",
+          applied: true,
+        },
+        signals: { keyboard_lock: true },
+        netcraft: { url_state: "no threats" },
+      },
+    });
+    mockQuery
+      .mockResolvedValueOnce({ rows: [row] })
+      .mockResolvedValueOnce({ rows: [] });
+
+    const editReply = vi.fn().mockResolvedValue(undefined);
+    const interaction = {
+      deferReply: vi.fn().mockResolvedValue(undefined),
+      editReply,
+      options: {
+        getInteger: vi.fn().mockReturnValue(293),
+        getString: vi.fn().mockReturnValue(null),
+      },
+    } as unknown as ChatInputCommandInteraction;
+
+    await reportIssueReviewCommand.execute(interaction);
+
+    const reply = editReply.mock.calls[0][0] as {
+      embeds: Array<{
+        toJSON: () => {
+          fields?: Array<{ name: string; value: string }>;
+          footer?: { text: string };
+        };
+      }>;
+    };
+    const evidence = reply.embeds[0]
+      .toJSON()
+      .fields?.find((field) => field.name === "Evidence")?.value;
+    expect(evidence).toContain("Status: `resolved`");
+    expect(evidence).toContain("Basis: visual decision model rescue");
+    expect(evidence).toContain("Decision model: 98.0% target · rescue");
+    expect(evidence).toContain("Classifier: non-scam (99.0% confident)");
+    expect(evidence).toContain("Appeal submitted:");
+    expect(evidence).toContain("Resolved:");
+    expect(reply.embeds[0].toJSON().footer?.text).toBe("Status: resolved");
   });
 
   it("denies button clicks without ManageGuild permission", async () => {
@@ -304,10 +373,10 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
     await handleNetcraftIssueButton(interaction);
 
     expect(interaction.memberPermissions?.has).toHaveBeenCalledWith(
-      PermissionFlagsBits.ManageGuild
+      PermissionFlagsBits.ManageGuild,
     );
     expect(reply).toHaveBeenCalledWith(
-      expect.objectContaining({ flags: "Ephemeral" })
+      expect.objectContaining({ flags: "Ephemeral" }),
     );
     expect(interaction.deferUpdate).not.toHaveBeenCalled();
   });
@@ -333,7 +402,9 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
     const reply = editReply.mock.calls[0][0] as {
       content: string;
       attachments: unknown[];
-      embeds: Array<{ toJSON: () => { title?: string; footer?: { text: string } } }>;
+      embeds: Array<{
+        toJSON: () => { title?: string; footer?: { text: string } };
+      }>;
     };
     expect(reply.content).toContain("Rejected #292");
     expect(reply.attachments).toEqual([]);
@@ -360,7 +431,9 @@ describe("reportIssueReviewCommand 1-card queue and buttons", () => {
     expect(mockRejectNetcraftIssueCandidate).not.toHaveBeenCalled();
     const reply = editReply.mock.calls[0][0] as {
       content: string;
-      embeds: Array<{ toJSON: () => { title?: string; footer?: { text: string } } }>;
+      embeds: Array<{
+        toJSON: () => { title?: string; footer?: { text: string } };
+      }>;
     };
     expect(reply.content).toContain("Skipped #291");
     expect(reply.embeds[0].toJSON().title).toContain("#292");

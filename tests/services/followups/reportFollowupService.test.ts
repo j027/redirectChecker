@@ -115,6 +115,21 @@ describe("reportFollowupService registry and status transitions", () => {
     expect((updateCall?.[1] as unknown[])[2]).toBe("active");
   });
 
+  it("uses an appeal-aware next delay and applies error backoff", () => {
+    const now = new Date("2026-12-09T12:00:00Z");
+    const row = {
+      channel: "netcraft",
+      reported_at: new Date("2026-12-01T00:00:00Z"),
+      expires_at: new Date("2026-12-10T00:00:00Z"),
+      consecutive_errors: 1,
+    };
+    const next = computeFollowupNextCheckAt(row, now, {
+      ok: false,
+      nextDelayMs: 5 * 60_000,
+    });
+    expect(next.getTime() - now.getTime()).toBe(20 * 60_000);
+  });
+
   it("clamps deferred retryAfterMs to expires_at", () => {
     const now = new Date("2026-12-09T23:59:30Z");
     const expiresAt = new Date("2026-12-10T00:00:00Z");

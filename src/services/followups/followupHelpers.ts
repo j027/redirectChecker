@@ -25,6 +25,8 @@ export interface FollowupPollResult {
   notFound?: boolean;
   fatal?: boolean;
   retryAfterMs?: number;
+  /** Channel-specific base cadence overriding the adapter's normal schedule. */
+  nextDelayMs?: number;
   error?: string;
 }
 

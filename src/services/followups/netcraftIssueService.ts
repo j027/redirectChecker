@@ -8,8 +8,10 @@ import {
   NETCRAFT_SCREENSHOT_MAX_BYTES,
 } from "../reporting/netcraftReportPayload.js";
 
-const NETCRAFT_ISSUE_URL =
-  "https://report.netcraft.com/api/v3/submission";
+const NETCRAFT_ISSUE_URL = "https://report.netcraft.com/api/v3/submission";
+
+export const NETCRAFT_APPEAL_WINDOW_DAYS = 7;
+export const NETCRAFT_APPEAL_FIRST_CHECK_DELAY_MINUTES = 1;
 
 interface IssueGateRow {
   redirect_destination_id: number | null;
@@ -67,7 +69,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function buildEvidenceLinks(
   submissionUuid: string,
-  metadata: Record<string, unknown>
+  metadata: Record<string, unknown>,
 ): Record<string, string> {
   const links: Record<string, string> = {
     submission: `https://report.netcraft.com/submission/${submissionUuid}`,
@@ -108,7 +110,9 @@ export function buildAdditionalInfo(params: {
     lines.push(`Cloudflare Radar: ${params.links.cloudflare}`);
   }
   if (params.screenshotAvailable) {
-    lines.push("A screenshot captured live at report time is attached as evidence.");
+    lines.push(
+      "A screenshot captured live at report time is attached as evidence.",
+    );
   }
   lines.push(`Netcraft submission: ${params.links.submission}`);
 
@@ -136,7 +140,7 @@ export function classifyNetcraftIssueEligibility(
     | "decision_model_action"
     | "decision_model_applied"
     | "screenshot_path"
-  >
+  >,
 ): NetcraftIssueEligibility {
   const activeSignals = [
     row.signal_fullscreen === true ? "fullscreen" : null,
@@ -184,27 +188,41 @@ export function classifyNetcraftIssueEligibility(
 async function recordIssueEvent(params: {
   followupId: number;
   eventType: string;
+  fromValue?: string | null;
   toValue: string;
+  occurredAt?: Date | null;
   details?: Record<string, unknown>;
 }): Promise<void> {
   try {
+    const now = new Date();
     await pool.query(
       `INSERT INTO report_followup_events
          (followup_id, channel, event_type, from_value, to_value,
-          observed_at, dedupe_key, details)
-       VALUES ($1, 'netcraft', $2, NULL, $3, now(), $4, $5)
+          occurred_at, observed_at, dedupe_key, details)
+       VALUES ($1, 'netcraft', $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (followup_id, dedupe_key) DO NOTHING`,
       [
         params.followupId,
         params.eventType,
+        params.fromValue ?? null,
         params.toValue,
+        params.occurredAt ?? null,
+        now,
         `${params.eventType}:${params.toValue}`,
         JSON.stringify(params.details ?? {}),
-      ]
+      ],
     );
   } catch (error) {
     console.error(`Failed to record issue event: ${error}`);
   }
+}
+
+function asDate(value: unknown): Date | null {
+  if (value == null) {
+    return null;
+  }
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 /**
@@ -256,7 +274,7 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
         AND evidence.kind = 'screenshot'
        WHERE rs.id = $1
          AND rs.redirect_destination_id IS NOT NULL`,
-      [params.reportSubmissionId]
+      [params.reportSubmissionId],
     );
 
     const row = result.rows[0];
@@ -334,13 +352,13 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
         `netcraft_${state.replace(/\s+/g, "_")}_${eligibility.reasonSuffix}`,
         JSON.stringify(evidence),
         JSON.stringify(payload),
-      ]
+      ],
     );
 
     const candidateId = inserted.rows[0]?.id;
     if (candidateId != null) {
       console.log(
-        `[netcraft-issue] candidate ${candidateId} for ${params.url}`
+        `[netcraft-issue] candidate ${candidateId} for ${params.url}`,
       );
       await recordIssueEvent({
         followupId: params.followupId,
@@ -351,33 +369,48 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
     }
   } catch (error) {
     console.error(
-      `Failed to create Netcraft issue candidate for ${params.url}: ${error}`
+      `Failed to create Netcraft issue candidate for ${params.url}: ${error}`,
     );
   }
 }
 
 export async function resolveNetcraftIssueCandidates(
   followupId: number,
-  urlState: string
+  urlState: string,
+  transitionAt: Date = new Date(),
 ): Promise<void> {
   try {
-    const result = await pool.query<{ id: number }>(
+    const result = await pool.query<{
+      id: number;
+      submitted_at: Date | string | null;
+    }>(
       `UPDATE report_issue_candidates
        SET status = 'resolved',
-           resolved_at = COALESCE(resolved_at, now()),
+           resolved_at = COALESCE(resolved_at, $3),
            updated_at = now()
        WHERE followup_id = $1
          AND status IN ('candidate', 'submitted')
-       RETURNING id`,
-      [followupId]
+       RETURNING id, submitted_at`,
+      [followupId, urlState, transitionAt],
     );
 
     for (const row of result.rows) {
+      const appealSubmittedAt = asDate(row.submitted_at);
+      const occurredAt = asDate(transitionAt) ?? new Date();
       await recordIssueEvent({
         followupId,
         eventType: "issue_resolved",
+        fromValue: appealSubmittedAt != null ? "submitted" : "candidate",
         toValue: String(row.id),
-        details: { url_state: urlState },
+        occurredAt,
+        details: {
+          url_state: urlState,
+          transition_at: occurredAt.toISOString(),
+          appeal_submitted_at: appealSubmittedAt?.toISOString() ?? null,
+          after_appeal:
+            appealSubmittedAt != null &&
+            occurredAt.getTime() >= appealSubmittedAt.getTime(),
+        },
       });
     }
   } catch (error) {
@@ -385,12 +418,71 @@ export async function resolveNetcraftIssueCandidates(
   }
 }
 
-async function loadCandidate(
-  candidateId: number
-): Promise<(NetcraftIssueCandidate & {
+export async function getUnresolvedNetcraftAppealSubmittedAt(
+  followupId: number,
+): Promise<Date | null> {
+  const result = await pool.query<{ submitted_at: Date | string | null }>(
+    `SELECT MIN(submitted_at) AS submitted_at
+     FROM report_issue_candidates
+     WHERE followup_id = $1
+       AND status = 'submitted'
+       AND submitted_at IS NOT NULL`,
+    [followupId],
+  );
+  return asDate(result.rows[0]?.submitted_at);
+}
+
+/**
+ * Closes submitted appeals whose window elapsed without an observed URL-state
+ * transition. Pending candidates that were never sent remain untouched.
+ */
+export async function finalizeExpiredNetcraftIssues(
+  followupId: number,
+  closedAt: Date = new Date(),
+): Promise<number> {
+  try {
+    const result = await pool.query<{
+      id: number;
+      submitted_at: Date | string | null;
+    }>(
+      `UPDATE report_issue_candidates
+       SET status = 'no_effect',
+           resolved_at = COALESCE(resolved_at, $2),
+           updated_at = now()
+       WHERE followup_id = $1
+         AND status = 'submitted'
+       RETURNING id, submitted_at`,
+      [followupId, closedAt],
+    );
+
+    for (const row of result.rows) {
+      const appealSubmittedAt = asDate(row.submitted_at);
+      await recordIssueEvent({
+        followupId,
+        eventType: "issue_no_effect",
+        fromValue: "submitted",
+        toValue: String(row.id),
+        occurredAt: closedAt,
+        details: {
+          appeal_submitted_at: appealSubmittedAt?.toISOString() ?? null,
+          window_closed_at: closedAt.toISOString(),
+        },
+      });
+    }
+    return result.rowCount ?? result.rows.length;
+  } catch (error) {
+    console.error(`Failed to finalize Netcraft issue candidates: ${error}`);
+    return 0;
+  }
+}
+
+async function loadCandidate(candidateId: number): Promise<
+  | (NetcraftIssueCandidate & {
   screenshot_path: string | null;
   screenshot_sha256: string | null;
-}) | null> {
+    })
+  | null
+> {
   const result = await pool.query(
     `SELECT candidate.*, evidence.path AS screenshot_path,
             evidence.sha256 AS screenshot_sha256
@@ -400,7 +492,7 @@ async function loadCandidate(
       AND evidence.kind = 'screenshot'
      WHERE candidate.id = $1
        AND candidate.channel = 'netcraft'`,
-    [candidateId]
+    [candidateId],
   );
 
   const row = result.rows[0];
@@ -417,7 +509,7 @@ async function loadCandidate(
 }
 
 export async function submitNetcraftIssue(
-  candidateId: number
+  candidateId: number,
 ): Promise<SubmitIssueResult> {
   const candidate = await loadCandidate(candidateId);
   if (candidate == null) {
@@ -446,12 +538,12 @@ export async function submitNetcraftIssue(
   if (candidate.screenshot_path != null) {
     try {
       const evidenceRoot = path.join(process.cwd(), "data", "evidence");
-      const absolutePath = path.resolve(process.cwd(), candidate.screenshot_path);
+      const absolutePath = path.resolve(
+        process.cwd(),
+        candidate.screenshot_path,
+      );
       const relativeToRoot = path.relative(evidenceRoot, absolutePath);
-      if (
-        relativeToRoot.startsWith("..") ||
-        path.isAbsolute(relativeToRoot)
-      ) {
+      if (relativeToRoot.startsWith("..") || path.isAbsolute(relativeToRoot)) {
         throw new Error("evidence path escaped the evidence directory");
       }
       const stats = await fs.stat(absolutePath);
@@ -464,7 +556,7 @@ export async function submitNetcraftIssue(
       }
     } catch (error) {
       console.error(
-        `Could not attach screenshot to issue candidate ${candidateId}: ${error}`
+        `Could not attach screenshot to issue candidate ${candidateId}: ${error}`,
       );
     }
   }
@@ -477,8 +569,11 @@ export async function submitNetcraftIssue(
     return { ok: false, status: 0, message: "Failed to get user agent" };
   }
 
+  let response: Awaited<ReturnType<typeof fetch>>;
+  let text: string;
+  let parsed: Record<string, unknown> = {};
   try {
-    const response = await fetch(
+    response = await fetch(
       `${NETCRAFT_ISSUE_URL}/${candidate.submission_uuid}/report_issue`,
       {
         method: "POST",
@@ -489,50 +584,14 @@ export async function submitNetcraftIssue(
         },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(30_000),
-      }
+      },
     );
-
-    const text = (await response.text()).slice(0, 4000);
-    let parsed: Record<string, unknown> = {};
+    text = (await response.text()).slice(0, 4000);
     try {
       parsed = JSON.parse(text) as Record<string, unknown>;
     } catch {
       parsed = { body: text };
     }
-
-    const responseJson = {
-      status: response.status,
-      ...parsed,
-    };
-
-    await pool.query(
-      `UPDATE report_issue_candidates
-       SET status = $2,
-           response = $3,
-           submitted_at = now(),
-           updated_at = now()
-       WHERE id = $1`,
-      [
-        candidateId,
-        response.ok ? "submitted" : "failed",
-        JSON.stringify(responseJson),
-      ]
-    );
-
-    await recordIssueEvent({
-      followupId: candidate.followup_id,
-      eventType: response.ok ? "issue_submitted" : "issue_failed",
-      toValue: String(candidateId),
-      details: responseJson,
-    });
-
-    return {
-      ok: response.ok,
-      status: response.status,
-      message: response.ok
-        ? "Issue submitted"
-        : `Issue submission failed (${response.status})`,
-    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await pool.query(
@@ -541,14 +600,119 @@ export async function submitNetcraftIssue(
            response = $2,
            updated_at = now()
        WHERE id = $1`,
-      [candidateId, JSON.stringify({ error: message })]
+      [candidateId, JSON.stringify({ error: message })],
     );
     return { ok: false, status: 0, message };
   }
+
+  const responseJson = {
+    status: response.status,
+    ...parsed,
+  };
+
+  const candidateStatus = response.ok ? "submitted" : "failed";
+  const client = await pool.connect();
+  let followupTransition: Record<string, unknown> | null = null;
+  try {
+    await client.query("BEGIN");
+    const updatedCandidate = await client.query<{ followup_id: number }>(
+      `UPDATE report_issue_candidates
+       SET status = $2,
+           response = $3,
+           submitted_at = CASE WHEN $4 THEN now() ELSE submitted_at END,
+           updated_at = now()
+       WHERE id = $1
+       RETURNING followup_id`,
+      [candidateId, candidateStatus, JSON.stringify(responseJson), response.ok],
+    );
+    const followupId = Number(
+      updatedCandidate.rows[0]?.followup_id ?? candidate.followup_id,
+    );
+
+    if (response.ok) {
+      const before = await client.query<{ status: string }>(
+        `SELECT status
+         FROM report_followups
+         WHERE id = $1
+         FOR UPDATE`,
+        [followupId],
+      );
+      const after = await client.query<{
+        status: string;
+        expires_at: Date | string | null;
+        next_check_at: Date | string | null;
+      }>(
+        `UPDATE report_followups
+         SET status = CASE
+               WHEN status = 'expired' THEN 'active'
+               ELSE status
+             END,
+             expires_at = CASE
+               WHEN status IN ('active', 'expired')
+                 THEN GREATEST(
+                   expires_at,
+                   now() + make_interval(days => $2::int)
+                 )
+               ELSE expires_at
+             END,
+             next_check_at = CASE
+               WHEN status = 'expired'
+                 THEN now() + make_interval(mins => $3::int)
+               WHEN status = 'active'
+                 THEN LEAST(
+                   next_check_at,
+                   now() + make_interval(mins => $3::int)
+                 )
+               ELSE next_check_at
+             END,
+             updated_at = now()
+         WHERE id = $1
+         RETURNING status, expires_at, next_check_at`,
+        [
+          followupId,
+          NETCRAFT_APPEAL_WINDOW_DAYS,
+          NETCRAFT_APPEAL_FIRST_CHECK_DELAY_MINUTES,
+        ],
+      );
+      const next = after.rows[0];
+      followupTransition = {
+        status_before: before.rows[0]?.status ?? null,
+        status_after: next?.status ?? null,
+        expires_at: asDate(next?.expires_at)?.toISOString() ?? null,
+        next_check_at: asDate(next?.next_check_at)?.toISOString() ?? null,
+      };
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  await recordIssueEvent({
+    followupId: candidate.followup_id,
+    eventType: response.ok ? "issue_submitted" : "issue_failed",
+    toValue: String(candidateId),
+    details: {
+      ...responseJson,
+      ...(followupTransition != null
+        ? { appeal_followup: followupTransition }
+        : {}),
+    },
+  });
+
+  return {
+    ok: response.ok,
+    status: response.status,
+    message: response.ok
+      ? "Issue submitted"
+      : `Issue submission failed (${response.status})`,
+  };
 }
 
 export async function rejectNetcraftIssueCandidate(
-  candidateId: number
+  candidateId: number,
 ): Promise<boolean> {
   const result = await pool.query(
     `UPDATE report_issue_candidates
@@ -558,7 +722,7 @@ export async function rejectNetcraftIssueCandidate(
        AND channel = 'netcraft'
        AND status = 'candidate'
      RETURNING id`,
-    [candidateId]
+    [candidateId],
   );
   return (result.rowCount ?? 0) > 0;
 }

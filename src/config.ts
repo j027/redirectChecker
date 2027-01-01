@@ -210,6 +210,95 @@ export interface DecisionModelConfig {
   maxImageSide?: number;
 }
 
+export interface NetcraftIssueReviewConfig {
+  /** Enable automatic in-process second-pass decision-model review of Netcraft appeal candidates. Defaults to true when openRouterApiKey is configured. */
+  enabled?: boolean;
+  /** Ordered OpenRouter vision decision models used for second-pass review (candidates whose original classifying model/family matches are skipped automatically). */
+  models?: string[];
+  /** Auto-submit when analyst_verifiable_scam >= submitThreshold, affiliate < maxAffiliateForSubmit, and choice === 'tech_support_scam'. Default: 0.90. */
+  submitThreshold?: number;
+  /** Auto-reject when analyst_verifiable_scam <= rejectThreshold. Default: 0.20. */
+  rejectThreshold?: number;
+  /** Maximum affiliate probability allowed for auto-submit. Default: 0.30. */
+  maxAffiliateForSubmit?: number;
+  /** Affiliate probability at or above which candidate is auto-rejected as [affiliate_scareware]. Default: 0.70. */
+  affiliateRejectThreshold?: number;
+  /** Max candidates reviewed per scheduler sweep. Default: 10. */
+  batchLimit?: number;
+  /** Delay in ms between Netcraft report_issue API submissions. Default: 1500. */
+  submitDelayMs?: number;
+  /** Per-request OpenRouter timeout in ms. Default: 20000. */
+  timeoutMs?: number;
+}
+
+export interface ResolvedNetcraftIssueReviewConfig {
+  enabled: boolean;
+  models: string[];
+  submitThreshold: number;
+  rejectThreshold: number;
+  maxAffiliateForSubmit: number;
+  affiliateRejectThreshold: number;
+  batchLimit: number;
+  submitDelayMs: number;
+  timeoutMs: number;
+}
+
+export const DEFAULT_NETCRAFT_ISSUE_REVIEW_MODELS = [
+  "~google/gemini-decision-latest",
+  "baseten/mammoth-1",
+  "~typesafe/jev-latest",
+  "~perplexity/guardian-decider-latest",
+] as const;
+
+export const DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG: ResolvedNetcraftIssueReviewConfig =
+  {
+    enabled: true,
+    models: [...DEFAULT_NETCRAFT_ISSUE_REVIEW_MODELS],
+    submitThreshold: 0.9,
+    rejectThreshold: 0.2,
+    maxAffiliateForSubmit: 0.3,
+    affiliateRejectThreshold: 0.7,
+    batchLimit: 10,
+    submitDelayMs: 1500,
+    timeoutMs: 20_000,
+  };
+
+export function resolveNetcraftIssueReviewConfig(
+  cfg?: NetcraftIssueReviewConfig
+): ResolvedNetcraftIssueReviewConfig {
+  const models = Array.isArray(cfg?.models)
+    ? cfg.models
+        .map((m) => (typeof m === "string" ? m.trim() : ""))
+        .filter(Boolean)
+    : [];
+  return {
+    enabled: cfg?.enabled ?? DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.enabled,
+    models:
+      models.length > 0
+        ? models
+        : [...DEFAULT_NETCRAFT_ISSUE_REVIEW_MODELS],
+    submitThreshold:
+      cfg?.submitThreshold ??
+      DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.submitThreshold,
+    rejectThreshold:
+      cfg?.rejectThreshold ??
+      DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.rejectThreshold,
+    maxAffiliateForSubmit:
+      cfg?.maxAffiliateForSubmit ??
+      DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.maxAffiliateForSubmit,
+    affiliateRejectThreshold:
+      cfg?.affiliateRejectThreshold ??
+      DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.affiliateRejectThreshold,
+    batchLimit:
+      cfg?.batchLimit ?? DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.batchLimit,
+    submitDelayMs:
+      cfg?.submitDelayMs ??
+      DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.submitDelayMs,
+    timeoutMs:
+      cfg?.timeoutMs ?? DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.timeoutMs,
+  };
+}
+
 export interface PhoneExtractionConfig {
   /** Whether OpenRouter vision fallback runs when URL + DOM extraction find 0 numbers. Defaults to true. */
   visionFallbackEnabled?: boolean;
@@ -382,6 +471,8 @@ export type Config = {
   openRouterApiKey?: string;
   /** Optional advisory decision-model settings. */
   decisionModel?: DecisionModelConfig;
+  /** Optional in-process second-pass decision-model auto-review for Netcraft issue appeals. */
+  netcraftIssueReview?: NetcraftIssueReviewConfig;
   /** Optional scam phone number extraction / OpenRouter vision fallback settings. */
   phoneExtraction?: PhoneExtractionConfig;
   /** Optional DOM sibling-domain harvesting and throttled verification settings. */
@@ -585,7 +676,106 @@ export async function readConfig(): Promise<Config> {
     validateChromeUnsafeSiteReportConfig(config.chromeUnsafeSiteReport);
   }
 
+  if (config.netcraftIssueReview !== undefined) {
+    validateNetcraftIssueReviewConfig(config.netcraftIssueReview);
+  }
+
   return config;
+}
+
+export function validateNetcraftIssueReviewConfig(value: unknown): void {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("config.json netcraftIssueReview must be an object.");
+  }
+
+  const obj = value as Record<string, unknown>;
+  if (obj.enabled !== undefined && typeof obj.enabled !== "boolean") {
+    throw new Error(
+      "config.json netcraftIssueReview.enabled must be a boolean."
+    );
+  }
+  if (obj.models !== undefined) {
+    if (
+      !Array.isArray(obj.models) ||
+      obj.models.length === 0 ||
+      !obj.models.every((m) => typeof m === "string" && m.trim() !== "")
+    ) {
+      throw new Error(
+        "config.json netcraftIssueReview.models must be a non-empty array of model strings."
+      );
+    }
+  }
+
+  const checkUnitProb = (field: string, fallback: number): number => {
+    const raw = obj[field] ?? fallback;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+      throw new Error(
+        `config.json netcraftIssueReview.${field} must be a number between 0 and 1.`
+      );
+    }
+    return raw;
+  };
+
+  const submitThreshold = checkUnitProb(
+    "submitThreshold",
+    DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.submitThreshold
+  );
+  const rejectThreshold = checkUnitProb(
+    "rejectThreshold",
+    DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.rejectThreshold
+  );
+  if (rejectThreshold >= submitThreshold) {
+    throw new Error(
+      "config.json netcraftIssueReview.rejectThreshold must be less than submitThreshold."
+    );
+  }
+
+  const maxAffiliateForSubmit = checkUnitProb(
+    "maxAffiliateForSubmit",
+    DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.maxAffiliateForSubmit
+  );
+  const affiliateRejectThreshold = checkUnitProb(
+    "affiliateRejectThreshold",
+    DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG.affiliateRejectThreshold
+  );
+  if (maxAffiliateForSubmit > affiliateRejectThreshold) {
+    throw new Error(
+      "config.json netcraftIssueReview.maxAffiliateForSubmit must be <= affiliateRejectThreshold."
+    );
+  }
+
+  if (
+    obj.batchLimit !== undefined &&
+    (!Number.isInteger(obj.batchLimit) ||
+      (obj.batchLimit as number) < 1 ||
+      (obj.batchLimit as number) > 50)
+  ) {
+    throw new Error(
+      "config.json netcraftIssueReview.batchLimit must be an integer between 1 and 50."
+    );
+  }
+  if (
+    obj.submitDelayMs !== undefined &&
+    (typeof obj.submitDelayMs !== "number" ||
+      !Number.isFinite(obj.submitDelayMs) ||
+      obj.submitDelayMs < 0 ||
+      obj.submitDelayMs > 60_000)
+  ) {
+    throw new Error(
+      "config.json netcraftIssueReview.submitDelayMs must be a number between 0 and 60000."
+    );
+  }
+  if (
+    obj.timeoutMs !== undefined &&
+    (typeof obj.timeoutMs !== "number" ||
+      !Number.isFinite(obj.timeoutMs) ||
+      obj.timeoutMs < 1000 ||
+      obj.timeoutMs > 120_000)
+  ) {
+    throw new Error(
+      "config.json netcraftIssueReview.timeoutMs must be a number between 1000 and 120000."
+    );
+  }
 }
 
 export function validateChromeUnsafeSiteReportConfig(value: unknown): void {

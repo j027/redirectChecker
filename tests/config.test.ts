@@ -1,17 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_CHROME_UNSAFE_SITE_REPORT_CONFIG,
+  DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG,
+  DEFAULT_NETCRAFT_ISSUE_REVIEW_MODELS,
   DEFAULT_SIBLING_DISCOVERY_CONFIG,
   DEFAULT_TYPOSQUAT_CONFIG,
   DEFAULT_WEBPUSH_CONFIG,
   HUNTER_NAMES,
   isHunterEnabled,
   resolveChromeUnsafeSiteReportConfig,
+  resolveNetcraftIssueReviewConfig,
   resolveSiblingDiscoveryConfig,
   resolveTyposquatConfig,
   resolveWebPushConfig,
   validateChromeUnsafeSiteReportConfig,
   validateDecisionModelConfig,
+  validateNetcraftIssueReviewConfig,
   validateTyposquatConfig,
   validateWebPushConfig,
   type Config,
@@ -265,5 +269,66 @@ describe("siblingDiscovery config", () => {
         maxPendingQueue: 0,
       })
     ).toEqual(DEFAULT_SIBLING_DISCOVERY_CONFIG);
+  });
+});
+
+describe("netcraftIssueReview config", () => {
+  it("resolves defaults and applies overrides cleanly", () => {
+    expect(resolveNetcraftIssueReviewConfig(undefined)).toEqual(
+      DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG
+    );
+    expect(DEFAULT_NETCRAFT_ISSUE_REVIEW_MODELS).toContain(
+      "~google/gemini-decision-latest"
+    );
+    expect(DEFAULT_NETCRAFT_ISSUE_REVIEW_MODELS).toContain(
+      "~typesafe/jev-latest"
+    );
+
+    expect(
+      resolveNetcraftIssueReviewConfig({
+        enabled: false,
+        models: ["  baseten/mammoth-1  ", "~typesafe/jev-latest"],
+        submitThreshold: 0.92,
+        rejectThreshold: 0.15,
+        batchLimit: 5,
+      })
+    ).toEqual({
+      ...DEFAULT_NETCRAFT_ISSUE_REVIEW_CONFIG,
+      enabled: false,
+      models: ["baseten/mammoth-1", "~typesafe/jev-latest"],
+      submitThreshold: 0.92,
+      rejectThreshold: 0.15,
+      batchLimit: 5,
+    });
+  });
+
+  it("validates netcraftIssueReview config bounds", () => {
+    expect(() =>
+      validateNetcraftIssueReviewConfig({
+        enabled: true,
+        models: ["~google/gemini-decision-latest", "baseten/mammoth-1"],
+        submitThreshold: 0.9,
+        rejectThreshold: 0.2,
+        maxAffiliateForSubmit: 0.3,
+        affiliateRejectThreshold: 0.7,
+        batchLimit: 10,
+        submitDelayMs: 1500,
+        timeoutMs: 20_000,
+      })
+    ).not.toThrow();
+
+    expect(() => validateNetcraftIssueReviewConfig(null)).toThrow(/must be an object/);
+    expect(() => validateNetcraftIssueReviewConfig({ models: [] })).toThrow(/models/);
+    expect(() =>
+      validateNetcraftIssueReviewConfig({ submitThreshold: 0.5, rejectThreshold: 0.5 })
+    ).toThrow(/rejectThreshold/);
+    expect(() =>
+      validateNetcraftIssueReviewConfig({
+        maxAffiliateForSubmit: 0.8,
+        affiliateRejectThreshold: 0.7,
+      })
+    ).toThrow(/maxAffiliateForSubmit/);
+    expect(() => validateNetcraftIssueReviewConfig({ batchLimit: 0 })).toThrow(/batchLimit/);
+    expect(() => validateNetcraftIssueReviewConfig({ timeoutMs: 500 })).toThrow(/timeoutMs/);
   });
 });

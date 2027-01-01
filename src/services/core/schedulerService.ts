@@ -16,6 +16,7 @@ import {
   backfillAllReportFollowups,
   pollDueReportFollowups,
 } from "../followups/reportFollowupService.js";
+import { autoReviewPendingNetcraftIssues } from "../followups/netcraftIssueAutoReviewer.js";
 import { readConfig, resolveSiblingDiscoveryConfig, HUNTER_NAMES, HunterName, type HunterPacingConfig } from "../../config.js";
 import { siblingDiscoveryService } from "../takedowns/siblingDiscoveryService.js";
 import { runHuntWithTimeout } from "../../utils/huntLifecycle.js";
@@ -381,6 +382,13 @@ export function startReportFollowupMonitor(): void {
       }
 
       await pollDueReportFollowups();
+
+      const reviewSummary = await autoReviewPendingNetcraftIssues();
+      if (reviewSummary.reviewed > 0 || reviewSummary.transientErrors > 0) {
+        console.log(
+          `[netcraft-auto-review] reviewed=${reviewSummary.reviewed} submitted=${reviewSummary.submitted} rejected=${reviewSummary.rejected} manual=${reviewSummary.deferredManual} errors=${reviewSummary.transientErrors} cost=$${reviewSummary.totalCostUsd.toFixed(5)}${reviewSummary.stoppedOnRateLimit ? " [rate-limited]" : ""}`
+        );
+      }
     } catch (error) {
       console.error("[report-followup] Scheduler error:", error);
     }

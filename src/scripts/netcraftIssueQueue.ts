@@ -13,6 +13,7 @@ import {
   type NetcraftIssueCandidateStatus,
   type NetcraftIssueReviewerType,
 } from "../services/followups/netcraftIssueService.js";
+import { autoReviewPendingNetcraftIssues } from "../services/followups/netcraftIssueAutoReviewer.js";
 
 const VALID_STATUSES = new Set<string>([
   "candidate",
@@ -88,6 +89,7 @@ Commands:
   claim <id> [--reviewer agent|human]
   submit <id> [--notes "<audit note>"] [--reviewer agent|human] [--json]
   reject <id> [--notes "<reason>"] [--reviewer agent|human] [--json]
+  auto-review [--limit 10] [--dry-run] [--include-manual] [--delay-ms 1500] [--json]
   reclaim [--max-age-minutes 45] [--json]
   stats [--json]
 `);
@@ -277,6 +279,40 @@ async function runCli(argv: string[]): Promise<void> {
         );
       }
       if (!ok) process.exitCode = 1;
+      return;
+    }
+
+    case "auto-review": {
+      const limitRaw = getFlag(rest, "--limit");
+      const limit = limitRaw != null ? Number(limitRaw) : undefined;
+      const delayRaw = getFlag(rest, "--delay-ms");
+      const delayMs = delayRaw != null ? Number(delayRaw) : undefined;
+      const dryRun = hasFlag(rest, "--dry-run");
+      const includeManualDeferred = hasFlag(rest, "--include-manual");
+
+      const summary = await autoReviewPendingNetcraftIssues({
+        limit: limit != null && Number.isFinite(limit) ? limit : undefined,
+        delayMs: delayMs != null && Number.isFinite(delayMs) ? delayMs : undefined,
+        dryRun,
+        includeManualDeferred,
+      });
+
+      if (jsonOutput) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else if (!summary.enabled) {
+        console.log(
+          "Netcraft decision-model auto-review is disabled or openRouterApiKey is missing.",
+        );
+      } else {
+        console.log(
+          `Auto-review${dryRun ? " (dry-run)" : ""}: scanned=${summary.scanned} reviewed=${summary.reviewed} submitted=${summary.submitted} rejected=${summary.rejected} manual=${summary.deferredManual} errors=${summary.transientErrors} cost=$${summary.totalCostUsd.toFixed(5)}${summary.stoppedOnRateLimit ? " [stopped on HTTP 429]" : ""}`,
+        );
+        for (const item of summary.items) {
+          console.log(
+            `  #${item.id} [${item.action}]${item.model ? ` model=${item.model}` : ""}${item.notes ? ` — ${item.notes}` : ""}${item.error ? ` (error: ${item.error})` : ""}`,
+          );
+        }
+      }
       return;
     }
 

@@ -35,9 +35,12 @@ interface IssueGateRow {
   decision_model_action: string | null;
   decision_model_applied: boolean | null;
   decision_model_mode: string | null;
+  decision_model_model: string | null;
   screenshot_path: string | null;
   screenshot_sha256: string | null;
 }
+
+export const MANUAL_REVIEW_MARKER = "[needs_manual_review]";
 
 export type NetcraftIssueCandidateStatus =
   | "candidate"
@@ -77,6 +80,7 @@ export interface EnrichedNetcraftIssueCandidate extends NetcraftIssueCandidate {
   reported_at: Date | null;
   netcraft_url_state: string | null;
   discovery_source: string | null;
+  destination_decision_model: string | null;
   campaign_id: number | null;
   phones: string[];
   infra: {
@@ -341,6 +345,7 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
               rd.decision_model_action,
               rd.decision_model_applied,
               rd.decision_model_mode,
+              rd.decision_model_model,
               evidence.path AS screenshot_path,
               evidence.sha256 AS screenshot_sha256
        FROM report_submissions rs
@@ -397,6 +402,7 @@ export async function maybeCreateNetcraftIssueCandidate(params: {
         action: row.decision_model_action,
         applied: row.decision_model_applied,
         mode: row.decision_model_mode,
+        model: row.decision_model_model,
       },
       netcraft: {
         url_state: params.netcraftUrlState,
@@ -602,6 +608,10 @@ function hydrateEnrichedCandidate(
         : null,
     discovery_source:
       typeof row.discovery_source === "string" ? row.discovery_source : null,
+    destination_decision_model:
+      typeof row.destination_decision_model === "string"
+        ? row.destination_decision_model
+        : null,
     campaign_id: row.campaign_id != null ? Number(row.campaign_id) : null,
     phones,
     infra: hasInfra
@@ -626,6 +636,7 @@ const ENRICHED_CANDIDATE_SELECT = `
          followup.reported_at,
          netcraft.url_state AS netcraft_url_state,
          dest.discovery_source,
+         dest.decision_model_model AS destination_decision_model,
          fp.campaign_id,
          COALESCE(phones.phone_list, ARRAY[]::text[]) AS phones,
          infra.primary_ip,
@@ -664,15 +675,22 @@ const ENRICHED_CANDIDATE_SELECT = `
 export async function listNetcraftIssueCandidates(options?: {
   status?: NetcraftIssueCandidateStatus | "all";
   limit?: number;
+  excludeManualReviewDeferred?: boolean;
 }): Promise<EnrichedNetcraftIssueCandidate[]> {
   const status = options?.status ?? "candidate";
   const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 20)));
+  const excludeManual = options?.excludeManualReviewDeferred === true;
+
+  const manualFilterSql = excludeManual
+    ? `AND COALESCE(candidate.reviewer_notes, '') NOT LIKE '${MANUAL_REVIEW_MARKER}%'`
+    : "";
 
   const result =
     status === "all"
       ? await pool.query(
           `${ENRICHED_CANDIDATE_SELECT}
            WHERE candidate.channel = 'netcraft'
+             ${manualFilterSql}
            ORDER BY candidate.created_at DESC, candidate.id DESC
            LIMIT $1`,
           [limit],
@@ -681,6 +699,7 @@ export async function listNetcraftIssueCandidates(options?: {
           `${ENRICHED_CANDIDATE_SELECT}
            WHERE candidate.channel = 'netcraft'
              AND candidate.status = $1
+             ${manualFilterSql}
            ORDER BY candidate.created_at ASC, candidate.id ASC
            LIMIT $2`,
           [status, limit],
@@ -745,6 +764,67 @@ export async function claimNetcraftIssueCandidate(
     [candidateId, reviewerType],
   );
   return (result.rowCount ?? result.rows.length) > 0;
+}
+
+/**
+ * Releases an `in_review` claim back to `candidate` without marking it for
+ * manual deferral (used on transient API failures, rate limits, or dry runs).
+ */
+export async function releaseNetcraftIssueCandidate(
+  candidateId: number,
+): Promise<boolean> {
+  const result = await pool.query<{ id: number }>(
+    `UPDATE report_issue_candidates
+     SET status = 'candidate',
+         reviewer_type = NULL,
+         updated_at = now()
+     WHERE id = $1
+       AND channel = 'netcraft'
+       AND status = 'in_review'
+     RETURNING id`,
+    [candidateId],
+  );
+  return (result.rowCount ?? result.rows.length) > 0;
+}
+
+/**
+ * Releases a gray-zone or unreviewable candidate back to `candidate` with a
+ * leading `[needs_manual_review]` audit note so automated sweeps skip it while
+ * human reviewers in Discord `/report_issue_review` see the second-pass details.
+ */
+export async function deferNetcraftIssueToManualReview(
+  candidateId: number,
+  notes: string,
+): Promise<boolean> {
+  const trimmed = notes.trim();
+  const taggedNotes = trimmed.startsWith(MANUAL_REVIEW_MARKER)
+    ? trimmed
+    : `${MANUAL_REVIEW_MARKER} ${trimmed}`.trim();
+
+  const result = await pool.query<{ id: number; followup_id: number }>(
+    `UPDATE report_issue_candidates
+     SET status = 'candidate',
+         reviewer_type = NULL,
+         reviewer_notes = $2,
+         updated_at = now()
+     WHERE id = $1
+       AND channel = 'netcraft'
+       AND status IN ('candidate', 'in_review')
+     RETURNING id, followup_id`,
+    [candidateId, taggedNotes],
+  );
+  const row = result.rows[0];
+  if (row == null) {
+    return false;
+  }
+
+  await recordIssueEvent({
+    followupId: Number(row.followup_id),
+    eventType: "issue_deferred_manual",
+    toValue: String(candidateId),
+    details: { reviewer_notes: taggedNotes },
+  });
+  return true;
 }
 
 export async function getNetcraftIssueQueueStats(): Promise<NetcraftIssueQueueStats> {

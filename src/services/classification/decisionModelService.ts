@@ -7,6 +7,7 @@ import {
   DecisionModelConfig,
   DecisionModelMode,
   readConfig,
+  resolveNetcraftIssueReviewConfig,
 } from "../../config.js";
 import {
   assessDecisionModel,
@@ -354,11 +355,35 @@ export class DecisionModelService {
     }
 
     const settings = config.decisionModel;
-    if (!settings?.enabled) {
+    const reviewConfig = resolveNetcraftIssueReviewConfig(
+      config.netcraftIssueReview
+    );
+    const modelsToCheck: string[] = [];
+    const seen = new Set<string>();
+    const addModel = (m: string) => {
+      const trimmed = m.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        modelsToCheck.push(trimmed);
+      }
+    };
+
+    if (settings?.enabled) {
+      for (const m of this.getModelChain(settings)) {
+        addModel(m);
+      }
+    }
+    if (reviewConfig.enabled && config.openRouterApiKey) {
+      for (const m of reviewConfig.models) {
+        addModel(m);
+      }
+    }
+
+    if (modelsToCheck.length === 0) {
       return { ok: true, issues: [] };
     }
 
-    const models = this.getModelChain(settings);
+    const models = modelsToCheck;
     const issues: string[] = [];
     const verified: string[] = [];
 

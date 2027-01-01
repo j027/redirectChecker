@@ -193,11 +193,11 @@ describe("netcraftIssueService agent review workflow", () => {
     );
   });
 
-  it("includes in_review candidates when Netcraft resolves an issue", async () => {
+  it("includes in_review and netcraft_declined candidates when Netcraft resolves an issue", async () => {
     mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
     await resolveNetcraftIssueCandidates(300, "malicious");
     expect(mockPoolQuery.mock.calls[0][0]).toContain(
-      "status IN ('candidate', 'in_review', 'submitted')",
+      "status IN ('candidate', 'in_review', 'submitted', 'netcraft_declined')",
     );
   });
 
@@ -225,6 +225,7 @@ describe("netcraftIssueService agent review workflow", () => {
       inReview: 1,
       submitted: 4,
       resolved: 7,
+      netcraftDeclined: 0,
       noEffect: 0,
       rejected: 3,
       failed: 0,

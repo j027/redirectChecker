@@ -453,7 +453,11 @@ function buildCandidateLines(row: CandidateRow): string[] {
   const resolvedAt = formatReviewTimestamp(row.resolved_at);
   if (resolvedAt != null) {
     const label =
-      row.status === "no_effect" ? "Closed without effect" : "Resolved";
+      row.status === "no_effect"
+        ? "Closed without effect"
+        : row.status === "netcraft_declined"
+          ? "Declined by Netcraft"
+          : "Resolved";
     lines.push(`${label}: ${resolvedAt}`);
   }
 

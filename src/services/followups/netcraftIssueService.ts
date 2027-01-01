@@ -1,5 +1,6 @@
 import { promises as fs } from "fs";
 import path from "path";
+import { setTimeout as sleep } from "timers/promises";
 import { fetch } from "undici";
 import { readConfig } from "../../config.js";
 import pool from "../../dbPool.js";
@@ -49,9 +50,81 @@ export type NetcraftIssueCandidateStatus =
   | "rejected"
   | "failed"
   | "resolved"
-  | "no_effect";
+  | "no_effect"
+  | "netcraft_declined";
 
 export type NetcraftIssueReviewerType = "agent" | "human";
+
+export interface NetcraftIssueUrlEntry {
+  url: string;
+  url_state?: string | null;
+  type?: string | null;
+  reason?: string | null;
+  has_screenshot?: number;
+}
+
+export interface NetcraftSubmissionIssue {
+  date?: string;
+  locked?: number;
+  messages?: unknown[];
+  reason?: string;
+  resolution?: {
+    date?: string;
+    [key: string]: unknown;
+  } | null;
+  urls?: NetcraftIssueUrlEntry[];
+}
+
+export interface CompactNetcraftIssue {
+  date: string | null;
+  locked: number;
+  resolution: Record<string, unknown> | null;
+  messages: unknown[];
+  urls: NetcraftIssueUrlEntry[];
+}
+
+export interface FetchNetcraftSubmissionIssuesResult {
+  ok: boolean;
+  status: number;
+  rateLimited: boolean;
+  issues: NetcraftSubmissionIssue[];
+  error?: string;
+}
+
+export type SyncNetcraftCandidateIssueOutcome =
+  | "open"
+  | "resolved"
+  | "netcraft_declined"
+  | "not_found"
+  | "rate_limited"
+  | "error";
+
+export interface SyncNetcraftCandidateIssueResult {
+  outcome: SyncNetcraftCandidateIssueOutcome;
+  httpStatus: number;
+  resolvedAt?: Date | null;
+  urlState?: string | null;
+  error?: string;
+}
+
+export interface SyncOpenSubmittedNetcraftIssuesOptions {
+  limit?: number;
+  delayMs?: number;
+  minAgeMinutes?: number;
+  recheckMinutes?: number;
+  fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+}
+
+export interface SyncOpenSubmittedNetcraftIssuesResult {
+  checked: number;
+  stillOpen: number;
+  resolved: number;
+  declined: number;
+  notFound: number;
+  errors: number;
+  stoppedOnRateLimit: boolean;
+}
 
 export interface NetcraftIssueCandidate {
   id: number;
@@ -69,6 +142,10 @@ export interface NetcraftIssueCandidate {
   response: Record<string, unknown> | null;
   submitted_at: Date | null;
   resolved_at: Date | null;
+  netcraft_issue_checked_at: Date | null;
+  netcraft_issue_resolved_at: Date | null;
+  netcraft_issue_url_state: string | null;
+  netcraft_issue: CompactNetcraftIssue | null;
   created_at: Date;
   updated_at?: Date;
 }
@@ -107,6 +184,7 @@ export interface NetcraftIssueQueueStats {
   inReview: number;
   submitted: number;
   resolved: number;
+  netcraftDeclined: number;
   noEffect: number;
   rejected: number;
   failed: number;
@@ -471,7 +549,7 @@ export async function resolveNetcraftIssueCandidates(
            resolved_at = COALESCE(resolved_at, $2::timestamptz),
            updated_at = now()
        WHERE followup_id = $1
-         AND status IN ('candidate', 'in_review', 'submitted')
+         AND status IN ('candidate', 'in_review', 'submitted', 'netcraft_declined')
        RETURNING id, submitted_at`,
       [followupId, transitionAt],
     );
@@ -594,6 +672,16 @@ function hydrateEnrichedCandidate(
     response: row.response == null ? null : asRecord(row.response),
     submitted_at: asDate(row.submitted_at),
     resolved_at: asDate(row.resolved_at),
+    netcraft_issue_checked_at: asDate(row.netcraft_issue_checked_at),
+    netcraft_issue_resolved_at: asDate(row.netcraft_issue_resolved_at),
+    netcraft_issue_url_state:
+      typeof row.netcraft_issue_url_state === "string"
+        ? row.netcraft_issue_url_state
+        : null,
+    netcraft_issue:
+      row.netcraft_issue != null && typeof row.netcraft_issue === "object"
+        ? (row.netcraft_issue as CompactNetcraftIssue)
+        : null,
     created_at: asDate(row.created_at) ?? new Date(0),
     updated_at: asDate(row.updated_at) ?? undefined,
     screenshot_path:
@@ -839,7 +927,7 @@ export async function getNetcraftIssueQueueStats(): Promise<NetcraftIssueQueueSt
       `SELECT reviewer_type, COUNT(*)::text AS count
        FROM report_issue_candidates
        WHERE channel = 'netcraft'
-         AND status IN ('submitted', 'resolved', 'no_effect', 'rejected')
+         AND status IN ('submitted', 'resolved', 'netcraft_declined', 'no_effect', 'rejected')
        GROUP BY reviewer_type`,
     ),
   ]);
@@ -849,6 +937,7 @@ export async function getNetcraftIssueQueueStats(): Promise<NetcraftIssueQueueSt
     in_review: 0,
     submitted: 0,
     resolved: 0,
+    netcraft_declined: 0,
     no_effect: 0,
     rejected: 0,
     failed: 0,
@@ -879,6 +968,7 @@ export async function getNetcraftIssueQueueStats(): Promise<NetcraftIssueQueueSt
     inReview: counts.in_review,
     submitted: counts.submitted,
     resolved: counts.resolved,
+    netcraftDeclined: counts.netcraft_declined,
     noEffect: counts.no_effect,
     rejected: counts.rejected,
     failed: counts.failed,
@@ -1328,4 +1418,365 @@ export async function rejectNetcraftIssueCandidate(
     },
   });
   return true;
+}
+
+const POSITIVE_NETCRAFT_ISSUE_STATES = new Set(["malicious", "suspicious"]);
+
+export function buildCompactNetcraftIssue(
+  issue: NetcraftSubmissionIssue,
+): CompactNetcraftIssue {
+  return {
+    date: typeof issue.date === "string" ? issue.date : null,
+    locked: typeof issue.locked === "number" ? issue.locked : 0,
+    resolution:
+      issue.resolution != null && typeof issue.resolution === "object"
+        ? { ...issue.resolution }
+        : null,
+    messages: Array.isArray(issue.messages) ? issue.messages : [],
+    urls: Array.isArray(issue.urls)
+      ? issue.urls.map((u) => ({
+          url: u.url,
+          url_state: u.url_state ?? null,
+          type: u.type ?? null,
+          reason: u.reason ?? null,
+          ...(typeof u.has_screenshot === "number"
+            ? { has_screenshot: u.has_screenshot }
+            : {}),
+        }))
+      : [],
+  };
+}
+
+export function selectMatchingSubmissionIssue(
+  issues: NetcraftSubmissionIssue[],
+  candidateUrl: string,
+): {
+  issue: NetcraftSubmissionIssue;
+  urlEntry: NetcraftIssueUrlEntry | null;
+} | null {
+  if (!Array.isArray(issues) || issues.length === 0) {
+    return null;
+  }
+
+  // Prefer the newest issue (by issue.date DESC) that explicitly references candidateUrl
+  const sorted = [...issues].sort((a, b) =>
+    (b.date ?? "").localeCompare(a.date ?? ""),
+  );
+  for (const issue of sorted) {
+    const matchUrl = (issue.urls ?? []).find((u) => u.url === candidateUrl);
+    if (matchUrl != null) {
+      return { issue, urlEntry: matchUrl };
+    }
+  }
+
+  const latest = sorted[0];
+  return { issue: latest, urlEntry: latest.urls?.[0] ?? null };
+}
+
+export async function fetchNetcraftSubmissionIssues(
+  submissionUuid: string,
+  options?: { fetchImpl?: typeof fetch; userAgent?: string },
+): Promise<FetchNetcraftSubmissionIssuesResult> {
+  const endpoint = `${NETCRAFT_ISSUE_URL}/${submissionUuid}/issues`;
+  const fetchImpl = options?.fetchImpl ?? fetch;
+
+  let userAgent = options?.userAgent;
+  if (!userAgent) {
+    try {
+      userAgent = (await userAgentService.getUserAgent()) ?? undefined;
+    } catch {
+      userAgent = undefined;
+    }
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (userAgent) {
+      headers["User-Agent"] = userAgent;
+    }
+
+    const response = await fetchImpl(endpoint, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (response.status === 429) {
+      return {
+        ok: false,
+        status: 429,
+        rateLimited: true,
+        issues: [],
+        error: "Rate limited (HTTP 429)",
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        rateLimited: false,
+        issues: [],
+        error: `HTTP ${response.status}`,
+      };
+    }
+
+    const data = (await response.json()) as {
+      issues?: NetcraftSubmissionIssue[];
+    };
+    return {
+      ok: true,
+      status: response.status,
+      rateLimited: false,
+      issues: Array.isArray(data?.issues) ? data.issues : [],
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      rateLimited: false,
+      issues: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * Syncs one submitted appeal candidate directly against Netcraft's
+ * `GET /api/v3/submission/{uuid}/issues` endpoint, updating `status` to
+ * `resolved` (overturned) or `netcraft_declined` once Netcraft closes the issue.
+ */
+export async function syncNetcraftCandidateIssue(
+  candidateId: number,
+  options?: { fetchImpl?: typeof fetch; userAgent?: string },
+): Promise<SyncNetcraftCandidateIssueResult> {
+  const rowRes = await pool.query<{
+    id: number;
+    followup_id: number;
+    submission_uuid: string;
+    url: string;
+    status: string;
+    submitted_at: Date | string | null;
+    followup_url_state: string | null;
+    followup_credited: boolean | null;
+  }>(
+    `SELECT c.id, c.followup_id, c.submission_uuid, c.url, c.status, c.submitted_at,
+            n.url_state AS followup_url_state,
+            n.credited AS followup_credited
+     FROM report_issue_candidates c
+     LEFT JOIN netcraft_report_followups n ON n.followup_id = c.followup_id
+     WHERE c.id = $1::bigint
+       AND c.channel = 'netcraft'
+     LIMIT 1`,
+    [candidateId],
+  );
+
+  const row = rowRes.rows[0];
+  if (row == null) {
+    return { outcome: "not_found", httpStatus: 404, error: "Candidate not found" };
+  }
+
+  const fetched = await fetchNetcraftSubmissionIssues(row.submission_uuid, {
+    fetchImpl: options?.fetchImpl,
+    userAgent: options?.userAgent,
+  });
+
+  if (fetched.rateLimited) {
+    return { outcome: "rate_limited", httpStatus: 429, error: fetched.error };
+  }
+
+  if (!fetched.ok) {
+    return { outcome: "error", httpStatus: fetched.status, error: fetched.error };
+  }
+
+  const matched = selectMatchingSubmissionIssue(fetched.issues, row.url);
+  if (matched == null) {
+    await pool.query(
+      `UPDATE report_issue_candidates
+       SET netcraft_issue_checked_at = now(),
+           updated_at = now()
+       WHERE id = $1::bigint`,
+      [candidateId],
+    );
+    return { outcome: "not_found", httpStatus: fetched.status };
+  }
+
+  const compact = buildCompactNetcraftIssue(matched.issue);
+  const compactJson = JSON.stringify(compact);
+  const resolutionDate = asDate(matched.issue.resolution?.date);
+  const issueUrlState = matched.urlEntry?.url_state?.trim() || null;
+
+  if (resolutionDate == null) {
+    await pool.query(
+      `UPDATE report_issue_candidates
+       SET netcraft_issue_checked_at = now(),
+           netcraft_issue_url_state = COALESCE($2, netcraft_issue_url_state),
+           netcraft_issue = $3::jsonb,
+           updated_at = now()
+       WHERE id = $1::bigint`,
+      [candidateId, issueUrlState, compactJson],
+    );
+    return {
+      outcome: "open",
+      httpStatus: fetched.status,
+      resolvedAt: null,
+      urlState: issueUrlState,
+    };
+  }
+
+  const isOverturned =
+    (issueUrlState != null &&
+      POSITIVE_NETCRAFT_ISSUE_STATES.has(issueUrlState.toLowerCase())) ||
+    (row.followup_url_state != null &&
+      POSITIVE_NETCRAFT_ISSUE_STATES.has(row.followup_url_state.toLowerCase())) ||
+    row.followup_credited === true;
+
+  if (isOverturned) {
+    const resolvedState = issueUrlState ?? row.followup_url_state ?? "malicious";
+    await pool.query(
+      `UPDATE report_issue_candidates
+       SET status = 'resolved',
+           netcraft_issue_checked_at = now(),
+           netcraft_issue_resolved_at = $2::timestamptz,
+           netcraft_issue_url_state = $3,
+           netcraft_issue = $4::jsonb,
+           resolved_at = COALESCE(resolved_at, $2::timestamptz),
+           updated_at = now()
+       WHERE id = $1::bigint`,
+      [candidateId, resolutionDate, resolvedState, compactJson],
+    );
+
+    const appealSubmittedAt = asDate(row.submitted_at);
+    await recordIssueEvent({
+      followupId: Number(row.followup_id),
+      eventType: "issue_resolved",
+      fromValue: row.status,
+      toValue: String(candidateId),
+      occurredAt: resolutionDate,
+      details: {
+        source: "netcraft_issues_api",
+        url_state: resolvedState,
+        resolved_at: resolutionDate.toISOString(),
+        appeal_submitted_at: appealSubmittedAt?.toISOString() ?? null,
+        after_appeal:
+          appealSubmittedAt != null &&
+          resolutionDate.getTime() >= appealSubmittedAt.getTime(),
+      },
+    });
+
+    console.log(
+      `[netcraft-issue] Candidate #${candidateId} overturned via /issues (state="${resolvedState}", resolved_at=${resolutionDate.toISOString()}) for ${row.url}`,
+    );
+
+    return {
+      outcome: "resolved",
+      httpStatus: fetched.status,
+      resolvedAt: resolutionDate,
+      urlState: resolvedState,
+    };
+  }
+
+  const declinedState = issueUrlState ?? row.followup_url_state ?? null;
+  await pool.query(
+    `UPDATE report_issue_candidates
+     SET status = 'netcraft_declined',
+         netcraft_issue_checked_at = now(),
+         netcraft_issue_resolved_at = $2::timestamptz,
+         netcraft_issue_url_state = COALESCE($3, netcraft_issue_url_state),
+         netcraft_issue = $4::jsonb,
+         resolved_at = COALESCE(resolved_at, $2::timestamptz),
+         updated_at = now()
+     WHERE id = $1::bigint`,
+    [candidateId, resolutionDate, declinedState, compactJson],
+  );
+
+  await recordIssueEvent({
+    followupId: Number(row.followup_id),
+    eventType: "issue_declined",
+    fromValue: row.status,
+    toValue: String(candidateId),
+    occurredAt: resolutionDate,
+    details: {
+      source: "netcraft_issues_api",
+      url_state: declinedState,
+      resolved_at: resolutionDate.toISOString(),
+      resolution: compact.resolution,
+    },
+  });
+
+  console.log(
+    `[netcraft-issue] Candidate #${candidateId} declined by Netcraft via /issues (state="${declinedState ?? "unknown"}", resolved_at=${resolutionDate.toISOString()}) for ${row.url}`,
+  );
+
+  return {
+    outcome: "netcraft_declined",
+    httpStatus: fetched.status,
+    resolvedAt: resolutionDate,
+    urlState: declinedState,
+  };
+}
+
+export async function syncOpenSubmittedNetcraftIssues(
+  options: SyncOpenSubmittedNetcraftIssuesOptions = {},
+): Promise<SyncOpenSubmittedNetcraftIssuesResult> {
+  const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 50)));
+  const delayMs = Math.max(0, options.delayMs ?? 300);
+  const minAgeMinutes = Math.max(0, Math.trunc(options.minAgeMinutes ?? 0));
+  const recheckMinutes = Math.max(0, Math.trunc(options.recheckMinutes ?? 0));
+  const sleepImpl =
+    options.sleepImpl ?? ((ms: number) => sleep(ms).then(() => undefined));
+
+  const res = await pool.query<{ id: number }>(
+    `SELECT id
+     FROM report_issue_candidates
+     WHERE channel = 'netcraft'
+       AND status = 'submitted'
+       AND ($1::int = 0 OR submitted_at IS NULL OR submitted_at <= now() - make_interval(mins => $1::int))
+       AND ($2::int = 0 OR netcraft_issue_checked_at IS NULL OR netcraft_issue_checked_at <= now() - make_interval(mins => $2::int))
+     ORDER BY netcraft_issue_checked_at ASC NULLS FIRST, id ASC
+     LIMIT $3`,
+    [minAgeMinutes, recheckMinutes, limit],
+  );
+
+  const summary: SyncOpenSubmittedNetcraftIssuesResult = {
+    checked: 0,
+    stillOpen: 0,
+    resolved: 0,
+    declined: 0,
+    notFound: 0,
+    errors: 0,
+    stoppedOnRateLimit: false,
+  };
+
+  for (let i = 0; i < res.rows.length; i++) {
+    if (i > 0 && delayMs > 0) {
+      await sleepImpl(delayMs);
+    }
+
+    const item = await syncNetcraftCandidateIssue(Number(res.rows[i].id), {
+      fetchImpl: options.fetchImpl,
+    });
+
+    if (item.outcome === "rate_limited") {
+      summary.stoppedOnRateLimit = true;
+      break;
+    }
+
+    summary.checked++;
+    if (item.outcome === "open") {
+      summary.stillOpen++;
+    } else if (item.outcome === "resolved") {
+      summary.resolved++;
+    } else if (item.outcome === "netcraft_declined") {
+      summary.declined++;
+    } else if (item.outcome === "not_found") {
+      summary.notFound++;
+    } else {
+      summary.errors++;
+    }
+  }
+
+  return summary;
 }

@@ -17,6 +17,7 @@ import {
   pollDueReportFollowups,
 } from "../followups/reportFollowupService.js";
 import { autoReviewPendingNetcraftIssues } from "../followups/netcraftIssueAutoReviewer.js";
+import { syncOpenSubmittedNetcraftIssues } from "../followups/netcraftIssueService.js";
 import { readConfig, resolveSiblingDiscoveryConfig, HUNTER_NAMES, HunterName, type HunterPacingConfig } from "../../config.js";
 import { siblingDiscoveryService } from "../takedowns/siblingDiscoveryService.js";
 import { runHuntWithTimeout } from "../../utils/huntLifecycle.js";
@@ -364,6 +365,8 @@ export function startReportFollowupMonitor(): void {
   if (isRunning.reportFollowups) return;
   isRunning.reportFollowups = true;
   let backfilled = false;
+  let lastIssueSyncMs = 0;
+  const ISSUE_SYNC_INTERVAL_MS = 15 * 60 * 1000;
 
   async function runReportFollowupMonitor() {
     if (!isRunning.reportFollowups) return;
@@ -388,6 +391,31 @@ export function startReportFollowupMonitor(): void {
         console.log(
           `[netcraft-auto-review] reviewed=${reviewSummary.reviewed} submitted=${reviewSummary.submitted} rejected=${reviewSummary.rejected} manual=${reviewSummary.deferredManual} errors=${reviewSummary.transientErrors} cost=$${reviewSummary.totalCostUsd.toFixed(5)}${reviewSummary.stoppedOnRateLimit ? " [rate-limited]" : ""}`
         );
+      }
+
+      const nowMs = Date.now();
+      if (nowMs - lastIssueSyncMs >= ISSUE_SYNC_INTERVAL_MS) {
+        lastIssueSyncMs = nowMs;
+        try {
+          const syncSummary = await syncOpenSubmittedNetcraftIssues({
+            limit: 25,
+            delayMs: 300,
+            minAgeMinutes: 5,
+            recheckMinutes: 30,
+          });
+          if (
+            syncSummary.resolved > 0 ||
+            syncSummary.declined > 0 ||
+            syncSummary.errors > 0 ||
+            syncSummary.stoppedOnRateLimit
+          ) {
+            console.log(
+              `[netcraft-issue-sync] checked=${syncSummary.checked} open=${syncSummary.stillOpen} overturned=${syncSummary.resolved} declined=${syncSummary.declined} errors=${syncSummary.errors}${syncSummary.stoppedOnRateLimit ? " [rate-limited]" : ""}`
+            );
+          }
+        } catch (syncError) {
+          console.error("[netcraft-issue-sync] Error:", syncError);
+        }
       }
     } catch (error) {
       console.error("[report-followup] Scheduler error:", error);

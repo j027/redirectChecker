@@ -10,6 +10,7 @@ import {
   reclaimStaleNetcraftIssueClaims,
   rejectNetcraftIssueCandidate,
   submitNetcraftIssue,
+  syncOpenSubmittedNetcraftIssues,
   type NetcraftIssueCandidateStatus,
   type NetcraftIssueReviewerType,
 } from "../services/followups/netcraftIssueService.js";
@@ -22,6 +23,7 @@ const VALID_STATUSES = new Set<string>([
   "rejected",
   "failed",
   "resolved",
+  "netcraft_declined",
   "no_effect",
   "all",
 ]);
@@ -59,7 +61,7 @@ export function parseIssueQueueStatus(
   }
   if (!VALID_STATUSES.has(normalized)) {
     throw new Error(
-      `Invalid status "${raw}". Expected one of: candidate, in_review, submitted, rejected, failed, resolved, no_effect, all.`,
+      `Invalid status "${raw}". Expected one of: candidate, in_review, submitted, rejected, failed, resolved, netcraft_declined, no_effect, all.`,
     );
   }
   return normalized as NetcraftIssueCandidateStatus | "all";
@@ -84,12 +86,13 @@ function printUsage(): void {
   console.log(`Usage: netcraftIssueQueue <command> [options]
 
 Commands:
-  list [--status candidate|in_review|submitted|rejected|failed|resolved|no_effect|all] [--limit 20] [--reclaim-stale] [--json]
+  list [--status candidate|in_review|submitted|rejected|failed|resolved|netcraft_declined|no_effect|all] [--limit 20] [--reclaim-stale] [--json]
   inspect <id> [--fetch-urlscan] [--json]
   claim <id> [--reviewer agent|human]
   submit <id> [--notes "<audit note>"] [--reviewer agent|human] [--json]
   reject <id> [--notes "<reason>"] [--reviewer agent|human] [--json]
   auto-review [--limit 10] [--dry-run] [--include-manual] [--delay-ms 1500] [--json]
+  sync-issues [--limit 50] [--delay-ms 300] [--min-age-minutes 0] [--recheck-minutes 0] [--json]
   reclaim [--max-age-minutes 45] [--json]
   stats [--json]
 `);
@@ -161,6 +164,11 @@ async function runCli(argv: string[]): Promise<void> {
             `   Review:     ${c.reviewer_type ?? "unknown"}${c.reviewer_notes ? ` — ${c.reviewer_notes}` : ""}`,
           );
         }
+        if (c.netcraft_issue_resolved_at) {
+          console.log(
+            `   NC Issue:   closed=${c.netcraft_issue_resolved_at.toISOString()} state="${c.netcraft_issue_url_state ?? "unknown"}"`,
+          );
+        }
       }
       return;
     }
@@ -210,6 +218,19 @@ async function runCli(argv: string[]): Promise<void> {
       }
       if (candidate.reviewer_notes) {
         console.log(`Notes:        ${candidate.reviewer_notes}`);
+      }
+      if (
+        candidate.netcraft_issue_checked_at ||
+        candidate.netcraft_issue_resolved_at
+      ) {
+        console.log(
+          `NC Issue:     checked=${candidate.netcraft_issue_checked_at?.toISOString() ?? "never"} resolved=${candidate.netcraft_issue_resolved_at?.toISOString() ?? "open"} state=${candidate.netcraft_issue_url_state ?? "n/a"}`,
+        );
+        if (candidate.netcraft_issue != null) {
+          console.log(
+            `NC Issue JSON: ${JSON.stringify(candidate.netcraft_issue)}`,
+          );
+        }
       }
       const additionalInfo = candidate.payload?.additional_info;
       if (typeof additionalInfo === "string" && additionalInfo.length > 0) {
@@ -316,6 +337,32 @@ async function runCli(argv: string[]): Promise<void> {
       return;
     }
 
+    case "sync-issues": {
+      const limit = Number(getFlag(rest, "--limit") ?? "50") || 50;
+      const delayMsRaw = getFlag(rest, "--delay-ms");
+      const delayMs = delayMsRaw !== undefined ? Number(delayMsRaw) : 300;
+      const minAgeRaw = getFlag(rest, "--min-age-minutes");
+      const minAgeMinutes = minAgeRaw !== undefined ? Number(minAgeRaw) : 0;
+      const recheckRaw = getFlag(rest, "--recheck-minutes");
+      const recheckMinutes = recheckRaw !== undefined ? Number(recheckRaw) : 0;
+
+      const summary = await syncOpenSubmittedNetcraftIssues({
+        limit,
+        delayMs: Number.isFinite(delayMs) ? delayMs : 300,
+        minAgeMinutes: Number.isFinite(minAgeMinutes) ? minAgeMinutes : 0,
+        recheckMinutes: Number.isFinite(recheckMinutes) ? recheckMinutes : 0,
+      });
+
+      if (jsonOutput) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        console.log(
+          `Synced ${summary.checked} submitted appeal(s): ${summary.stillOpen} open, ${summary.resolved} overturned, ${summary.declined} Netcraft-declined, ${summary.notFound} not-found, ${summary.errors} errors${summary.stoppedOnRateLimit ? " [stopped on HTTP 429]" : ""}.`,
+        );
+      }
+      return;
+    }
+
     case "reclaim": {
       const maxAge = Number(getFlag(rest, "--max-age-minutes") ?? "45") || 45;
       const reclaimed = await reclaimStaleNetcraftIssueClaims(maxAge);
@@ -335,19 +382,25 @@ async function runCli(argv: string[]): Promise<void> {
         console.log(JSON.stringify(stats, null, 2));
         return;
       }
+      const handled = stats.resolved + stats.netcraftDeclined;
+      const winRateStr =
+        handled > 0
+          ? ` (${((stats.resolved / handled) * 100).toFixed(1)}% win rate)`
+          : "";
       console.log("========================================");
       console.log("  Netcraft Issue Review Queue Stats");
       console.log("========================================");
-      console.log(`Candidate:  ${stats.candidate}`);
-      console.log(`In Review:  ${stats.inReview}`);
-      console.log(`Submitted:  ${stats.submitted}`);
-      console.log(`Resolved:   ${stats.resolved} (overturned)`);
-      console.log(`No Effect:  ${stats.noEffect}`);
-      console.log(`Rejected:   ${stats.rejected}`);
-      console.log(`Failed:     ${stats.failed}`);
-      console.log(`Total:      ${stats.total}`);
+      console.log(`Candidate:         ${stats.candidate}`);
+      console.log(`In Review:         ${stats.inReview}`);
+      console.log(`Submitted (open):  ${stats.submitted}`);
+      console.log(`Resolved:          ${stats.resolved} (overturned)`);
+      console.log(`Netcraft Declined: ${stats.netcraftDeclined}${winRateStr}`);
+      console.log(`No Effect:         ${stats.noEffect}`);
+      console.log(`Rejected (local):  ${stats.rejected}`);
+      console.log(`Failed:            ${stats.failed}`);
+      console.log(`Total:             ${stats.total}`);
       console.log(
-        `Reviewers:  agent=${stats.byReviewer.agent} human=${stats.byReviewer.human} unattributed=${stats.byReviewer.unattributed}`,
+        `Reviewers:         agent=${stats.byReviewer.agent} human=${stats.byReviewer.human} unattributed=${stats.byReviewer.unattributed}`,
       );
       console.log("========================================");
       return;

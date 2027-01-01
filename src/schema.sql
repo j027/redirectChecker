@@ -637,13 +637,26 @@ CREATE TABLE IF NOT EXISTS report_issue_candidates
     evidence             JSONB NOT NULL DEFAULT '{}'::jsonb,
     payload              JSONB,
     response             JSONB,
-    submitted_at         TIMESTAMPTZ,
-    resolved_at          TIMESTAMPTZ,
-    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    submitted_at               TIMESTAMPTZ,
+    resolved_at                TIMESTAMPTZ,
+    netcraft_issue_checked_at  TIMESTAMPTZ,
+    netcraft_issue_resolved_at TIMESTAMPTZ,
+    netcraft_issue_url_state   TEXT,
+    netcraft_issue             JSONB,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
 
     CONSTRAINT report_issue_candidates_status_check
-        CHECK (status IN ('candidate', 'in_review', 'submitted', 'rejected', 'failed', 'resolved', 'no_effect')),
+        CHECK (status IN (
+            'candidate',
+            'in_review',
+            'submitted',
+            'rejected',
+            'failed',
+            'resolved',
+            'no_effect',
+            'netcraft_declined'
+        )),
     CONSTRAINT report_issue_candidates_reviewer_type_check
         CHECK (reviewer_type IS NULL OR reviewer_type IN ('agent', 'human')),
     UNIQUE (channel, submission_uuid, url)
@@ -654,6 +667,10 @@ CREATE INDEX IF NOT EXISTS idx_report_issue_candidates_status
 
 CREATE INDEX IF NOT EXISTS idx_report_issue_candidates_followup
     ON report_issue_candidates (followup_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_report_issue_candidates_open_sync
+    ON report_issue_candidates (netcraft_issue_checked_at ASC NULLS FIRST, id ASC)
+    WHERE channel = 'netcraft' AND status = 'submitted';
 
 -- Proxy event logs - tracks proxy IP checks and rotations
 CREATE TABLE IF NOT EXISTS proxy_events (
